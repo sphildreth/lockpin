@@ -353,3 +353,32 @@ func TestOIDCProxmoxPresetAndEdDSA_T16_T17(t *testing.T) {
 		t.Fatalf("unexpected preferred_username: %+v", claims)
 	}
 }
+
+func TestExtractClientAuth_BasicAuthUnescaping(t *testing.T) {
+	t.Run("decodes RFC 6749 form-urlencoded basic auth", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/oidc/token", nil)
+		req.SetBasicAuth(url.QueryEscape("my+client/id"), url.QueryEscape("s3cr3t+value/with=chars&more"))
+		id, secret := extractClientAuth(req)
+		if id != "my+client/id" || secret != "s3cr3t+value/with=chars&more" {
+			t.Fatalf("unexpected decoded credentials: id=%q secret=%q", id, secret)
+		}
+	})
+
+	t.Run("handles plain unencoded basic auth", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/oidc/token", nil)
+		req.SetBasicAuth("narravo", "plain-secret-123")
+		id, secret := extractClientAuth(req)
+		if id != "narravo" || secret != "plain-secret-123" {
+			t.Fatalf("unexpected credentials: id=%q secret=%q", id, secret)
+		}
+	})
+
+	t.Run("falls back to raw value on invalid escape sequence", func(t *testing.T) {
+		req := httptest.NewRequest(http.MethodPost, "/oidc/token", nil)
+		req.SetBasicAuth("narravo", "bad%ZZescape")
+		id, secret := extractClientAuth(req)
+		if id != "narravo" || secret != "bad%ZZescape" {
+			t.Fatalf("unexpected fallback credentials: id=%q secret=%q", id, secret)
+		}
+	})
+}

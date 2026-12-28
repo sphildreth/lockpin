@@ -658,6 +658,12 @@ func verifyPKCES256(challenge, verifier string) bool {
 
 func extractClientAuth(r *http.Request) (clientID, clientSecret string) {
 	if u, p, ok := r.BasicAuth(); ok {
+		if decU, err := url.QueryUnescape(u); err == nil {
+			u = decU
+		}
+		if decP, err := url.QueryUnescape(p); err == nil {
+			p = decP
+		}
 		return u, p
 	}
 	return strings.TrimSpace(r.Form.Get("client_id")), r.Form.Get("client_secret")
