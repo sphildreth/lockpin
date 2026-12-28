@@ -12,7 +12,9 @@ import {
   Group,
   Modal,
   NumberInput,
+  Paper,
   Select,
+  SimpleGrid,
   Stack,
   Switch,
   Table,
@@ -23,17 +25,21 @@ import {
   Title,
 } from '@mantine/core';
 import {
+  IconAlertTriangle,
   IconArrowLeft,
+  IconDownload,
   IconEdit,
   IconEye,
+  IconInfoCircle,
   IconKey,
+  IconLayoutDashboard,
   IconRefresh,
   IconShieldCheck,
   IconTrash,
   IconUsers,
 } from '@tabler/icons-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ApiError, apiRequest, fetchSession } from '../api';
+import { ApiError, apiRequest, ensureCSRF, fetchSession } from '../api';
 import { LockPinLogo } from '../components/LockPinLogo';
 
 interface Principal {
@@ -100,6 +106,8 @@ interface AuditRow {
   outcome: string;
   reason_code: string;
   ip_addr: string;
+  actor_principal_id?: string;
+  subject_principal_id?: string;
 }
 
 interface PresetRow {
@@ -108,19 +116,85 @@ interface PresetRow {
   mode: string;
 }
 
+interface OverviewData {
+  system: {
+    issuer: string;
+    is_https: boolean;
+    dev_insecure_localhost: boolean;
+    storage_provider: string;
+    personas_enabled: boolean;
+    session_idle_timeout: string;
+    session_max_lifetime: string;
+    smtp_enabled: boolean;
+    telegram_enabled: boolean;
+    trusted_proxies_count: number;
+    started_at: string;
+    uptime_seconds: number;
+  };
+  stats: {
+    principals_total: number;
+    principals_active: number;
+    principals_disabled: number;
+    admins_count: number;
+    groups_count: number;
+    applications_total: number;
+    applications_enabled: number;
+    active_sessions_total: number;
+    mfa_enrolled_users: number;
+    signing_keys_active: number;
+    signing_keys_verify_only: number;
+    recent_errors_24h: number;
+    recent_denied_24h: number;
+  };
+  concerns: Array<{
+    severity: 'warning' | 'info' | 'error';
+    code: string;
+    title: string;
+    detail: string;
+  }>;
+  recent_issues: Array<{
+    id: string;
+    occurred_at: string;
+    event_type: string;
+    outcome: string;
+    reason_code?: string;
+    subject_principal_id?: string;
+    ip_addr: string;
+  }>;
+}
+
+function formatUptime(sec: number): string {
+  if (sec < 60) return `${sec}s`;
+  const m = Math.floor(sec / 60);
+  if (m < 60) return `${m}m`;
+  const h = Math.floor(m / 60);
+  if (h < 24) return `${h}h ${m % 60}m`;
+  const d = Math.floor(h / 24);
+  return `${d}d ${h % 24}h`;
+}
+
 export function AdminPage() {
   const navigate = useNavigate();
   const [currentAdminId, setCurrentAdminId] = useState('');
+  const [overview, setOverview] = useState<OverviewData | null>(null);
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [groups, setGroups] = useState<GroupRow[]>([]);
   const [apps, setApps] = useState<AppRow[]>([]);
   const [keys, setKeys] = useState<KeyRow[]>([]);
   const [audit, setAudit] = useState<AuditRow[]>([]);
+  const [auditSearch, setAuditSearch] = useState('');
+  const [auditOutcome, setAuditOutcome] = useState<string>('');
+  const [auditSubjectId, setAuditSubjectId] = useState<string>('');
+  const [auditLimit, setAuditLimit] = useState<string>('100');
+  const [auditSortBy, setAuditSortBy] = useState<string>('occurred_at');
+  const [auditSortDir, setAuditSortDir] = useState<'asc' | 'desc'>('desc');
   const [presets, setPresets] = useState<PresetRow[]>([]);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const [oneTimeSecret, setOneTimeSecret] = useState('');
   const [inviteURL, setInviteURL] = useState('');
+  const [downloadingBackup, setDownloadingBackup] = useState(false);
+  const [sendingTestAlert, setSendingTestAlert] = useState(false);
 
   // Create form states
   const [groupSlug, setGroupSlug] = useState('');
@@ -181,14 +255,21 @@ export function AdminPage() {
         return;
       }
       setCurrentAdminId(s.principal.id);
-      const [p, g, a, k, au, pr] = await Promise.all([
+      const [ov, p, g, a, k, au, pr] = await Promise.all([
+        apiRequest<OverviewData>('/api/v1/admin/overview'),
         apiRequest<Principal[]>('/api/v1/admin/principals'),
         apiRequest<GroupRow[]>('/api/v1/admin/groups'),
         apiRequest<AppRow[]>('/api/v1/admin/applications'),
         apiRequest<KeyRow[]>('/api/v1/admin/keys'),
-        apiRequest<AuditRow[]>('/api/v1/admin/audit?limit=50'),
+        apiRequest<AuditRow[]>(
+          `/api/v1/admin/audit?limit=${encodeURIComponent(auditLimit)}&sort_by=${encodeURIComponent(auditSortBy)}&sort_dir=${encodeURIComponent(auditSortDir)}` +
+            (auditOutcome ? `&outcome=${encodeURIComponent(auditOutcome)}` : '') +
+            (auditSubjectId ? `&subject_id=${encodeURIComponent(auditSubjectId)}` : '') +
+            (auditSearch.trim() ? `&q=${encodeURIComponent(auditSearch.trim())}` : ''),
+        ),
         apiRequest<PresetRow[]>('/api/v1/admin/presets'),
       ]);
+      setOverview(ov);
       setPrincipals(p || []);
       setGroups(g || []);
       setApps(a || []);
@@ -198,6 +279,116 @@ export function AdminPage() {
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load admin console');
     }
+  }
+
+  async function onDownloadBackup() {
+    setError('');
+    setNotice('');
+    setDownloadingBackup(true);
+    try {
+      const csrf = await ensureCSRF();
+      const res = await fetch('/api/v1/admin/backup', {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'X-LockPin-CSRF': csrf },
+      });
+      if (!res.ok) {
+        let msg = `Backup failed (${res.status})`;
+        try {
+          const data = (await res.json()) as { error?: string };
+          if (data.error) msg = data.error;
+        } catch {
+          // ignore
+        }
+        throw new Error(msg);
+      }
+      const disp = res.headers.get('content-disposition') || '';
+      const match = disp.match(/filename="([^"]+)"/);
+      const filename = match ? match[1] : 'lockpin-backup.ddb';
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice(`Backup downloaded (${filename}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to download backup');
+    } finally {
+      setDownloadingBackup(false);
+    }
+  }
+
+  async function onSendTestAlert() {
+    setError('');
+    setNotice('');
+    setSendingTestAlert(true);
+    try {
+      await apiRequest('/api/v1/admin/notifications/test', { method: 'POST' });
+      setNotice('Test Telegram alert sent.');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to send test alert');
+    } finally {
+      setSendingTestAlert(false);
+    }
+  }
+
+  async function loadAudit(overrides?: {
+    q?: string;
+    outcome?: string;
+    subject_id?: string;
+    limit?: string;
+    sort_by?: string;
+    sort_dir?: 'asc' | 'desc';
+  }) {
+    const params = new URLSearchParams();
+    const qVal = (overrides?.q ?? auditSearch).trim();
+    const outcomeVal = overrides?.outcome ?? auditOutcome;
+    const subjectVal = overrides?.subject_id ?? auditSubjectId;
+    const limitVal = overrides?.limit ?? auditLimit;
+    const sortByVal = overrides?.sort_by ?? auditSortBy;
+    const sortDirVal = overrides?.sort_dir ?? auditSortDir;
+    if (qVal) params.set('q', qVal);
+    if (outcomeVal) params.set('outcome', outcomeVal);
+    if (subjectVal) params.set('subject_id', subjectVal);
+    if (limitVal) params.set('limit', limitVal);
+    if (sortByVal) params.set('sort_by', sortByVal);
+    if (sortDirVal) params.set('sort_dir', sortDirVal);
+    try {
+      const au = await apiRequest<AuditRow[]>(`/api/v1/admin/audit?${params.toString()}`);
+      setAudit(au || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load audit log');
+    }
+  }
+
+  function toggleAuditSort(column: string) {
+    const nextDir: 'asc' | 'desc' =
+      auditSortBy === column ? (auditSortDir === 'asc' ? 'desc' : 'asc') : column === 'occurred_at' ? 'desc' : 'asc';
+    setAuditSortBy(column);
+    setAuditSortDir(nextDir);
+    void loadAudit({ sort_by: column, sort_dir: nextDir });
+  }
+
+  function renderAuditSortHeader(label: string, column: string) {
+    const active = auditSortBy === column;
+    return (
+      <Table.Th>
+        <Anchor
+          component="button"
+          type="button"
+          size="sm"
+          fw={600}
+          c={active ? undefined : 'dimmed'}
+          onClick={() => toggleAuditSort(column)}
+        >
+          {label} {active ? (auditSortDir === 'asc' ? '↑' : '↓') : ''}
+        </Anchor>
+      </Table.Th>
+    );
   }
 
   async function onCreateInvite() {
@@ -567,14 +758,221 @@ export function AdminPage() {
               </Alert>
             )}
 
-            <Tabs defaultValue="principals">
+            <Tabs defaultValue="overview">
               <Tabs.List>
+                <Tabs.Tab value="overview" leftSection={<IconLayoutDashboard size={15} />}>
+                  Overview
+                </Tabs.Tab>
                 <Tabs.Tab value="principals">Principals &amp; Invites</Tabs.Tab>
                 <Tabs.Tab value="groups">Groups</Tabs.Tab>
                 <Tabs.Tab value="apps">Applications</Tabs.Tab>
                 <Tabs.Tab value="keys">Signing Keys</Tabs.Tab>
                 <Tabs.Tab value="audit">Audit Log</Tabs.Tab>
               </Tabs.List>
+
+              <Tabs.Panel value="overview" pt="md">
+                {overview && (
+                  <Stack gap="md">
+                    {overview.concerns.length === 0 ? (
+                      <Alert color="green" title="System Healthy">
+                        No configuration, MFA, signing key, or recent error concerns detected.
+                      </Alert>
+                    ) : (
+                      <Stack gap="xs">
+                        {overview.concerns.map((c) => (
+                          <Alert
+                            key={c.code}
+                            color={c.severity === 'warning' || c.severity === 'error' ? 'yellow' : 'blue'}
+                            icon={
+                              c.severity === 'warning' || c.severity === 'error' ? (
+                                <IconAlertTriangle size={16} />
+                              ) : (
+                                <IconInfoCircle size={16} />
+                              )
+                            }
+                            title={c.title}
+                          >
+                            {c.detail}
+                          </Alert>
+                        ))}
+                      </Stack>
+                    )}
+
+                    <SimpleGrid cols={{ base: 2, sm: 3, lg: 6 }} spacing="md">
+                      <Paper withBorder p="md" radius="md">
+                        <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Principals</Text>
+                        <Title order={2} mt={4}>{overview.stats.principals_active}</Title>
+                        <Text size="xs" c="dimmed">
+                          {overview.stats.principals_total} total · {overview.stats.admins_count} admin(s)
+                        </Text>
+                      </Paper>
+                      <Paper withBorder p="md" radius="md">
+                        <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Active Sessions</Text>
+                        <Title order={2} mt={4}>{overview.stats.active_sessions_total}</Title>
+                        <Text size="xs" c="dimmed">across all users</Text>
+                      </Paper>
+                      <Paper withBorder p="md" radius="md">
+                        <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Applications</Text>
+                        <Title order={2} mt={4}>{overview.stats.applications_enabled}</Title>
+                        <Text size="xs" c="dimmed">
+                          {overview.stats.applications_total} total · {overview.stats.groups_count} group(s)
+                        </Text>
+                      </Paper>
+                      <Paper withBorder p="md" radius="md">
+                        <Text size="xs" c="dimmed" tt="uppercase" fw={600}>MFA Enrolled</Text>
+                        <Title order={2} mt={4}>{overview.stats.mfa_enrolled_users}</Title>
+                        <Text size="xs" c="dimmed">of {overview.stats.principals_total} principal(s)</Text>
+                      </Paper>
+                      <Paper withBorder p="md" radius="md">
+                        <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Signing Keys</Text>
+                        <Title order={2} mt={4}>{overview.stats.signing_keys_active}</Title>
+                        <Text size="xs" c="dimmed">
+                          active · {overview.stats.signing_keys_verify_only} verify-only
+                        </Text>
+                      </Paper>
+                      <Paper withBorder p="md" radius="md">
+                        <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Issues (24h)</Text>
+                        <Title
+                          order={2}
+                          mt={4}
+                          c={overview.stats.recent_errors_24h + overview.stats.recent_denied_24h > 0 ? 'orange' : undefined}
+                        >
+                          {overview.stats.recent_errors_24h + overview.stats.recent_denied_24h}
+                        </Title>
+                        <Text size="xs" c="dimmed">
+                          {overview.stats.recent_errors_24h} err · {overview.stats.recent_denied_24h} denied
+                        </Text>
+                      </Paper>
+                    </SimpleGrid>
+
+                    <Card withBorder p="lg">
+                      <Stack gap="sm">
+                        <Group justify="space-between">
+                          <Title order={5}>System Status</Title>
+                          <Group gap="xs">
+                            {overview.system.storage_provider === 'decentdb' && (
+                              <Button
+                                size="xs"
+                                variant="light"
+                                color="cobalt"
+                                leftSection={<IconDownload size={14} />}
+                                loading={downloadingBackup}
+                                onClick={() => void onDownloadBackup()}
+                              >
+                                Download Backup
+                              </Button>
+                            )}
+                            <Button size="xs" variant="light" leftSection={<IconRefresh size={14} />} onClick={() => void loadAll()}>
+                              Refresh
+                            </Button>
+                          </Group>
+                        </Group>
+                        <Table withRowBorders={false} verticalSpacing={6}>
+                          <Table.Tbody>
+                            <Table.Tr>
+                              <Table.Td c="dimmed" w={200}>Issuer</Table.Td>
+                              <Table.Td>
+                                <Group gap="xs">
+                                  <Code>{overview.system.issuer}</Code>
+                                  <Badge size="xs" color={overview.system.is_https ? 'green' : 'yellow'}>
+                                    {overview.system.is_https ? 'HTTPS' : 'Dev HTTP'}
+                                  </Badge>
+                                </Group>
+                              </Table.Td>
+                            </Table.Tr>
+                            <Table.Tr>
+                              <Table.Td c="dimmed">Storage Provider</Table.Td>
+                              <Table.Td><Badge variant="light">{overview.system.storage_provider}</Badge></Table.Td>
+                            </Table.Tr>
+                            <Table.Tr>
+                              <Table.Td c="dimmed">Session Timeouts</Table.Td>
+                              <Table.Td>
+                                Idle {overview.system.session_idle_timeout} · Max {overview.system.session_max_lifetime}
+                              </Table.Td>
+                            </Table.Tr>
+                            <Table.Tr>
+                              <Table.Td c="dimmed">Trusted Proxies</Table.Td>
+                              <Table.Td>{overview.system.trusted_proxies_count} CIDR(s)</Table.Td>
+                            </Table.Tr>
+                            <Table.Tr>
+                              <Table.Td c="dimmed">SMTP Outbox</Table.Td>
+                              <Table.Td>{overview.system.smtp_enabled ? 'Enabled' : 'Disabled'}</Table.Td>
+                            </Table.Tr>
+                            <Table.Tr>
+                              <Table.Td c="dimmed">Telegram Alerts</Table.Td>
+                              <Table.Td>
+                                <Group gap="xs">
+                                  <Badge size="xs" color={overview.system.telegram_enabled ? 'green' : 'gray'}>
+                                    {overview.system.telegram_enabled ? 'Enabled' : 'Disabled'}
+                                  </Badge>
+                                  {overview.system.telegram_enabled && (
+                                    <Button
+                                      size="compact-xs"
+                                      variant="light"
+                                      loading={sendingTestAlert}
+                                      onClick={() => void onSendTestAlert()}
+                                    >
+                                      Send Test Alert
+                                    </Button>
+                                  )}
+                                </Group>
+                              </Table.Td>
+                            </Table.Tr>
+                            <Table.Tr>
+                              <Table.Td c="dimmed">Uptime</Table.Td>
+                              <Table.Td>{formatUptime(overview.system.uptime_seconds)}</Table.Td>
+                            </Table.Tr>
+                          </Table.Tbody>
+                        </Table>
+                      </Stack>
+                    </Card>
+
+                    <Card withBorder p="lg">
+                      <Stack gap="sm">
+                        <Title order={5}>Recent Errors &amp; Denied Events</Title>
+                        {overview.recent_issues.length === 0 ? (
+                          <Text size="sm" c="dimmed">No error or denied events recorded.</Text>
+                        ) : (
+                          <Table>
+                            <Table.Thead>
+                              <Table.Tr>
+                                <Table.Th>Time</Table.Th>
+                                <Table.Th>Event</Table.Th>
+                                <Table.Th>Outcome</Table.Th>
+                                <Table.Th>Reason</Table.Th>
+                                <Table.Th>Subject</Table.Th>
+                                <Table.Th>IP</Table.Th>
+                              </Table.Tr>
+                            </Table.Thead>
+                            <Table.Tbody>
+                              {overview.recent_issues.map((ev) => (
+                                <Table.Tr key={ev.id}>
+                                  <Table.Td>{new Date(ev.occurred_at).toLocaleString()}</Table.Td>
+                                  <Table.Td><Code>{ev.event_type}</Code></Table.Td>
+                                  <Table.Td>
+                                    <Badge color={ev.outcome === 'error' ? 'red' : 'orange'}>{ev.outcome}</Badge>
+                                  </Table.Td>
+                                  <Table.Td>{ev.reason_code || '—'}</Table.Td>
+                                  <Table.Td>
+                                    {ev.subject_principal_id ? (
+                                      <Anchor component={Link} to={`/admin/principals/${ev.subject_principal_id}`} size="xs">
+                                        View user
+                                      </Anchor>
+                                    ) : (
+                                      '—'
+                                    )}
+                                  </Table.Td>
+                                  <Table.Td>{ev.ip_addr || '—'}</Table.Td>
+                                </Table.Tr>
+                              ))}
+                            </Table.Tbody>
+                          </Table>
+                        )}
+                      </Stack>
+                    </Card>
+                  </Stack>
+                )}
+              </Tabs.Panel>
 
               <Tabs.Panel value="principals" pt="md">
                 <Card withBorder p="lg">
@@ -901,51 +1299,157 @@ export function AdminPage() {
               <Tabs.Panel value="audit" pt="md">
                 <Card withBorder p="lg">
                   <Stack gap="sm">
-                    <Group justify="space-between">
-                      <Title order={5}>Recent Audit Events</Title>
-                      <Button
-                        size="xs"
-                        variant="default"
-                        leftSection={<IconRefresh size={14} />}
-                        onClick={loadAll}
-                      >
-                        Refresh
-                      </Button>
+                    <Group justify="space-between" align="flex-end" wrap="wrap">
+                      <Title order={5}>Audit Events ({audit.length})</Title>
+                      <Group gap="xs">
+                        <Button
+                          size="xs"
+                          variant="subtle"
+                          onClick={() => {
+                            setAuditSearch('');
+                            setAuditOutcome('');
+                            setAuditSubjectId('');
+                            setAuditLimit('100');
+                            setAuditSortBy('occurred_at');
+                            setAuditSortDir('desc');
+                            void loadAudit({
+                              q: '',
+                              outcome: '',
+                              subject_id: '',
+                              limit: '100',
+                              sort_by: 'occurred_at',
+                              sort_dir: 'desc',
+                            });
+                          }}
+                        >
+                          Clear
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="default"
+                          leftSection={<IconRefresh size={14} />}
+                          onClick={() => void loadAudit()}
+                        >
+                          Refresh
+                        </Button>
+                      </Group>
                     </Group>
+
+                    <Group grow align="flex-end" wrap="wrap">
+                      <TextInput
+                        label="Search"
+                        placeholder="Event, reason, IP, or metadata..."
+                        value={auditSearch}
+                        onChange={(e) => {
+                          const v = e.currentTarget.value;
+                          setAuditSearch(v);
+                          void loadAudit({ q: v });
+                        }}
+                      />
+                      <Select
+                        label="Outcome"
+                        placeholder="All outcomes"
+                        clearable
+                        data={[
+                          { value: 'success', label: 'success' },
+                          { value: 'denied', label: 'denied' },
+                          { value: 'error', label: 'error' },
+                        ]}
+                        value={auditOutcome || null}
+                        onChange={(v) => {
+                          const next = v || '';
+                          setAuditOutcome(next);
+                          void loadAudit({ outcome: next });
+                        }}
+                      />
+                      <Select
+                        label="User"
+                        placeholder="All users"
+                        clearable
+                        searchable
+                        data={principals.map((p) => ({
+                          value: p.id,
+                          label: `${p.username} (${p.display_name || p.username})`,
+                        }))}
+                        value={auditSubjectId || null}
+                        onChange={(v) => {
+                          const next = v || '';
+                          setAuditSubjectId(next);
+                          void loadAudit({ subject_id: next });
+                        }}
+                      />
+                      <Select
+                        label="Max rows"
+                        maw={120}
+                        data={['50', '100', '250', '500']}
+                        value={auditLimit}
+                        onChange={(v) => {
+                          const next = v || '100';
+                          setAuditLimit(next);
+                          void loadAudit({ limit: next });
+                        }}
+                      />
+                    </Group>
+
                     <Table>
                       <Table.Thead>
                         <Table.Tr>
-                          <Table.Th>Time</Table.Th>
-                          <Table.Th>Event</Table.Th>
-                          <Table.Th>Outcome</Table.Th>
-                          <Table.Th>Reason</Table.Th>
-                          <Table.Th>IP</Table.Th>
+                          {renderAuditSortHeader('Time', 'occurred_at')}
+                          {renderAuditSortHeader('Event', 'event_type')}
+                          {renderAuditSortHeader('Outcome', 'outcome')}
+                          {renderAuditSortHeader('Reason', 'reason_code')}
+                          <Table.Th>Subject</Table.Th>
+                          {renderAuditSortHeader('IP', 'ip_addr')}
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
-                        {audit.map((ev) => (
-                          <Table.Tr key={ev.id}>
-                            <Table.Td>{new Date(ev.occurred_at).toLocaleString()}</Table.Td>
-                            <Table.Td>
-                              <Code>{ev.event_type}</Code>
+                        {audit.length === 0 ? (
+                          <Table.Tr>
+                            <Table.Td colSpan={6}>
+                              <Text size="sm" c="dimmed" ta="center" py="md">
+                                No audit events match the current filters.
+                              </Text>
                             </Table.Td>
-                            <Table.Td>
-                              <Badge
-                                color={
-                                  ev.outcome === 'success'
-                                    ? 'green'
-                                    : ev.outcome === 'denied'
-                                      ? 'orange'
-                                      : 'red'
-                                }
-                              >
-                                {ev.outcome}
-                              </Badge>
-                            </Table.Td>
-                            <Table.Td>{ev.reason_code || '—'}</Table.Td>
-                            <Table.Td>{ev.ip_addr || '—'}</Table.Td>
                           </Table.Tr>
-                        ))}
+                        ) : (
+                          audit.map((ev) => {
+                            const subj = ev.subject_principal_id
+                              ? principals.find((p) => p.id === ev.subject_principal_id)
+                              : undefined;
+                            return (
+                              <Table.Tr key={ev.id}>
+                                <Table.Td>{new Date(ev.occurred_at).toLocaleString()}</Table.Td>
+                                <Table.Td>
+                                  <Code>{ev.event_type}</Code>
+                                </Table.Td>
+                                <Table.Td>
+                                  <Badge
+                                    color={
+                                      ev.outcome === 'success'
+                                        ? 'green'
+                                        : ev.outcome === 'denied'
+                                          ? 'orange'
+                                          : 'red'
+                                    }
+                                  >
+                                    {ev.outcome}
+                                  </Badge>
+                                </Table.Td>
+                                <Table.Td>{ev.reason_code || '—'}</Table.Td>
+                                <Table.Td>
+                                  {ev.subject_principal_id ? (
+                                    <Anchor component={Link} to={`/admin/principals/${ev.subject_principal_id}`} size="xs">
+                                      {subj ? subj.username : ev.subject_principal_id.slice(0, 8)}
+                                    </Anchor>
+                                  ) : (
+                                    '—'
+                                  )}
+                                </Table.Td>
+                                <Table.Td>{ev.ip_addr || '—'}</Table.Td>
+                              </Table.Tr>
+                            );
+                          })
+                        )}
                       </Table.Tbody>
                     </Table>
                   </Stack>

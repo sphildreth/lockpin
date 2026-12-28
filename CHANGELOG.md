@@ -9,6 +9,57 @@ date or duration estimates.
 
 ## [Unreleased]
 
+### Added
+
+- Configuration-driven Telegram system notifications (`notifications.telegram`
+  YAML and `LOCKPIN_TELEGRAM_*` env vars) delivered via the existing
+  transactional outbox (`alert.security` / `alert.test`) with zero new
+  dependencies: topic-routing `TopicRouterDispatcher`, HTML-escaped
+  `TelegramDispatcher` with strict bot-token redaction, bounded per-`(event,
+  target, ip)` deduplicating `AlertEnqueuer`, alert hooks on brute-force
+  lockouts, IP rate limits, refresh-token reuse, unauthorized admin probing,
+  WebAuthn failures, bulk session revocation, signing-key rotation, and online
+  backups, `lockpin doctor` token-file checks, `POST /api/v1/admin/notifications/test`,
+  and a **Send Test Alert** button in Admin → Overview.
+- Admin System Overview Dashboard (`GET /api/v1/admin/overview` and default
+  **Overview** tab in `/admin`): displays system status, KPIs (principals,
+  active sessions, applications, MFA adoption, signing keys, 24h issues),
+  actionable concerns (non-HTTPS issuer, missing trusted proxies, admins without
+  MFA, apps without grants, missing signing keys, recent failures), and recent
+  error/denied audit events with links to user profile views.
+- Server-backed sorting and filtering on the Admin **Audit Log** tab and
+  `GET /api/v1/admin/audit` (free-text `q` search, `outcome`, `actor_id`,
+  `subject_id`, `application_id`, `limit`, and allowlisted `sort_by`/`sort_dir`
+  on clickable column headers, with Subject profile links).
+- Configuration-driven brute-force protection (`security.rate_limit` YAML and
+  `LOCKPIN_RATE_LIMIT_*` / `LOCKPIN_ACCOUNT_LOCKOUT_*` env vars): tiered per-IP
+  rate limiting (`60/m` general, `10/m` credential endpoints including
+  `POST /api/v1/account/password`), per-account exponential cooldown lockouts
+  across client IPs, `Retry-After` headers, and `auth.rate_limited` audit
+  events.
+- Online DecentDB backup endpoint (`POST /api/v1/admin/backup`) and **Download
+  Backup** button in Admin → Overview, checkpointing and streaming a consistent
+  `.ddb` snapshot from the running server with `admin.backup.created` audit
+  logging.
+- User Account Overview Dashboard (`GET /api/v1/account/overview` and summary
+  cards/alerts in `/account`): displays last authenticated time, current vs.
+  previous sign-in IP with IP-change warning, MFA status, active sessions,
+  account concerns (IP change, missing MFA, low recovery codes, recent failed
+  logins, multiple sessions, unverified email), and a Recent Activity table
+  under Security & Sessions.
+
+### Fixed
+
+- Improved `lockpin backup` error messaging when a DecentDB volume is locked by
+  `lockpin serve`, directing operators to stop `lockpin serve` or use the new
+  online `POST /api/v1/admin/backup` endpoint, and corrected CLI/README wording.
+- Fixed WebAuthn passkey registration and login failures with software passkey
+  managers by using `UserVerification: preferred` on discoverable registration
+  and login assertions, sending `transports`/`clientExtensionResults` from the
+  SPA, normalizing nil `AAGUID` bytes to non-nil empty slices, persisting
+  `oidc_params_json` in `UpdatePendingTx`, checking all transaction errors in
+  `handleAccountWebAuthnBegin`, and logging/auditing WebAuthn failures.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added

@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,8 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sphildreth/lockpin/internal/config"
 )
 
 func writeKeyFile(t *testing.T, dir string) (string, string) {
@@ -277,5 +280,43 @@ func TestCLIMigrateIdempotentAndVersion(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "storage:") {
 		t.Fatalf("version --short should be concise, got: %s", out.String())
+	}
+}
+
+func TestCLIBackupLockedVolumeMessage(t *testing.T) {
+	if strings.Contains(compiledProviders, "nodecentdb") {
+		t.Skip("decentdb disabled in this build")
+	}
+	clearLockPinEnv(t)
+	dir := t.TempDir()
+	keyPath, _ := writeKeyFile(t, dir)
+	dbPath := filepath.Join(dir, "lockpin.ddb")
+
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.lab.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", dbPath)
+	t.Setenv("LOCKPIN_MASTER_KEY_FILE", keyPath)
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"bootstrap"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load("", config.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStorage(context.Background(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	err = run([]string{"backup", "--out", filepath.Join(dir, "bak.ddb")}, &out, &errBuf)
+	if err == nil {
+		t.Fatal("expected backup to fail while volume is locked")
+	}
+	if !strings.Contains(err.Error(), "stop `lockpin serve`") || !strings.Contains(err.Error(), "/api/v1/admin/backup") {
+		t.Fatalf("expected friendly locked-volume guidance, got: %v", err)
 	}
 }

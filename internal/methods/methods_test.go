@@ -9,6 +9,8 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+
+	"github.com/go-webauthn/webauthn/protocol"
 	"time"
 
 	"github.com/pquerna/otp/totp"
@@ -104,7 +106,7 @@ func TestTOTPEnrollVerifyTamperAndRecovery_T03_T11(t *testing.T) {
 }
 
 func TestWebAuthnStrictOriginConfig(t *testing.T) {
-	s, _ := newTestStore(t)
+	s, p := newTestStore(t)
 	wa, err := NewWebAuthnService(s, "LockPin", "auth.lab.example.com", "https://auth.lab.example.com")
 	if err != nil {
 		t.Fatalf("NewWebAuthnService failed: %v", err)
@@ -114,5 +116,15 @@ func TestWebAuthnStrictOriginConfig(t *testing.T) {
 	}
 	if len(wa.Origins()) != 1 || wa.Origins()[0] != "https://auth.lab.example.com" {
 		t.Fatalf("Origins mismatch: %v", wa.Origins())
+	}
+	creation, _, err := wa.BeginRegistration(context.Background(), p, true)
+	if err != nil {
+		t.Fatalf("BeginRegistration failed: %v", err)
+	}
+	if creation.Response.AuthenticatorSelection.ResidentKey != protocol.ResidentKeyRequirementRequired {
+		t.Fatalf("expected required resident key for discoverable passkey, got %q", creation.Response.AuthenticatorSelection.ResidentKey)
+	}
+	if creation.Response.AuthenticatorSelection.UserVerification != protocol.VerificationPreferred {
+		t.Fatalf("expected preferred user verification for broad passkey manager compatibility, got %q", creation.Response.AuthenticatorSelection.UserVerification)
 	}
 }

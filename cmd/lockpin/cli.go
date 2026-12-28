@@ -122,11 +122,13 @@ EdDSA signing keys decrypt cleanly with the configured master key.`,
 		},
 		{
 			Name:    "backup",
-			Summary: "Create an online consistent backup (decentdb) or verify pg_dump (postgres)",
+			Summary: "Create an offline consistent backup (decentdb) or verify pg_dump (postgres)",
 			Usage:   "lockpin backup --out <path> [flags]",
-			Description: `For decentdb, checkpoints the WAL and exports a consistent snapshot using
-DecentDB's SaveAs API. For postgres, checks pg_dump availability on PATH and
-prints the recommended custom-format pg_dump command.`,
+			Description: `For decentdb, acquires the volume lock, checkpoints the WAL, and exports a
+consistent snapshot using DecentDB's SaveAs API (stop lockpin serve first, or
+use POST /api/v1/admin/backup / Admin -> Overview for an online backup while
+serving). For postgres, checks pg_dump availability on PATH and prints the
+recommended custom-format pg_dump command.`,
 			Flags: func(fs *flag.FlagSet) {
 				addCommonConfigFlags(fs)
 				fs.String("out", "", "destination backup file path (required for decentdb)")

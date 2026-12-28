@@ -350,7 +350,17 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	worker := events.NewOutboxWorker(store, events.NewSMTPDispatcher(cfg.SMTP, smtpPass, logger), logger)
+	tgToken, err := cfg.ResolveTelegramBotToken()
+	if err != nil {
+		return err
+	}
+	smtpDisp := events.NewSMTPDispatcher(cfg.SMTP, smtpPass, logger)
+	tgDisp := events.NewTelegramDispatcher(cfg.Notifications.Telegram, tgToken, logger)
+	alertEnq := events.NewAlertEnqueuer(store, cfg.Notifications.Telegram, cfg.Issuer, logger)
+	oidcProv.SetAlerts(alertEnq)
+
+	routerDisp := events.NewTopicRouterDispatcher(smtpDisp, tgDisp, logger)
+	worker := events.NewOutboxWorker(store, routerDisp, logger)
 	go worker.Run(ctx)
 
 	webSrv := web.NewServer(web.ServerDeps{
@@ -363,6 +373,8 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		TOTP:      totpSvc,
 		WebAuthn:  waSvc,
 		OIDC:      &oidcWebAdapter{provider: oidcProv, keys: km},
+		Alerts:    alertEnq,
+		Telegram:  tgDisp,
 		Logger:    logger,
 	})
 
@@ -424,6 +436,9 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	}
 	store, err := openStorage(ctx, cfg, false)
 	if err != nil {
+		if errors.Is(err, storage.ErrVolumeLocked) {
+			return fmt.Errorf("%w: stop `lockpin serve` before running `lockpin backup` on DecentDB, or trigger an online backup via POST /api/v1/admin/backup (Admin -> Overview)", err)
+		}
 		return err
 	}
 	defer store.Close()
@@ -488,6 +503,18 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 			return fmt.Errorf("[FAIL] master key file permissions: %w", err)
 		}
 		fmt.Fprintf(stdout, "[OK] master key file permissions restricted\n")
+	}
+	if cfg.Notifications.Telegram.Enabled {
+		if cfg.Notifications.Telegram.BotTokenFile != "" {
+			if err := crypto.CheckKeyFilePermissions(cfg.Notifications.Telegram.BotTokenFile); err != nil {
+				return fmt.Errorf("[FAIL] telegram bot_token_file permissions: %w", err)
+			}
+			fmt.Fprintf(stdout, "[OK] telegram bot_token_file permissions restricted\n")
+		}
+		if _, err := cfg.ResolveTelegramBotToken(); err != nil {
+			return fmt.Errorf("[FAIL] telegram bot token: %w", err)
+		}
+		fmt.Fprintf(stdout, "[OK] telegram notifications configured\n")
 	}
 	env, err := loadEnvelope(cfg)
 	if err != nil {

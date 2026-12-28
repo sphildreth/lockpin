@@ -17,6 +17,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/directory"
+	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/methods"
 	"github.com/sphildreth/lockpin/internal/storage"
@@ -34,9 +35,13 @@ type Server struct {
 	totp      *methods.TOTPService
 	webauthn  *methods.WebAuthnService
 	oidc      OIDCAdapter
+	alerts    *events.AlertEnqueuer
+	telegram  *events.TelegramDispatcher
 	logger    *slog.Logger
 	csrfKey   []byte
 	distFS    fs.FS
+	startedAt time.Time
+	lockouts  *accountLockoutTracker
 }
 
 // OIDCAdapter exposes OIDC protocol handlers and key rotation cleanly without
@@ -63,6 +68,8 @@ type ServerDeps struct {
 	TOTP      *methods.TOTPService
 	WebAuthn  *methods.WebAuthnService
 	OIDC      OIDCAdapter
+	Alerts    *events.AlertEnqueuer
+	Telegram  *events.TelegramDispatcher
 	Logger    *slog.Logger
 }
 
@@ -85,9 +92,13 @@ func NewServer(deps ServerDeps) *Server {
 		totp:      deps.TOTP,
 		webauthn:  deps.WebAuthn,
 		oidc:      deps.OIDC,
+		alerts:    deps.Alerts,
+		telegram:  deps.Telegram,
 		logger:    logger,
 		csrfKey:   csrfKey,
 		distFS:    distSub,
+		startedAt: time.Now().UTC(),
+		lockouts:  newAccountLockoutTracker(deps.Config.Security.RateLimit),
 	}
 }
 
@@ -96,7 +107,9 @@ func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(SecurityHeaders(s.cfg))
 
-	authRL := newRateLimiter(60, time.Minute)
+	rlCfg := s.cfg.Security.RateLimit.WithDefaults()
+	generalRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
+	credRL := newRateLimiter(rlCfg.CredentialRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 
 	// Health & readiness probes
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -124,7 +137,7 @@ func (s *Server) Handler() http.Handler {
 			or.Get("/jwks", s.oidc.HandleJWKS)
 			or.Get("/authorize", s.oidc.HandleAuthorize)
 			or.Get("/authorize/resume", s.oidc.HandleAuthorizeResume)
-			or.With(authRL.middleware(s.cfg)).Post("/token", s.oidc.HandleToken)
+			or.With(generalRL.middleware(s, "oidc_token")).Post("/token", s.oidc.HandleToken)
 			or.Get("/userinfo", s.oidc.HandleUserInfo)
 			or.Post("/userinfo", s.oidc.HandleUserInfo)
 			or.Get("/end_session", s.oidc.HandleEndSession)
@@ -153,23 +166,23 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/logout", s.handleLogout)
 
 		api.Route("/auth", func(ar chi.Router) {
-			ar.Use(authRL.middleware(s.cfg))
-			ar.Get("/tx", s.handleAuthTx)
-			ar.Post("/password", s.handleAuthPassword)
-			ar.Post("/totp", s.handleAuthTOTP)
-			ar.Post("/recovery", s.handleAuthRecovery)
-			ar.Post("/webauthn/begin", s.handleAuthWebAuthnBegin)
-			ar.Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
-			ar.Post("/enroll", s.handleAuthEnroll)
+			ar.With(generalRL.middleware(s, "auth_tx")).Get("/tx", s.handleAuthTx)
+			ar.With(credRL.middleware(s, "auth_password")).Post("/password", s.handleAuthPassword)
+			ar.With(credRL.middleware(s, "auth_totp")).Post("/totp", s.handleAuthTOTP)
+			ar.With(credRL.middleware(s, "auth_recovery")).Post("/recovery", s.handleAuthRecovery)
+			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/begin", s.handleAuthWebAuthnBegin)
+			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
+			ar.With(credRL.middleware(s, "auth_enroll")).Post("/enroll", s.handleAuthEnroll)
 		})
 
 		api.Route("/account", func(acc chi.Router) {
 			acc.Use(s.requireSession)
+			acc.Get("/overview", s.handleAccountOverview)
 			acc.Get("/apps", s.handleAccountApps)
 			acc.Get("/credentials", s.handleAccountCredentials)
 			acc.Get("/sessions", s.handleAccountSessions)
 			acc.Delete("/sessions/{id}", s.handleAccountRevokeSession)
-			acc.Post("/password", s.handleAccountPassword)
+			acc.With(credRL.middleware(s, "account_password")).Post("/password", s.handleAccountPassword)
 			acc.Post("/totp/begin", s.handleAccountTOTPBegin)
 			acc.Post("/totp/confirm", s.handleAccountTOTPConfirm)
 			acc.Post("/recovery-codes/regenerate", s.handleAccountRegenerateRecoveryCodes)
@@ -180,6 +193,9 @@ func (s *Server) Handler() http.Handler {
 
 		api.Route("/admin", func(adm chi.Router) {
 			adm.Use(s.requireAdmin)
+			adm.Get("/overview", s.handleAdminOverview)
+			adm.Post("/backup", s.handleAdminBackup)
+			adm.With(credRL.middleware(s, "admin_notify_test")).Post("/notifications/test", s.handleAdminTestNotification)
 			adm.Get("/principals", s.handleAdminListPrincipals)
 			adm.Post("/principals", s.handleAdminCreatePrincipal)
 			adm.Get("/principals/{id}", s.handleAdminGetPrincipalDetail)

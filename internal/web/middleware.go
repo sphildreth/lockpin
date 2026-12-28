@@ -8,12 +8,14 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
 
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
 
@@ -139,16 +141,27 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			return
 		}
 		if !p.IsSystemAdmin {
+			now := time.Now().UTC()
+			ip := ClientIP(r, s.cfg)
 			_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
 				ID:                 crypto.NewUUIDv7(),
-				OccurredAt:         time.Now().UTC(),
+				OccurredAt:         now,
 				EventType:          "admin.access_denied",
 				ActorPrincipalID:   sess.ActorPrincipalID,
 				SubjectPrincipalID: p.ID,
-				IPAddr:             ClientIP(r, s.cfg),
+				IPAddr:             ip,
 				Outcome:            storage.AuditOutcomeDenied,
 				ReasonCode:         "not_system_admin",
 				MetadataJSON:       mustMarshal(map[string]string{"path": r.URL.Path}),
+			})
+			s.alerts.Notify(r.Context(), events.AlertPayload{
+				Severity:   "warning",
+				EventType:  "admin.access_denied",
+				ReasonCode: "not_system_admin",
+				Target:     p.Username,
+				IPAddr:     ip,
+				Detail:     "Non-admin user attempted " + r.URL.Path,
+				OccurredAt: now,
 			})
 			writeAPIError(w, http.StatusForbidden, "administrator privileges required")
 			return
@@ -157,41 +170,49 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	})
 }
 
-// simpleRateLimiter provides lightweight per-IP fixed-window limiting.
+// simpleRateLimiter provides lightweight, bounded per-IP fixed-window limiting.
 type simpleRateLimiter struct {
-	mu      sync.Mutex
-	window  time.Duration
-	limit   int
-	entries map[string]*rateEntry
+	mu         sync.Mutex
+	window     time.Duration
+	limit      int
+	maxEntries int
+	entries    map[string]*rateEntry
 }
 
 type rateEntry struct {
 	count   int
 	resetAt time.Time
+	logged  bool
 }
 
-func newRateLimiter(limit int, window time.Duration) *simpleRateLimiter {
+func newRateLimiter(limit int, window time.Duration, maxEntries int) *simpleRateLimiter {
+	if maxEntries <= 0 {
+		maxEntries = config.DefaultRateLimitMaxTrackedKeys
+	}
 	return &simpleRateLimiter{
-		window:  window,
-		limit:   limit,
-		entries: make(map[string]*rateEntry),
+		window:     window,
+		limit:      limit,
+		maxEntries: maxEntries,
+		entries:    make(map[string]*rateEntry),
 	}
 }
 
-func (rl *simpleRateLimiter) allow(ip string) bool {
+func (rl *simpleRateLimiter) allow(ip string, now time.Time) (allowed bool, retryAfter time.Duration, firstBlock bool) {
+	if rl.limit <= 0 || rl.window <= 0 {
+		return true, 0, false
+	}
 	if ip == "" {
 		ip = "unknown"
 	}
-	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if len(rl.entries) >= 4096 {
+	if len(rl.entries) >= rl.maxEntries {
 		for k, v := range rl.entries {
 			if now.After(v.resetAt) {
 				delete(rl.entries, k)
 			}
 		}
-		if len(rl.entries) >= 4096 {
+		if len(rl.entries) >= rl.maxEntries {
 			var oldestKey string
 			var oldestTime time.Time
 			first := true
@@ -210,25 +231,187 @@ func (rl *simpleRateLimiter) allow(ip string) bool {
 	e, ok := rl.entries[ip]
 	if !ok || now.After(e.resetAt) {
 		rl.entries[ip] = &rateEntry{count: 1, resetAt: now.Add(rl.window)}
-		return true
+		return true, 0, false
 	}
 	if e.count >= rl.limit {
-		return false
+		retry := e.resetAt.Sub(now)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		firstBlock = !e.logged
+		e.logged = true
+		return false, retry, firstBlock
 	}
 	e.count++
-	return true
+	return true, 0, false
 }
 
-func (rl *simpleRateLimiter) middleware(cfg *config.Config) func(http.Handler) http.Handler {
+func writeRateLimited(w http.ResponseWriter, retryAfter time.Duration, msg string) {
+	secs := int(retryAfter.Round(time.Second).Seconds())
+	if secs < 1 {
+		secs = 1
+	}
+	w.Header().Set("Retry-After", strconv.Itoa(secs))
+	writeAPIError(w, http.StatusTooManyRequests, msg)
+}
+
+func (rl *simpleRateLimiter) middleware(s *Server, bucket string) func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if !rl.allow(ClientIP(r, cfg)) {
-				writeAPIError(w, http.StatusTooManyRequests, "rate limit exceeded; try again shortly")
+			now := time.Now().UTC()
+			ip := ClientIP(r, s.cfg)
+			allowed, retryAfter, firstBlock := rl.allow(ip, now)
+			if !allowed {
+				if firstBlock {
+					_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
+						ID:           crypto.NewUUIDv7(),
+						OccurredAt:   now,
+						EventType:    "auth.rate_limited",
+						IPAddr:       ip,
+						Outcome:      storage.AuditOutcomeDenied,
+						ReasonCode:   "ip_rate_limit",
+						MetadataJSON: mustMarshal(map[string]string{"bucket": bucket, "path": r.URL.Path}),
+					})
+					s.alerts.Notify(r.Context(), events.AlertPayload{
+						Severity:   "warning",
+						EventType:  "auth.rate_limited",
+						ReasonCode: "ip_rate_limit",
+						Target:     bucket,
+						IPAddr:     ip,
+						Detail:     "Per-IP rate limit exceeded on " + r.URL.Path,
+						OccurredAt: now,
+					})
+				}
+				writeRateLimited(w, retryAfter, "rate limit exceeded; try again shortly")
 				return
 			}
 			next.ServeHTTP(w, r)
 		})
 	}
+}
+
+// accountLockoutTracker tracks consecutive credential failures per account/factor
+// key across all client IPs and applies exponential cooldown lockouts.
+type accountLockoutTracker struct {
+	mu           sync.Mutex
+	threshold    int
+	window       time.Duration
+	baseDuration time.Duration
+	maxDuration  time.Duration
+	maxEntries   int
+	entries      map[string]*lockoutEntry
+}
+
+type lockoutEntry struct {
+	failures     int
+	windowEnd    time.Time
+	lockedUntil  time.Time
+	lockoutCount int
+	lastSeen     time.Time
+}
+
+func newAccountLockoutTracker(cfg config.RateLimitConfig) *accountLockoutTracker {
+	c := cfg.WithDefaults()
+	return &accountLockoutTracker{
+		threshold:    c.AccountLockoutThreshold,
+		window:       c.AccountLockoutWindow.Std(),
+		baseDuration: c.AccountLockoutBaseDuration.Std(),
+		maxDuration:  c.AccountLockoutMaxDuration.Std(),
+		maxEntries:   c.MaxTrackedKeys,
+		entries:      make(map[string]*lockoutEntry),
+	}
+}
+
+func (lt *accountLockoutTracker) evictIfNeeded(now time.Time) {
+	if len(lt.entries) < lt.maxEntries {
+		return
+	}
+	for k, e := range lt.entries {
+		if now.After(e.windowEnd) && now.After(e.lockedUntil) {
+			delete(lt.entries, k)
+		}
+	}
+	if len(lt.entries) >= lt.maxEntries {
+		var oldestKey string
+		var oldestTime time.Time
+		first := true
+		for k, e := range lt.entries {
+			if first || e.lastSeen.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = e.lastSeen
+				first = false
+			}
+		}
+		if !first {
+			delete(lt.entries, oldestKey)
+		}
+	}
+}
+
+func (lt *accountLockoutTracker) Check(key string, now time.Time) (bool, time.Duration) {
+	if lt.threshold <= 0 || key == "" {
+		return false, 0
+	}
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	e, ok := lt.entries[key]
+	if !ok {
+		return false, 0
+	}
+	if now.Before(e.lockedUntil) {
+		retry := e.lockedUntil.Sub(now)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return true, retry
+	}
+	return false, 0
+}
+
+func (lt *accountLockoutTracker) RecordFailure(key string, now time.Time) (bool, time.Duration) {
+	if lt.threshold <= 0 || key == "" {
+		return false, 0
+	}
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	e, ok := lt.entries[key]
+	if !ok {
+		lt.evictIfNeeded(now)
+		e = &lockoutEntry{windowEnd: now.Add(lt.window)}
+		lt.entries[key] = e
+	} else if now.After(e.windowEnd) && now.After(e.lockedUntil) {
+		e.failures = 0
+		e.windowEnd = now.Add(lt.window)
+	}
+	e.failures++
+	e.lastSeen = now
+	if e.failures >= lt.threshold {
+		e.lockoutCount++
+		e.failures = 0
+		dur := lt.baseDuration
+		for i := 1; i < e.lockoutCount && dur < lt.maxDuration; i++ {
+			dur *= 2
+		}
+		if dur > lt.maxDuration {
+			dur = lt.maxDuration
+		}
+		if dur < time.Second {
+			dur = time.Second
+		}
+		e.lockedUntil = now.Add(dur)
+		e.windowEnd = now.Add(lt.window + dur)
+		return true, dur
+	}
+	return false, 0
+}
+
+func (lt *accountLockoutTracker) Reset(key string) {
+	if key == "" {
+		return
+	}
+	lt.mu.Lock()
+	defer lt.mu.Unlock()
+	delete(lt.entries, key)
 }
 
 func writeJSON(w http.ResponseWriter, status int, v any) {

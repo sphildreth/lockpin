@@ -11,7 +11,9 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -19,6 +21,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/directory"
+	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/methods"
 	"github.com/sphildreth/lockpin/internal/storage"
@@ -729,5 +732,599 @@ func TestPasswordChangeRequiresCurrentAndRevokesOtherSessions(t *testing.T) {
 	}
 	if s2.Authenticated {
 		t.Fatal("expected other session to be revoked after password change")
+	}
+}
+
+func TestAdminAndAccountOverviewDashboards(t *testing.T) {
+	h, _, rawInv := newTestServer(t)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	doJSON := func(method, path string, body any, ip string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.RemoteAddr = ip + ":12345"
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Unauthenticated overview requests must fail closed with 401.
+	if w := doJSON(http.MethodGet, "/api/v1/account/overview", nil, "198.51.100.1"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated account overview, got %d", w.Code)
+	}
+	if w := doJSON(http.MethodGet, "/api/v1/admin/overview", nil, "198.51.100.1"); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 for unauthenticated admin overview, got %d", w.Code)
+	}
+
+	// Enroll admin from IP 198.51.100.10.
+	w := doJSON(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice",
+		"email": "alice@example.com", "password": "alice secret password",
+	}, "198.51.100.10")
+	if w.Code != http.StatusOK {
+		t.Fatalf("enroll failed: %d %s", w.Code, w.Body.String())
+	}
+	var adminCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+
+	// Create non-admin user bob and sign him in from 198.51.100.20.
+	w = doJSON(http.MethodPost, "/api/v1/admin/principals", map[string]any{
+		"kind": "human", "username": "bob", "display_name": "Bob",
+		"email": "bob@example.com", "password": "bob secret password",
+	}, "198.51.100.10", adminCookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create bob failed: %d %s", w.Code, w.Body.String())
+	}
+	w = doJSON(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "bob", "password": "bob secret password",
+	}, "198.51.100.20")
+	var bobCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			bobCookie = c
+		}
+	}
+
+	// Non-admin must get 403 on admin overview.
+	if w := doJSON(http.MethodGet, "/api/v1/admin/overview", nil, "198.51.100.20", bobCookie); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin admin overview, got %d", w.Code)
+	}
+
+	// Bob requests /api/v1/account/overview from a DIFFERENT IP (198.51.100.99) -> ip_changed must be true.
+	w = doJSON(http.MethodGet, "/api/v1/account/overview", nil, "198.51.100.99", bobCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("account overview failed: %d %s", w.Code, w.Body.String())
+	}
+	var acctOv struct {
+		CurrentIP string `json:"current_ip"`
+		IPChanged bool   `json:"ip_changed"`
+		LastAuth  string `json:"last_auth_at"`
+		Stats     struct {
+			ActiveSessionsCount int `json:"active_sessions_count"`
+		} `json:"stats"`
+		Concerns []struct {
+			Code string `json:"code"`
+		} `json:"concerns"`
+		RecentActivity []struct {
+			EventType string `json:"event_type"`
+		} `json:"recent_activity"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &acctOv); err != nil {
+		t.Fatalf("unmarshal account overview: %v", err)
+	}
+	if !acctOv.IPChanged || acctOv.CurrentIP != "198.51.100.99" || acctOv.LastAuth == "" {
+		t.Fatalf("unexpected account overview: %+v", acctOv)
+	}
+	foundIPConcern, foundNoMFA := false, false
+	for _, c := range acctOv.Concerns {
+		if c.Code == "ip_changed" {
+			foundIPConcern = true
+		}
+		if c.Code == "no_mfa" {
+			foundNoMFA = true
+		}
+	}
+	if !foundIPConcern || !foundNoMFA {
+		t.Fatalf("expected ip_changed and no_mfa concerns, got %+v", acctOv.Concerns)
+	}
+
+	// Admin fetches /api/v1/admin/overview -> sees stats, concerns (admin without MFA + denied event), and recent_issues.
+	w = doJSON(http.MethodGet, "/api/v1/admin/overview", nil, "198.51.100.10", adminCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("admin overview failed: %d %s", w.Code, w.Body.String())
+	}
+	var admOv struct {
+		Stats struct {
+			PrincipalsTotal int `json:"principals_total"`
+			AdminsCount     int `json:"admins_count"`
+			RecentDenied24h int `json:"recent_denied_24h"`
+		} `json:"stats"`
+		Concerns []struct {
+			Code string `json:"code"`
+		} `json:"concerns"`
+		RecentIssues []struct {
+			EventType string `json:"event_type"`
+		} `json:"recent_issues"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &admOv); err != nil {
+		t.Fatalf("unmarshal admin overview: %v", err)
+	}
+	if admOv.Stats.PrincipalsTotal != 2 || admOv.Stats.AdminsCount != 1 || admOv.Stats.RecentDenied24h < 1 {
+		t.Fatalf("unexpected admin overview stats: %+v", admOv.Stats)
+	}
+	if len(admOv.RecentIssues) == 0 || len(admOv.Concerns) == 0 {
+		t.Fatalf("expected recent_issues and concerns in admin overview: %+v", admOv)
+	}
+}
+
+func TestAdminOnlineDecentDBBackup(t *testing.T) {
+	h, _, rawInv := newTestServer(t)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	doReq := func(method, path string, body any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Enroll admin.
+	w := doReq(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice",
+		"email": "alice@example.com", "password": "alice secret password",
+	})
+	var adminCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+
+	// Create non-admin user bob and verify 403.
+	_ = doReq(http.MethodPost, "/api/v1/admin/principals", map[string]any{
+		"kind": "human", "username": "bob", "display_name": "Bob", "password": "bob secret password",
+	}, adminCookie)
+	w = doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "bob", "password": "bob secret password",
+	})
+	var bobCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			bobCookie = c
+		}
+	}
+	if w := doReq(http.MethodPost, "/api/v1/admin/backup", nil, bobCookie); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin backup, got %d", w.Code)
+	}
+
+	// Admin triggers online backup -> 200 attachment with non-empty .ddb bytes.
+	w = doReq(http.MethodPost, "/api/v1/admin/backup", nil, adminCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 for online backup, got %d %s", w.Code, w.Body.String())
+	}
+	if !strings.Contains(w.Header().Get("Content-Disposition"), ".ddb") || w.Body.Len() == 0 {
+		t.Fatalf("expected non-empty .ddb attachment, got disp=%q len=%d", w.Header().Get("Content-Disposition"), w.Body.Len())
+	}
+
+	// Verify audit event recorded and DB remains usable after in-process reopen.
+	auditW := doReq(http.MethodGet, "/api/v1/admin/audit?event_type=admin.backup.created", nil, adminCookie)
+	if auditW.Code != http.StatusOK || !strings.Contains(auditW.Body.String(), "admin.backup.created") {
+		t.Fatalf("expected admin.backup.created audit event, got %d %s", auditW.Code, auditW.Body.String())
+	}
+}
+
+func TestAdminAuditSortAndFilter(t *testing.T) {
+	h, _, rawInv := newTestServer(t)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	doReq := func(method, path string, body any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	w := doReq(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice",
+		"email": "alice@example.com", "password": "alice secret password",
+	})
+	var adminCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+
+	// Create bob and trigger a denied login event.
+	w = doReq(http.MethodPost, "/api/v1/admin/principals", map[string]any{
+		"kind": "human", "username": "bob", "display_name": "Bob", "password": "bob secret password",
+	}, adminCookie)
+	var bob struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &bob)
+
+	_ = doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "bob", "password": "wrong password",
+	})
+
+	// Filter by outcome=denied and subject_id=bob.
+	w = doReq(http.MethodGet, "/api/v1/admin/audit?outcome=denied&subject_id="+bob.ID, nil, adminCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("filtered audit failed: %d %s", w.Code, w.Body.String())
+	}
+	var denied []struct {
+		EventType string `json:"event_type"`
+		Outcome   string `json:"outcome"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &denied); err != nil {
+		t.Fatal(err)
+	}
+	if len(denied) != 1 || denied[0].EventType != "auth.password_failed" || denied[0].Outcome != "denied" {
+		t.Fatalf("unexpected filtered audit rows: %+v", denied)
+	}
+
+	// Free-text search q=bad_password matches reason_code.
+	w = doReq(http.MethodGet, "/api/v1/admin/audit?q=bad_password", nil, adminCookie)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "auth.password_failed") {
+		t.Fatalf("expected search match for bad_password, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Sorting by event_type asc vs desc reverses order and invalid sort_by falls back safely.
+	wAsc := doReq(http.MethodGet, "/api/v1/admin/audit?sort_by=event_type&sort_dir=asc", nil, adminCookie)
+	wDesc := doReq(http.MethodGet, "/api/v1/admin/audit?sort_by=event_type&sort_dir=desc", nil, adminCookie)
+	wBad := doReq(http.MethodGet, "/api/v1/admin/audit?sort_by=DROP_TABLE&sort_dir=asc", nil, adminCookie)
+	if wAsc.Code != http.StatusOK || wDesc.Code != http.StatusOK || wBad.Code != http.StatusOK {
+		t.Fatalf("expected 200 for sort queries, got asc=%d desc=%d bad=%d", wAsc.Code, wDesc.Code, wBad.Code)
+	}
+	var ascRows, descRows []struct {
+		EventType string `json:"event_type"`
+	}
+	_ = json.Unmarshal(wAsc.Body.Bytes(), &ascRows)
+	_ = json.Unmarshal(wDesc.Body.Bytes(), &descRows)
+	if len(ascRows) < 2 || ascRows[0].EventType > ascRows[len(ascRows)-1].EventType {
+		t.Fatalf("expected ascending event_type order, got %+v", ascRows)
+	}
+	if len(descRows) < 2 || descRows[0].EventType < descRows[len(descRows)-1].EventType {
+		t.Fatalf("expected descending event_type order, got %+v", descRows)
+	}
+}
+
+func TestBruteForceRateLimitingAndAccountLockout(t *testing.T) {
+	h, store, rawInv := newTestServer(t)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	doReq := func(method, path string, body any, ip string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.RemoteAddr = ip + ":12345"
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	w := doReq(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice",
+		"email": "alice@example.com", "password": "alice secret password",
+	}, "198.51.100.1")
+	if w.Code != http.StatusOK {
+		t.Fatalf("enroll failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Default account_lockout_threshold is 5 across DIFFERENT client IPs.
+	for i := 1; i <= 4; i++ {
+		fw := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+			"username": "alice", "password": "wrong password",
+		}, "203.0.113."+strconv.Itoa(i))
+		if fw.Code != http.StatusUnauthorized {
+			t.Fatalf("attempt %d: expected 401, got %d %s", i, fw.Code, fw.Body.String())
+		}
+	}
+	// 5th failure triggers account lockout -> 429 with Retry-After.
+	lockW := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "alice", "password": "wrong password",
+	}, "203.0.113.5")
+	if lockW.Code != http.StatusTooManyRequests || lockW.Header().Get("Retry-After") == "" {
+		t.Fatalf("expected 429 + Retry-After on lockout, got %d retry=%q %s", lockW.Code, lockW.Header().Get("Retry-After"), lockW.Body.String())
+	}
+	// Even with the CORRECT password from yet another IP, alice remains locked out.
+	stillLocked := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "alice", "password": "alice secret password",
+	}, "203.0.113.6")
+	if stillLocked.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected locked account to stay 429 from new IP, got %d", stillLocked.Code)
+	}
+
+	// Verify per-IP credential rate limit (default 10/min) triggers 429 + Retry-After.
+	var gotIP429 bool
+	for i := 0; i < 12; i++ {
+		rw := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+			"username": "unknown-" + strconv.Itoa(i), "password": "wrong password",
+		}, "192.0.2.50")
+		if rw.Code == http.StatusTooManyRequests && rw.Header().Get("Retry-After") != "" {
+			gotIP429 = true
+			break
+		}
+	}
+	if !gotIP429 {
+		t.Fatal("expected per-IP credential rate limit to return 429 with Retry-After")
+	}
+
+	// Both account_locked and ip_rate_limit audit events should be recorded.
+	evs, err := store.ListAuditEvents(context.Background(), storage.AuditFilter{EventType: "auth.rate_limited", Limit: 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawLockout, sawIPLimit bool
+	for _, ev := range evs {
+		if ev.ReasonCode == "account_locked" {
+			sawLockout = true
+		}
+		if ev.ReasonCode == "ip_rate_limit" {
+			sawIPLimit = true
+		}
+	}
+	if !sawLockout || !sawIPLimit {
+		t.Fatalf("expected both account_locked and ip_rate_limit audit events, got %+v", evs)
+	}
+}
+
+func TestTelegramAlertsAndTestEndpoint(t *testing.T) {
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "tg.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	var received atomic.Int32
+	tgSrv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		received.Add(1)
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(`{"ok":true}`))
+	}))
+	defer tgSrv.Close()
+
+	mk := make([]byte, crypto.MasterKeySize)
+	_, _ = rand.Read(mk)
+	env, _ := crypto.NewEnvelope(mk)
+	kp, _ := crypto.GenerateSigningKey(crypto.AlgRS256)
+	rawInv, invHash, _ := crypto.GenerateToken(32)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	if err := s.Bootstrap(ctx, []storage.SigningKey{{
+		KID: kp.KID, Alg: string(kp.Alg), Status: storage.KeyStatusActive,
+		PublicJWKJSON: kp.PublicJWKJSON, PrivateKeyCiphertext: []byte("enc"), CreatedAt: now,
+	}}, storage.Invitation{
+		ID: crypto.NewUUIDv7(), TokenSHA256: invHash, PresetGroups: []string{}, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	buildSrv := func(enabled bool) http.Handler {
+		cfg := &config.Config{
+			Issuer:               "http://localhost:8080",
+			DevInsecureLocalhost: true,
+			Security: config.SecurityConfig{
+				MasterKey:          strings.Repeat("ab", 32),
+				SessionIdleTimeout: config.Duration(12 * time.Hour),
+				SessionMaxLifetime: config.Duration(168 * time.Hour),
+				PasswordMinLength:  12,
+				Argon2MemoryKiB:    19456,
+				Argon2Iterations:   2,
+				Argon2Parallelism:  1,
+			},
+			Storage: config.StorageConfig{
+				Provider: config.ProviderDecentDB,
+				DecentDB: config.DecentDBConfig{Path: "/tmp/test.ddb"},
+			},
+			Logging: config.LoggingConfig{Level: "info", Format: "json"},
+			Notifications: config.NotificationsConfig{
+				Telegram: config.TelegramConfig{
+					Enabled:     enabled,
+					BotToken:    "123:test-token",
+					ChatID:      "-1001",
+					APIBaseURL:  tgSrv.URL,
+					Timeout:     config.Duration(5 * time.Second),
+					DedupWindow: config.Duration(5 * time.Minute),
+					Events:      config.DefaultTelegramEvents(),
+				},
+			},
+		}
+		if err := cfg.Validate(); err != nil {
+			t.Fatal(err)
+		}
+		fastArgon := crypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1}
+		dir := directory.NewService(s, directory.Options{ArgonParams: fastArgon, MinPasswordLen: 12, Issuer: cfg.Issuer})
+		acc := access.NewService(s, cfg.Issuer, fastArgon)
+		pw := methods.NewPasswordVerifier(s, fastArgon, 12)
+		totpSvc := methods.NewTOTPService(s, env, "LockPin")
+		waSvc, err := methods.NewWebAuthnService(s, "LockPin", cfg.WebAuthnRPID(), cfg.IssuerOrigin())
+		if err != nil {
+			t.Fatal(err)
+		}
+		loginSvc := login.NewService(s, dir, acc, pw, totpSvc, waSvc, cfg)
+		tgDisp := events.NewTelegramDispatcher(cfg.Notifications.Telegram, cfg.Notifications.Telegram.BotToken, nil)
+		alertEnq := events.NewAlertEnqueuer(s, cfg.Notifications.Telegram, cfg.Issuer, nil)
+		return NewServer(ServerDeps{
+			Config:    cfg,
+			Store:     s,
+			Directory: dir,
+			Access:    acc,
+			Login:     loginSvc,
+			Passwords: pw,
+			TOTP:      totpSvc,
+			WebAuthn:  waSvc,
+			Alerts:    alertEnq,
+			Telegram:  tgDisp,
+		}).Handler()
+	}
+
+	h := buildSrv(true)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+	doReq := func(handler http.Handler, method, path string, body any, ip string, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.RemoteAddr = ip + ":12345"
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		handler.ServeHTTP(w, req)
+		return w
+	}
+
+	// Enroll admin + create non-admin bob.
+	w := doReq(h, http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice",
+		"email": "alice@example.com", "password": "alice secret password",
+	}, "198.51.100.1")
+	var adminCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+	_ = doReq(h, http.MethodPost, "/api/v1/admin/principals", map[string]any{
+		"kind": "human", "username": "bob", "display_name": "Bob", "password": "bob secret password",
+	}, "198.51.100.1", adminCookie)
+	w = doReq(h, http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "bob", "password": "bob secret password",
+	}, "198.51.100.2")
+	var bobCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			bobCookie = c
+		}
+	}
+
+	// Non-admin calling test notification -> 403 and enqueues admin.access_denied alert.
+	if w := doReq(h, http.MethodPost, "/api/v1/admin/notifications/test", nil, "198.51.100.2", bobCookie); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin test alert, got %d", w.Code)
+	}
+
+	// Trigger account lockout for bob -> enqueues alert.security outbox message.
+	for i := 1; i <= 5; i++ {
+		_ = doReq(h, http.MethodPost, "/api/v1/auth/password", map[string]string{
+			"username": "bob", "password": "wrong password",
+		}, "203.0.113."+strconv.Itoa(i))
+	}
+	msgs, err := s.ClaimOutboxMessages(ctx, 20, time.Now().UTC().Add(time.Second), time.Now().UTC().Add(time.Minute))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var sawLockoutAlert, sawAdminDeniedAlert bool
+	for _, m := range msgs {
+		if m.Topic != "alert.security" {
+			continue
+		}
+		if strings.Contains(m.PayloadJSON, "account_locked") {
+			sawLockoutAlert = true
+		}
+		if strings.Contains(m.PayloadJSON, "admin.access_denied") {
+			sawAdminDeniedAlert = true
+		}
+	}
+	if !sawLockoutAlert || !sawAdminDeniedAlert {
+		t.Fatalf("expected account_locked and admin.access_denied outbox alerts, got %+v", msgs)
+	}
+
+	// Admin test notification -> 200 and hits mock Telegram server.
+	w = doReq(h, http.MethodPost, "/api/v1/admin/notifications/test", nil, "198.51.100.1", adminCookie)
+	if w.Code != http.StatusOK || received.Load() != 1 {
+		t.Fatalf("expected 200 and 1 telegram POST, got code=%d received=%d body=%s", w.Code, received.Load(), w.Body.String())
+	}
+
+	// Overview exposes telegram_enabled: true.
+	ovW := doReq(h, http.MethodGet, "/api/v1/admin/overview", nil, "198.51.100.1", adminCookie)
+	if !strings.Contains(ovW.Body.String(), `"telegram_enabled":true`) {
+		t.Fatalf("expected telegram_enabled:true in overview, got %s", ovW.Body.String())
+	}
+
+	// Disabled Telegram -> 400 on test endpoint.
+	hDisabled := buildSrv(false)
+	csrfTok2, csrfCookie2 := fetchCSRF(t, hDisabled)
+	req := httptest.NewRequest(http.MethodPost, "/api/v1/admin/notifications/test", nil)
+	req.AddCookie(csrfCookie2)
+	req.AddCookie(adminCookie)
+	req.Header.Set("X-LockPin-CSRF", csrfTok2)
+	wDis := httptest.NewRecorder()
+	hDisabled.ServeHTTP(wDis, req)
+	if wDis.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when telegram disabled, got %d %s", wDis.Code, wDis.Body.String())
 	}
 }

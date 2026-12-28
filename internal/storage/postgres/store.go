@@ -1265,8 +1265,12 @@ func (s *Store) GetPendingTxByRefHash(ctx context.Context, refSHA256 []byte, now
 }
 
 func (s *Store) UpdatePendingTx(ctx context.Context, t storage.PendingAuthTransaction) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET webauthn_session_json=$1, authenticated_principal_id=$2, completed_amr=$3 WHERE id=$4`,
-		nullString(t.WebAuthnSessionJSON), nullString(t.AuthenticatedPrincipalID), mustJSON(t.CompletedAMR, "[]"), t.ID)
+	paramsJSON := t.OIDCParamsJSON
+	if paramsJSON == "" {
+		paramsJSON = "{}"
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET webauthn_session_json=$1, authenticated_principal_id=$2, completed_amr=$3, oidc_params_json=$4 WHERE id=$5`,
+		nullString(t.WebAuthnSessionJSON), nullString(t.AuthenticatedPrincipalID), mustJSON(t.CompletedAMR, "[]"), paramsJSON, t.ID)
 	return err
 }
 
@@ -1807,8 +1811,17 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter storage.AuditFilter)
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
+	sortCol := "occurred_at"
+	switch filter.SortBy {
+	case "event_type", "outcome", "reason_code", "ip_addr", "occurred_at":
+		sortCol = filter.SortBy
+	}
+	sortDir := "DESC"
+	if strings.EqualFold(filter.SortDir, "asc") {
+		sortDir = "ASC"
+	}
 	args = append(args, limit, offset)
-	q += fmt.Sprintf(" ORDER BY occurred_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	q += fmt.Sprintf(" ORDER BY %s %s, id DESC LIMIT $%d OFFSET $%d", sortCol, sortDir, len(args)-1, len(args))
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {

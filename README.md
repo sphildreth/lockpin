@@ -161,7 +161,7 @@ Running `lockpin` with no arguments prints full help text for every command (usa
 | `lockpin serve [--config lockpin.yaml]` | Verifies the database is initialized and active signing keys decrypt with the master key, starts the outbox worker, and serves HTTP with graceful shutdown. **Fails closed** on missing, empty, locked, or mismatched storage. |
 | `lockpin migrate [--config lockpin.yaml]` | Applies pending forward database schema migrations idempotently up to the binary's expected version and prints the previous and current versions. |
 | `lockpin doctor [--config lockpin.yaml]` | Validates config, HTTPS issuer alignment, `master_key_file` permissions (`0600`/`0400`), database initialization, and signing key decryption. |
-| `lockpin backup [--config lockpin.yaml] --out <path>` | Produces an online consistent backup for `decentdb` (`Checkpoint` + `SaveAs`). For `postgres`, checks `pg_dump` readiness and prints the exact command. |
+| `lockpin backup [--config lockpin.yaml] --out <path>` | Produces a consistent **offline** backup for `decentdb` (`Checkpoint` + `SaveAs`; stop `lockpin serve` first, or use `POST /api/v1/admin/backup` / Admin → Overview for an online backup of a running server). For `postgres`, checks `pg_dump` readiness and prints the exact command. |
 | `lockpin verify-backup [--config lockpin.yaml] --file <path>` | Opens the backup and confirms active `RS256` and `EdDSA` signing keys decrypt cleanly under the configured master key. |
 | `lockpin keygen [--out <path>] [--force]` | Generates a 32-byte (64-char hex) master encryption key. Writes mode `0600` to `--out` (refusing to overwrite without `--force`) or prints to stdout. |
 | `lockpin notices` | Prints the embedded third-party license attribution archive (also served at `GET /notices`). |
@@ -183,11 +183,27 @@ Copy [`lockpin.example.yaml`](lockpin.example.yaml) to `lockpin.yaml` and supply
 | `security.session_idle_timeout` | `LOCKPIN_SESSION_IDLE_TIMEOUT` | `12h` | Idle expiration for browser sessions. |
 | `security.session_max_lifetime` | `LOCKPIN_SESSION_MAX_LIFETIME` | `168h` | Must be `>= session_idle_timeout`. |
 | `security.personas_enabled` | `LOCKPIN_PERSONAS_ENABLED` | `false` | Hard v1 kill-switch keeping `synthetic` principals disabled. |
+| `security.rate_limit.general_requests_per_window` | `LOCKPIN_RATE_LIMIT_GENERAL_REQUESTS` | `60` | Per-IP limit for `/oidc/token`, `/api/v1/auth/tx`, and `/api/v1/auth/webauthn/*`. |
+| `security.rate_limit.credential_requests_per_window` | `LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS` | `10` | Per-IP limit for `/password`, `/totp`, `/recovery`, `/enroll`, and `/account/password`. |
+| `security.rate_limit.window` | `LOCKPIN_RATE_LIMIT_WINDOW` | `1m` | Window length for per-IP rate limiters. |
+| `security.rate_limit.max_tracked_keys` | `LOCKPIN_RATE_LIMIT_MAX_TRACKED_KEYS` | `4096` | Bound on in-memory IP and account lockout entries. |
+| `security.rate_limit.account_lockout_threshold` | `LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD` | `5` | Consecutive failures per account/factor before exponential lockout. |
+| `security.rate_limit.account_lockout_window` | `LOCKPIN_ACCOUNT_LOCKOUT_WINDOW` | `15m` | Failure counting window for account lockout. |
+| `security.rate_limit.account_lockout_base_duration` | `LOCKPIN_ACCOUNT_LOCKOUT_BASE_DURATION` | `1m` | Initial cooldown duration on lockout (doubles per repeat lockout). |
+| `security.rate_limit.account_lockout_max_duration` | `LOCKPIN_ACCOUNT_LOCKOUT_MAX_DURATION` | `15m` | Maximum cooldown duration on repeated lockouts. |
 | `storage.provider` | `LOCKPIN_STORAGE_PROVIDER` | *(required)* | Explicitly `decentdb` or `postgres`; never auto-switches. |
 | `storage.decentdb.path` | `LOCKPIN_DECENTDB_PATH` | *(required for decentdb)* | Path to `.ddb` file (uses `<path>.lock` exclusive `flock`). |
 | `storage.postgres.dsn_file` | `LOCKPIN_POSTGRES_DSN_FILE` / `LOCKPIN_POSTGRES_DSN` | *(required for postgres)* | PostgreSQL connection string. |
 | `logging.level` / `format` | `LOCKPIN_LOG_LEVEL` / `LOCKPIN_LOG_FORMAT` | `info` / `json` | `log/slog` level (`debug`–`error`) and format (`json` or `text`). |
 | `smtp.enabled` | `LOCKPIN_SMTP_ENABLED` | `false` | Optional SMTP delivery for transactional outbox emails (`email.invite`, `email.recovery`). |
+| `notifications.telegram.enabled` | `LOCKPIN_TELEGRAM_ENABLED` | `false` | Optional Telegram Bot API delivery for security alerts (`alert.security`, `alert.test`). |
+| `notifications.telegram.bot_token_file` | `LOCKPIN_TELEGRAM_BOT_TOKEN_FILE` / `LOCKPIN_TELEGRAM_BOT_TOKEN` | *(required if enabled)* | Path to bot token (`0600` or `0400` permissions) or env override; never logged or exposed in the UI. |
+| `notifications.telegram.chat_id` | `LOCKPIN_TELEGRAM_CHAT_ID` | *(required if enabled)* | Target user, group, or supergroup/channel ID. |
+| `notifications.telegram.thread_id` | `LOCKPIN_TELEGRAM_THREAD_ID` | `0` | Optional forum topic ID for Telegram supergroups. |
+| `notifications.telegram.api_base_url` | `LOCKPIN_TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Telegram Bot API base URL (HTTPS required except localhost dev). |
+| `notifications.telegram.timeout` | `LOCKPIN_TELEGRAM_TIMEOUT` | `10s` | Per-request HTTP timeout for Telegram delivery. |
+| `notifications.telegram.dedup_window` | `LOCKPIN_TELEGRAM_DEDUP_WINDOW` | `5m` | Cooldown per `(event_type, target, ip)` to suppress alert storms. |
+| `notifications.telegram.events` | `LOCKPIN_TELEGRAM_EVENTS` | *(security defaults)* | Comma-separated allowlist of event types (`auth.rate_limited`, `oidc.refresh_reuse_detected`, `admin.access_denied`, `credential.webauthn_failed`, `auth.webauthn_failed`, `admin.sessions.revoke_all`, `signing_key.rotated`). |
 
 ## Architecture
 

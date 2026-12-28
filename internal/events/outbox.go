@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/smtp"
+	"strings"
 	"time"
 
 	"github.com/sphildreth/lockpin/internal/config"
@@ -71,6 +72,46 @@ func (d *SMTPDispatcher) Dispatch(_ context.Context, msg storage.OutboxMessage) 
 		auth = smtp.PlainAuth("", d.cfg.Username, d.password, d.cfg.Host)
 	}
 	return smtp.SendMail(addr, auth, d.cfg.From, []string{to}, []byte(raw))
+}
+
+// TopicRouterDispatcher routes email.* topics to SMTPDispatcher and alert.* topics
+// to TelegramDispatcher. Nil/disabled targets are logged and skipped cleanly.
+type TopicRouterDispatcher struct {
+	smtp     Dispatcher
+	telegram Dispatcher
+	logger   *slog.Logger
+}
+
+// NewTopicRouterDispatcher constructs a TopicRouterDispatcher.
+func NewTopicRouterDispatcher(smtpDispatcher, telegramDispatcher Dispatcher, logger *slog.Logger) *TopicRouterDispatcher {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &TopicRouterDispatcher{
+		smtp:     smtpDispatcher,
+		telegram: telegramDispatcher,
+		logger:   logger,
+	}
+}
+
+func (r *TopicRouterDispatcher) Dispatch(ctx context.Context, msg storage.OutboxMessage) error {
+	switch {
+	case strings.HasPrefix(msg.Topic, "email."):
+		if r.smtp == nil {
+			r.logger.Info("outbox skipped (no email dispatcher)", "topic", msg.Topic, "id", msg.ID)
+			return nil
+		}
+		return r.smtp.Dispatch(ctx, msg)
+	case strings.HasPrefix(msg.Topic, "alert."):
+		if r.telegram == nil {
+			r.logger.Info("outbox skipped (no alert dispatcher)", "topic", msg.Topic, "id", msg.ID)
+			return nil
+		}
+		return r.telegram.Dispatch(ctx, msg)
+	default:
+		r.logger.Info("outbox skipped (unrouted topic)", "topic", msg.Topic, "id", msg.ID)
+		return nil
+	}
 }
 
 // OutboxWorker polls outbox_messages and dispatches outside database transactions.

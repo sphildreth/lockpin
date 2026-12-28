@@ -152,6 +152,10 @@ export function LoginPage() {
           id: assertion.id,
           rawId: bytesToBase64url(assertion.rawId),
           type: assertion.type,
+          clientExtensionResults:
+            typeof assertion.getClientExtensionResults === 'function'
+              ? assertion.getClientExtensionResults()
+              : {},
           response: {
             authenticatorData: bytesToBase64url(resp.authenticatorData),
             clientDataJSON: bytesToBase64url(resp.clientDataJSON),

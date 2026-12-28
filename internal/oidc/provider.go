@@ -21,6 +21,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/access"
 	"github.com/sphildreth/lockpin/internal/config"
 	lockcrypto "github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
@@ -51,6 +52,12 @@ type Provider struct {
 	login    *login.Service
 	keys     *KeyManager
 	sessions SessionResolver
+	alerts   *events.AlertEnqueuer
+}
+
+// SetAlerts attaches an optional AlertEnqueuer for high-priority OIDC security alerts.
+func (p *Provider) SetAlerts(a *events.AlertEnqueuer) {
+	p.alerts = a
 }
 
 // NewProvider constructs an OIDC Provider.
@@ -454,6 +461,17 @@ func (p *Provider) handleRefreshGrant(w http.ResponseWriter, r *http.Request, ap
 		ExpectedApplicationID: app.ID,
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrRefreshReuseDetected) && p.alerts != nil {
+			p.alerts.Notify(ctx, events.AlertPayload{
+				Severity:   "critical",
+				EventType:  "oidc.refresh_reuse_detected",
+				ReasonCode: "token_replay",
+				Target:     app.Slug,
+				IPAddr:     clientIP,
+				Detail:     "Refresh token reuse detected; grant family revoked.",
+				OccurredAt: now,
+			})
+		}
 		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 		return
 	}

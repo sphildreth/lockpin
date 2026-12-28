@@ -123,7 +123,7 @@ func (s *WebAuthnService) BeginRegistration(ctx context.Context, principal stora
 		opts = []webauthn.RegistrationOption{
 			webauthn.WithAuthenticatorSelection(protocol.AuthenticatorSelection{
 				ResidentKey:      protocol.ResidentKeyRequirementRequired,
-				UserVerification: protocol.VerificationRequired,
+				UserVerification: protocol.VerificationPreferred,
 			}),
 		}
 	}
@@ -159,13 +159,17 @@ func (s *WebAuthnService) FinishRegistration(ctx context.Context, principal stor
 	if strings.TrimSpace(name) == "" {
 		name = "Passkey"
 	}
+	aaguid := cred.Authenticator.AAGUID
+	if aaguid == nil {
+		aaguid = []byte{}
+	}
 	stored := storage.WebAuthnCredential{
 		ID:             crypto.NewUUIDv7(),
 		PrincipalID:    principal.ID,
 		Name:           strings.TrimSpace(name),
 		CredentialID:   cred.ID,
 		PublicKeyCBOR:  cred.PublicKey,
-		AAGUID:         cred.Authenticator.AAGUID,
+		AAGUID:         aaguid,
 		SignCount:      int64(cred.Authenticator.SignCount),
 		Discoverable:   discoverable,
 		BackupEligible: cred.Flags.BackupEligible,
@@ -185,7 +189,7 @@ func (s *WebAuthnService) BeginLogin(ctx context.Context, principal storage.Prin
 	if err != nil {
 		return nil, "", err
 	}
-	assertion, sessionData, err := s.wa.BeginLogin(u)
+	assertion, sessionData, err := s.wa.BeginLogin(u, webauthn.WithUserVerification(protocol.VerificationPreferred))
 	if err != nil {
 		return nil, "", err
 	}
@@ -229,7 +233,7 @@ func (s *WebAuthnService) FinishLogin(ctx context.Context, principal storage.Pri
 
 // BeginDiscoverableLogin starts a passwordless discoverable passkey assertion.
 func (s *WebAuthnService) BeginDiscoverableLogin() (*protocol.CredentialAssertion, string, error) {
-	assertion, sessionData, err := s.wa.BeginDiscoverableLogin()
+	assertion, sessionData, err := s.wa.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationPreferred))
 	if err != nil {
 		return nil, "", err
 	}

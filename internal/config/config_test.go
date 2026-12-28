@@ -227,3 +227,124 @@ func TestNewLoggerFormats(t *testing.T) {
 		t.Fatalf("unexpected text log output: %q", textBuf.String())
 	}
 }
+
+func TestRateLimitConfigEnvAndValidation(t *testing.T) {
+	clearLockPinEnv(t)
+	cfgPath := writeTempFile(t, "lockpin.yaml", `
+issuer: "https://auth.lab.example.com"
+security:
+  master_key_file: "/run/secrets/key"
+  rate_limit:
+    general_requests_per_window: 100
+    credential_requests_per_window: 8
+    window: "2m"
+    account_lockout_threshold: 4
+    account_lockout_base_duration: "30s"
+    account_lockout_max_duration: "10m"
+storage:
+  provider: "decentdb"
+  decentdb:
+    path: "/tmp/lockpin.ddb"
+`)
+	t.Setenv("LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS", "6")
+	t.Setenv("LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD", "3")
+
+	cfg, err := Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	rl := cfg.Security.RateLimit
+	if rl.GeneralRequestsPerWindow != 100 || rl.CredentialRequestsPerWindow != 6 || rl.AccountLockoutThreshold != 3 {
+		t.Fatalf("unexpected rate limit config: %+v", rl)
+	}
+	if rl.Window.Std() != 2*time.Minute || rl.AccountLockoutBaseDuration.Std() != 30*time.Second || rl.AccountLockoutMaxDuration.Std() != 10*time.Minute {
+		t.Fatalf("unexpected rate limit durations: %+v", rl)
+	}
+	if rl.MaxTrackedKeys != DefaultRateLimitMaxTrackedKeys {
+		t.Fatalf("expected default max_tracked_keys=%d, got %d", DefaultRateLimitMaxTrackedKeys, rl.MaxTrackedKeys)
+	}
+
+	// Reject max < base.
+	t.Setenv("LOCKPIN_ACCOUNT_LOCKOUT_MAX_DURATION", "10s")
+	if _, err := Load(cfgPath, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "account_lockout_max_duration") {
+		t.Fatalf("expected validation error for max < base, got %v", err)
+	}
+}
+
+func TestTelegramConfigEnvValidationAndTokenResolution(t *testing.T) {
+	clearLockPinEnv(t)
+	tokenFile := writeTempFile(t, "tg_token", "123456:ABCDEF-secret-token\n")
+	cfgPath := writeTempFile(t, "lockpin.yaml", `
+issuer: "https://auth.lab.example.com"
+security:
+  master_key_file: "/run/secrets/key"
+storage:
+  provider: "decentdb"
+  decentdb:
+    path: "/tmp/lockpin.ddb"
+notifications:
+  telegram:
+    enabled: true
+    bot_token_file: "`+tokenFile+`"
+    chat_id: "-1001234567890"
+    thread_id: 42
+    timeout: "7s"
+    dedup_window: "2m"
+`)
+
+	cfg, err := Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	tg := cfg.Notifications.Telegram
+	if !tg.Enabled || tg.ChatID != "-1001234567890" || tg.ThreadID != 42 {
+		t.Fatalf("unexpected telegram config: %+v", tg)
+	}
+	if tg.APIBaseURL != DefaultTelegramAPIBaseURL {
+		t.Fatalf("expected default api_base_url %q, got %q", DefaultTelegramAPIBaseURL, tg.APIBaseURL)
+	}
+	if tg.Timeout.Std() != 7*time.Second || tg.DedupWindow.Std() != 2*time.Minute {
+		t.Fatalf("unexpected telegram durations: timeout=%v dedup=%v", tg.Timeout.Std(), tg.DedupWindow.Std())
+	}
+	if len(tg.Events) != len(DefaultTelegramEvents()) {
+		t.Fatalf("expected default events, got %v", tg.Events)
+	}
+	tok, err := cfg.ResolveTelegramBotToken()
+	if err != nil || tok != "123456:ABCDEF-secret-token" {
+		t.Fatalf("unexpected resolved token: %q err=%v", tok, err)
+	}
+
+	// Env overrides.
+	t.Setenv("LOCKPIN_TELEGRAM_BOT_TOKEN", "999999:env-override-token")
+	t.Setenv("LOCKPIN_TELEGRAM_EVENTS", "auth.rate_limited, oidc.refresh_reuse_detected")
+	t.Setenv("LOCKPIN_TELEGRAM_THREAD_ID", "77")
+	cfg, err = Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected env override error: %v", err)
+	}
+	if len(cfg.Notifications.Telegram.Events) != 2 || cfg.Notifications.Telegram.ThreadID != 77 {
+		t.Fatalf("unexpected env override config: %+v", cfg.Notifications.Telegram)
+	}
+	if tok, err := cfg.ResolveTelegramBotToken(); err != nil || tok != "999999:env-override-token" {
+		t.Fatalf("expected env token override, got %q err=%v", tok, err)
+	}
+
+	// Validation rejections.
+	t.Setenv("LOCKPIN_TELEGRAM_CHAT_ID", "")
+	if _, err := Load(cfgPath, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "chat_id") {
+		t.Fatalf("expected chat_id validation error, got %v", err)
+	}
+	t.Setenv("LOCKPIN_TELEGRAM_CHAT_ID", "-1001")
+	t.Setenv("LOCKPIN_TELEGRAM_API_BASE_URL", "http://api.telegram.org")
+	if _, err := Load(cfgPath, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "https") {
+		t.Fatalf("expected https validation error, got %v", err)
+	}
+	t.Setenv("LOCKPIN_TELEGRAM_API_BASE_URL", "http://127.0.0.1:9999")
+	if _, err := Load(cfgPath, LoadOptions{DevInsecureLocalhost: true}); err != nil {
+		t.Fatalf("expected loopback http allowed with dev flag, got %v", err)
+	}
+	t.Setenv("LOCKPIN_TELEGRAM_THREAD_ID", "-5")
+	if _, err := Load(cfgPath, LoadOptions{DevInsecureLocalhost: true}); err == nil || !strings.Contains(err.Error(), "thread_id") {
+		t.Fatalf("expected thread_id validation error, got %v", err)
+	}
+}
