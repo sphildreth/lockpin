@@ -131,8 +131,8 @@ func (s *Server) requireSession(next http.Handler) http.Handler {
 	})
 }
 
-// requireAdmin enforces is_system_admin on every /api/v1/admin/* endpoint and
-// records a 'denied' audit event for non-admin callers (T20).
+// requireAdmin enforces is_system_admin and (when enabled) fresh MFA on every
+// /api/v1/admin/* endpoint, recording 'denied' audit events for failures (T20).
 func (s *Server) requireAdmin(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		sess, p, ok := s.currentSession(r)
@@ -141,33 +141,111 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 			return
 		}
 		if !p.IsSystemAdmin {
-			now := time.Now().UTC()
-			ip := ClientIP(r, s.cfg)
-			_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
-				ID:                 crypto.NewUUIDv7(),
-				OccurredAt:         now,
-				EventType:          "admin.access_denied",
-				ActorPrincipalID:   sess.ActorPrincipalID,
-				SubjectPrincipalID: p.ID,
-				IPAddr:             ip,
-				Outcome:            storage.AuditOutcomeDenied,
-				ReasonCode:         "not_system_admin",
-				MetadataJSON:       mustMarshal(map[string]string{"path": r.URL.Path}),
-			})
-			s.alerts.Notify(r.Context(), events.AlertPayload{
-				Severity:   "warning",
-				EventType:  "admin.access_denied",
-				ReasonCode: "not_system_admin",
-				Target:     p.Username,
-				IPAddr:     ip,
-				Detail:     "Non-admin user attempted " + r.URL.Path,
-				OccurredAt: now,
-			})
-			writeAPIError(w, http.StatusForbidden, "administrator privileges required")
+			s.denyAdminAccess(w, r, sess, p, "not_system_admin", http.StatusForbidden, "administrator privileges required", "")
 			return
+		}
+		if s.cfg.Security.AdminMFARequired() {
+			now := time.Now().UTC()
+			latest := sessionMFATime(sess)
+			if latest == nil {
+				if sess.LastWebAuthnAt != nil {
+					s.denyAdminAccess(w, r, sess, p, "mfa_step_up_required", http.StatusForbidden,
+						"Your passkey did not report user verification (UV); confirm your password or TOTP code to complete MFA for administrator access",
+						"admin_mfa_step_up_required")
+					return
+				}
+				s.denyAdminAccess(w, r, sess, p, "mfa_required", http.StatusForbidden,
+					"MFA is required for administrator access; enroll TOTP or a passkey in Account Security",
+					"admin_mfa_required")
+				return
+			}
+			maxAge := s.cfg.Security.AdminMFAMaxAge.Std()
+			if isSensitiveAdminAction(r.Method, r.URL.Path) && s.cfg.Security.AdminSensitiveMFAMaxAge.Std() > 0 {
+				maxAge = s.cfg.Security.AdminSensitiveMFAMaxAge.Std()
+			}
+			if maxAge > 0 && now.Sub(*latest) > maxAge {
+				s.denyAdminAccess(w, r, sess, p, "mfa_step_up_required", http.StatusForbidden,
+					"Recent MFA verification is required for this admin action",
+					"admin_mfa_step_up_required")
+				return
+			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func (s *Server) denyAdminAccess(w http.ResponseWriter, r *http.Request, sess storage.BrowserSession, p storage.Principal, reason string, status int, msg, code string) {
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+	_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
+		ID:                 crypto.NewUUIDv7(),
+		OccurredAt:         now,
+		EventType:          "admin.access_denied",
+		ActorPrincipalID:   sess.ActorPrincipalID,
+		SubjectPrincipalID: p.ID,
+		IPAddr:             ip,
+		Outcome:            storage.AuditOutcomeDenied,
+		ReasonCode:         reason,
+		MetadataJSON:       mustMarshal(map[string]string{"path": r.URL.Path}),
+	})
+	s.alerts.Notify(r.Context(), events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "admin.access_denied",
+		ReasonCode: reason,
+		Target:     p.Username,
+		IPAddr:     ip,
+		Detail:     "Admin API denied (" + reason + ") on " + r.URL.Path,
+		OccurredAt: now,
+	})
+	if code != "" {
+		writeJSON(w, status, map[string]string{"error": msg, "code": code})
+		return
+	}
+	writeAPIError(w, status, msg)
+}
+
+func sessionContainsAMR(amr []string, target string) bool {
+	for _, a := range amr {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
+func sessionMFATime(sess storage.BrowserSession) *time.Time {
+	var latest *time.Time
+	if sess.LastMFAAt != nil {
+		t := *sess.LastMFAAt
+		latest = &t
+	}
+	if sess.LastWebAuthnAt != nil && (sessionContainsAMR(sess.AMR, "user") || sessionContainsAMR(sess.AMR, "pwd")) {
+		if latest == nil || sess.LastWebAuthnAt.After(*latest) {
+			t := *sess.LastWebAuthnAt
+			latest = &t
+		}
+	}
+	return latest
+}
+
+func isSensitiveAdminAction(method, path string) bool {
+	if method == http.MethodGet || method == http.MethodHead {
+		return false
+	}
+	switch {
+	case path == "/api/v1/admin/keys/rotate":
+		return true
+	case path == "/api/v1/admin/backup":
+		return true
+	case path == "/api/v1/admin/principals":
+		return true
+	case strings.HasPrefix(path, "/api/v1/admin/principals/") && (method == http.MethodPatch || strings.HasSuffix(path, "/disable")):
+		return true
+	case strings.HasPrefix(path, "/api/v1/admin/applications"):
+		return true
+	default:
+		return false
+	}
 }
 
 // simpleRateLimiter provides lightweight, bounded per-IP fixed-window limiting.

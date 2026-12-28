@@ -12,6 +12,7 @@ import (
 	"crypto/hkdf"
 	"crypto/rand"
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -26,8 +27,12 @@ const (
 	envelopeNonce        = 12
 	envelopeHeader       = 1 + envelopeNonce
 
-	hkdfInfoJWK  = "lockpin-jwk-v1"
-	hkdfInfoTOTP = "lockpin-totp-v1"
+	hkdfInfoJWK    = "lockpin-jwk-v1"
+	hkdfInfoTOTP   = "lockpin-totp-v1"
+	hkdfInfoOutbox = "lockpin-outbox-v1"
+
+	// OutboxEncryptedPrefix marks an AES-256-GCM encrypted outbox payload.
+	OutboxEncryptedPrefix = "enc:v1:"
 )
 
 var (
@@ -94,8 +99,9 @@ func parseMasterKey(raw []byte) ([]byte, error) {
 // Envelope encrypts and decrypts sensitive database columns using domain-separated
 // HKDF-SHA256 subkeys and AES-256-GCM with row-bound AAD.
 type Envelope struct {
-	jwkAEAD  cipher.AEAD
-	totpAEAD cipher.AEAD
+	jwkAEAD    cipher.AEAD
+	totpAEAD   cipher.AEAD
+	outboxAEAD cipher.AEAD
 }
 
 // NewEnvelope derives HKDF-SHA256 subkeys from masterKey and prepares AES-256-GCM ciphers.
@@ -111,6 +117,10 @@ func NewEnvelope(masterKey []byte) (*Envelope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive totp subkey: %w", err)
 	}
+	outboxKey, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoOutbox, MasterKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive outbox subkey: %w", err)
+	}
 
 	jwkAEAD, err := newGCM(jwkKey)
 	if err != nil {
@@ -120,9 +130,14 @@ func NewEnvelope(masterKey []byte) (*Envelope, error) {
 	if err != nil {
 		return nil, err
 	}
+	outboxAEAD, err := newGCM(outboxKey)
+	if err != nil {
+		return nil, err
+	}
 	return &Envelope{
-		jwkAEAD:  jwkAEAD,
-		totpAEAD: totpAEAD,
+		jwkAEAD:    jwkAEAD,
+		totpAEAD:   totpAEAD,
+		outboxAEAD: outboxAEAD,
 	}, nil
 }
 
@@ -158,12 +173,38 @@ func (e *Envelope) DecryptTOTP(principalID string, ciphertext []byte) ([]byte, e
 	return open(e.totpAEAD, totpAAD(principalID), ciphertext)
 }
 
+// EncryptOutboxPayload encrypts an outbox message payload bound to msgID.
+func (e *Envelope) EncryptOutboxPayload(msgID string, plaintext []byte) (string, error) {
+	ct, err := seal(e.outboxAEAD, outboxAAD(msgID), plaintext)
+	if err != nil {
+		return "", err
+	}
+	return OutboxEncryptedPrefix + base64.StdEncoding.EncodeToString(ct), nil
+}
+
+// DecryptOutboxPayload decrypts an outbox payload encrypted with EncryptOutboxPayload.
+// Unprefixed plaintext payloads are returned unchanged for backward compatibility.
+func (e *Envelope) DecryptOutboxPayload(msgID, stored string) ([]byte, error) {
+	if !strings.HasPrefix(stored, OutboxEncryptedPrefix) {
+		return []byte(stored), nil
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, OutboxEncryptedPrefix))
+	if err != nil {
+		return nil, ErrDecryptionFailed
+	}
+	return open(e.outboxAEAD, outboxAAD(msgID), raw)
+}
+
 func jwkAAD(kid, alg string) []byte {
 	return []byte("signing_keys:private_key:" + kid + ":" + alg)
 }
 
 func totpAAD(principalID string) []byte {
 	return []byte("credentials_totp:secret:" + principalID)
+}
+
+func outboxAAD(msgID string) []byte {
+	return []byte("outbox_messages:payload_json:" + msgID)
 }
 
 func seal(aead cipher.AEAD, aad, plaintext []byte) ([]byte, error) {

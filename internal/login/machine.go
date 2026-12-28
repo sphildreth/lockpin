@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/sphildreth/lockpin/internal/access"
@@ -92,6 +93,20 @@ type Service struct {
 	totp      *methods.TOTPService
 	webauthn  *methods.WebAuthnService
 	cfg       *config.Config
+
+	dummyOnce sync.Once
+	dummyHash string
+}
+
+func (s *Service) burnDummyPassword(password string) {
+	s.dummyOnce.Do(func() {
+		if h, err := s.passwords.Hash("lockpin-dummy-timing-equalizer"); err == nil {
+			s.dummyHash = h
+		}
+	})
+	if s.dummyHash != "" {
+		_, _ = crypto.VerifyPassword(password, s.dummyHash)
+	}
 }
 
 // NewService constructs a login Service.
@@ -292,6 +307,7 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 
 	p, err := s.dir.GetPrincipalByUsername(ctx, username)
 	if err != nil {
+		s.burnDummyPassword(password)
 		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.password_failed",
 			IPAddr: clientIP, Outcome: storage.AuditOutcomeDenied, ReasonCode: "unknown_user",
@@ -303,6 +319,7 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 		return AuthResult{}, directory.ErrPersonasDisabled
 	}
 	if p.Status != storage.PrincipalStatusActive {
+		s.burnDummyPassword(password)
 		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.password_failed",
 			SubjectPrincipalID: p.ID, IPAddr: clientIP, Outcome: storage.AuditOutcomeDenied,
@@ -501,16 +518,17 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		return AuthResult{}, err
 	}
 	var p storage.Principal
+	var userVerified bool
 	if tx.AuthenticatedPrincipalID != "" {
 		p, err = s.dir.GetPrincipal(ctx, tx.AuthenticatedPrincipalID)
 		if err != nil {
 			return AuthResult{}, err
 		}
-		if _, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r); err != nil {
+		if _, userVerified, err = s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r); err != nil {
 			return AuthResult{}, err
 		}
 	} else {
-		p, _, err = s.webauthn.FinishDiscoverableLogin(ctx, tx.WebAuthnSessionJSON, r)
+		p, _, userVerified, err = s.webauthn.FinishDiscoverableLogin(ctx, tx.WebAuthnSessionJSON, r)
 		if err != nil {
 			return AuthResult{}, err
 		}
@@ -523,12 +541,21 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 	}
 
 	amr := appendUnique(tx.CompletedAMR, "hwk")
-	amr = appendUnique(amr, "user")
+	if userVerified {
+		amr = appendUnique(amr, "user")
+	}
+	satisfiedMFA := userVerified || contains(amr, "pwd")
 	var lastPwd *time.Time
+	var lastMFA *time.Time
+	if satisfiedMFA {
+		lastMFA = &now
+	}
 	if activeSess != nil && activeSess.SubjectPrincipalID == p.ID {
 		// Step-up on an existing session updates webauthn freshness in place.
 		activeSess.AMR = mergeAMR(activeSess.AMR, amr)
-		activeSess.LastMFAAt = &now
+		if satisfiedMFA || contains(activeSess.AMR, "pwd") {
+			activeSess.LastMFAAt = &now
+		}
 		activeSess.LastWebAuthnAt = &now
 		activeSess.LastSeenAt = now
 		if err := s.store.UpdateSessionActivity(ctx, *activeSess); err != nil {
@@ -555,9 +582,12 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		}, nil
 	}
 	if contains(amr, "pwd") {
-		lastPwd = &now
+		lastPwd = payload.PasswordAuthAt
+		if lastPwd == nil {
+			lastPwd = &now
+		}
 	}
-	return s.completeAuth(ctx, tx, payload, p, amr, lastPwd, &now, &now, clientIP, userAgent, now)
+	return s.completeAuth(ctx, tx, payload, p, amr, lastPwd, lastMFA, &now, clientIP, userAgent, now)
 }
 
 // EnrollWithInvitation consumes a single-use invitation token atomically, creates the

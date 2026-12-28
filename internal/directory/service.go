@@ -61,6 +61,7 @@ type Service struct {
 	argonParams     crypto.Argon2Params
 	minPassLen      int
 	issuer          string
+	env             *crypto.Envelope
 }
 
 // Options configures a directory Service.
@@ -69,6 +70,7 @@ type Options struct {
 	ArgonParams     crypto.Argon2Params
 	MinPasswordLen  int
 	Issuer          string
+	Envelope        *crypto.Envelope
 }
 
 // NewService constructs a directory Service.
@@ -85,6 +87,7 @@ func NewService(store Store, opts Options) *Service {
 		argonParams:     opts.ArgonParams,
 		minPassLen:      opts.MinPasswordLen,
 		issuer:          strings.TrimRight(opts.Issuer, "/"),
+		env:             opts.Envelope,
 	}
 }
 
@@ -302,15 +305,24 @@ func (s *Service) CreateInvitation(ctx context.Context, in CreateInvitationInput
 
 	var outbox *storage.OutboxMessage
 	if strings.TrimSpace(in.EmailTo) != "" {
+		msgID := crypto.NewUUIDv7()
 		payload, _ := json.Marshal(map[string]string{
 			"to":         strings.TrimSpace(in.EmailTo),
 			"enroll_url": enrollURL,
 			"expires_at": inv.ExpiresAt.Format(time.RFC3339),
 		})
+		payloadStr := string(payload)
+		if s.env != nil {
+			enc, err := s.env.EncryptOutboxPayload(msgID, payload)
+			if err != nil {
+				return CreatedInvitation{}, fmt.Errorf("encrypt invitation outbox payload: %w", err)
+			}
+			payloadStr = enc
+		}
 		outbox = &storage.OutboxMessage{
-			ID:            crypto.NewUUIDv7(),
+			ID:            msgID,
 			Topic:         "email.invite",
-			PayloadJSON:   string(payload),
+			PayloadJSON:   payloadStr,
 			NextAttemptAt: now,
 		}
 	}

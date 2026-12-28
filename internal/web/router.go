@@ -183,6 +183,7 @@ func (s *Server) Handler() http.Handler {
 			acc.Get("/sessions", s.handleAccountSessions)
 			acc.Delete("/sessions/{id}", s.handleAccountRevokeSession)
 			acc.With(credRL.middleware(s, "account_password")).Post("/password", s.handleAccountPassword)
+			acc.With(credRL.middleware(s, "account_reauth")).Post("/reauth", s.handleAccountReauth)
 			acc.Post("/totp/begin", s.handleAccountTOTPBegin)
 			acc.Post("/totp/confirm", s.handleAccountTOTPConfirm)
 			acc.Post("/recovery-codes/regenerate", s.handleAccountRegenerateRecoveryCodes)

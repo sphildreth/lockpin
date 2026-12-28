@@ -348,3 +348,47 @@ notifications:
 		t.Fatalf("expected thread_id validation error, got %v", err)
 	}
 }
+
+func TestAdminMFAAndAccountReauthConfig(t *testing.T) {
+	clearLockPinEnv(t)
+	cfgPath := writeTempFile(t, "lockpin.yaml", `
+issuer: "https://auth.lab.example.com"
+security:
+  master_key_file: "/run/secrets/key"
+storage:
+  provider: "decentdb"
+  decentdb:
+    path: "/tmp/lockpin.ddb"
+`)
+	cfg, err := Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if !cfg.Security.AdminMFARequired() {
+		t.Fatal("expected admin_require_mfa to default to true")
+	}
+	if cfg.Security.AdminMFAMaxAge.Std() != DefaultAdminMFAMaxAge ||
+		cfg.Security.AdminSensitiveMFAMaxAge.Std() != DefaultAdminSensitiveMFAMaxAge ||
+		cfg.Security.AccountReauthWindow.Std() != DefaultAccountReauthWindow {
+		t.Fatalf("unexpected defaults: %+v", cfg.Security)
+	}
+
+	t.Setenv("LOCKPIN_ADMIN_REQUIRE_MFA", "false")
+	t.Setenv("LOCKPIN_ADMIN_MFA_MAX_AGE", "30m")
+	t.Setenv("LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE", "5m")
+	t.Setenv("LOCKPIN_ACCOUNT_REAUTH_WINDOW", "3m")
+	cfg, err = Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error with env overrides: %v", err)
+	}
+	if cfg.Security.AdminMFARequired() || cfg.Security.AdminMFAMaxAge.Std() != 30*time.Minute ||
+		cfg.Security.AdminSensitiveMFAMaxAge.Std() != 5*time.Minute || cfg.Security.AccountReauthWindow.Std() != 3*time.Minute {
+		t.Fatalf("unexpected env overrides: %+v", cfg.Security)
+	}
+
+	// Reject sensitive > max.
+	t.Setenv("LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE", "45m")
+	if _, err := Load(cfgPath, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "admin_sensitive_mfa_max_age") {
+		t.Fatalf("expected validation error for sensitive > max, got %v", err)
+	}
+}

@@ -17,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/pquerna/otp/totp"
 	"github.com/sphildreth/lockpin/internal/access"
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
@@ -62,6 +63,7 @@ func newTestServer(t *testing.T) (http.Handler, storage.Provider, string) {
 			MasterKey:          strings.Repeat("ab", 32),
 			SessionIdleTimeout: config.Duration(12 * time.Hour),
 			SessionMaxLifetime: config.Duration(168 * time.Hour),
+			AdminRequireMFA:    func() *bool { b := false; return &b }(),
 			PasswordMinLength:  12,
 			Argon2MemoryKiB:    19456,
 			Argon2Iterations:   2,
@@ -1172,6 +1174,7 @@ func TestTelegramAlertsAndTestEndpoint(t *testing.T) {
 				MasterKey:          strings.Repeat("ab", 32),
 				SessionIdleTimeout: config.Duration(12 * time.Hour),
 				SessionMaxLifetime: config.Duration(168 * time.Hour),
+				AdminRequireMFA:    func() *bool { b := false; return &b }(),
 				PasswordMinLength:  12,
 				Argon2MemoryKiB:    19456,
 				Argon2Iterations:   2,
@@ -1327,4 +1330,266 @@ func TestTelegramAlertsAndTestEndpoint(t *testing.T) {
 	if wDis.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 when telegram disabled, got %d %s", wDis.Code, wDis.Body.String())
 	}
+}
+
+func TestClientIPRightToLeftXFF(t *testing.T) {
+	cfg := &config.Config{
+		Issuer:         "https://auth.example.com",
+		TrustedProxies: []string{"10.10.0.0/24", "127.0.0.1/32"},
+		Security: config.SecurityConfig{
+			MasterKey:          strings.Repeat("ab", 32),
+			SessionIdleTimeout: config.Duration(12 * time.Hour),
+			SessionMaxLifetime: config.Duration(168 * time.Hour),
+			PasswordMinLength:  12,
+			Argon2MemoryKiB:    19456,
+			Argon2Iterations:   2,
+			Argon2Parallelism:  1,
+		},
+		Storage: config.StorageConfig{
+			Provider: config.ProviderDecentDB,
+			DecentDB: config.DecentDBConfig{Path: "/tmp/test.ddb"},
+		},
+		Logging: config.LoggingConfig{Level: "info", Format: "json"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	req := httptest.NewRequest(http.MethodGet, "/", nil)
+	req.RemoteAddr = "10.10.0.2:44321"
+	req.Header.Set("X-Forwarded-For", "1.2.3.4, 198.51.100.77, 10.10.0.5")
+	if got := ClientIP(req, cfg); got != "198.51.100.77" {
+		t.Fatalf("expected right-to-left untrusted hop 198.51.100.77, got %q", got)
+	}
+	// Untrusted direct peer must ignore XFF completely.
+	req2 := httptest.NewRequest(http.MethodGet, "/", nil)
+	req2.RemoteAddr = "203.0.113.9:1234"
+	req2.Header.Set("X-Forwarded-For", "198.51.100.77")
+	if got := ClientIP(req2, cfg); got != "203.0.113.9" {
+		t.Fatalf("expected untrusted peer IP 203.0.113.9, got %q", got)
+	}
+}
+
+func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "mfa.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	mk := make([]byte, crypto.MasterKeySize)
+	_, _ = rand.Read(mk)
+	env, _ := crypto.NewEnvelope(mk)
+	kp, _ := crypto.GenerateSigningKey(crypto.AlgRS256)
+	rawInv, invHash, _ := crypto.GenerateToken(32)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := s.Bootstrap(ctx, []storage.SigningKey{{
+		KID: kp.KID, Alg: string(kp.Alg), Status: storage.KeyStatusActive,
+		PublicJWKJSON: kp.PublicJWKJSON, PrivateKeyCiphertext: []byte("enc"), CreatedAt: now,
+	}}, storage.Invitation{
+		ID: crypto.NewUUIDv7(), TokenSHA256: invHash, PresetGroups: []string{}, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	reqMFA := true
+	cfg := &config.Config{
+		Issuer: "https://auth.lab.example.com",
+		Security: config.SecurityConfig{
+			MasterKey:               strings.Repeat("ab", 32),
+			SessionIdleTimeout:      config.Duration(12 * time.Hour),
+			SessionMaxLifetime:      config.Duration(168 * time.Hour),
+			AdminRequireMFA:         &reqMFA,
+			AdminMFAMaxAge:          config.Duration(1 * time.Hour),
+			AdminSensitiveMFAMaxAge: config.Duration(15 * time.Minute),
+			AccountReauthWindow:     config.Duration(10 * time.Minute),
+			PasswordMinLength:       12,
+			Argon2MemoryKiB:         19456,
+			Argon2Iterations:        2,
+			Argon2Parallelism:       1,
+		},
+		Storage: config.StorageConfig{
+			Provider: config.ProviderDecentDB,
+			DecentDB: config.DecentDBConfig{Path: "/tmp/test.ddb"},
+		},
+		Logging: config.LoggingConfig{Level: "info", Format: "json"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	fastArgon := crypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1}
+	dir := directory.NewService(s, directory.Options{ArgonParams: fastArgon, MinPasswordLen: 12, Issuer: cfg.Issuer, Envelope: env})
+	acc := access.NewService(s, cfg.Issuer, fastArgon)
+	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
+	totpSvc := methods.NewTOTPService(s, env, "LockPin")
+	waSvc, err := methods.NewWebAuthnService(s, "LockPin", cfg.WebAuthnRPID(), cfg.IssuerOrigin())
+	if err != nil {
+		t.Fatal(err)
+	}
+	loginSvc := login.NewService(s, dir, acc, pw, totpSvc, waSvc, cfg)
+	h := NewServer(ServerDeps{
+		Config: cfg, Store: s, Directory: dir, Access: acc, Login: loginSvc,
+		Passwords: pw, TOTP: totpSvc, WebAuthn: waSvc,
+	}).Handler()
+
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+	doReq := func(method, path string, body any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Enroll admin with password only -> admin API must reject with 403 admin_mfa_required.
+	w := doReq(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice",
+		"email": "alice@example.com", "password": "alice secret password",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("enroll failed: %d %s", w.Code, w.Body.String())
+	}
+	var adminCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+	wAdm := doReq(http.MethodGet, "/api/v1/admin/overview", nil, adminCookie)
+	if wAdm.Code != http.StatusForbidden || !strings.Contains(wAdm.Body.String(), "admin_mfa_required") {
+		t.Fatalf("expected 403 admin_mfa_required for password-only admin, got %d %s", wAdm.Code, wAdm.Body.String())
+	}
+
+	// Create a second session for alice and confirm TOTP enrollment revokes it.
+	w2 := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "alice", "password": "alice secret password",
+	})
+	var secondCookie *http.Cookie
+	for _, c := range w2.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			secondCookie = c
+		}
+	}
+
+	// Fresh password-only session (no MFA enrolled yet) can start TOTP enrollment.
+	wBeg := doReq(http.MethodPost, "/api/v1/account/totp/begin", nil, adminCookie)
+	if wBeg.Code != http.StatusOK {
+		t.Fatalf("expected totp/begin 200 for fresh session, got %d %s", wBeg.Code, wBeg.Body.String())
+	}
+	var begResp struct{ Secret string }
+	_ = json.Unmarshal(wBeg.Body.Bytes(), &begResp)
+	code, err := totpCodeForNow(begResp.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wConf := doReq(http.MethodPost, "/api/v1/account/totp/confirm", map[string]string{
+		"secret": begResp.Secret, "code": code,
+	}, adminCookie)
+	if wConf.Code != http.StatusOK {
+		t.Fatalf("expected totp/confirm 200, got %d %s", wConf.Code, wConf.Body.String())
+	}
+
+	// Second session must be revoked after TOTP enrollment.
+	var s2 struct{ Authenticated bool }
+	_ = json.Unmarshal(doReq(http.MethodGet, "/api/v1/session", nil, secondCookie).Body.Bytes(), &s2)
+	if s2.Authenticated {
+		t.Fatal("expected other session revoked after TOTP enrollment")
+	}
+
+	// Now admin overview succeeds because LastMFAAt is fresh.
+	if wOk := doReq(http.MethodGet, "/api/v1/admin/overview", nil, adminCookie); wOk.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin overview after MFA enrollment, got %d %s", wOk.Code, wOk.Body.String())
+	}
+
+	// Age LastMFAAt past 15m sensitive window (30m ago): overview (1h) still passes, backup (15m) fails, account reauth fails.
+	sess, err := s.GetSessionByTokenHash(ctx, hashToken(adminCookie.Value), time.Now().UTC())
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleMFA := time.Now().UTC().Add(-30 * time.Minute)
+	sess.LastMFAAt = &staleMFA
+	if err := s.UpdateSessionActivity(ctx, sess); err != nil {
+		t.Fatal(err)
+	}
+	if wOk := doReq(http.MethodGet, "/api/v1/admin/overview", nil, adminCookie); wOk.Code != http.StatusOK {
+		t.Fatalf("expected overview 200 within 1h window, got %d %s", wOk.Code, wOk.Body.String())
+	}
+	wBak := doReq(http.MethodPost, "/api/v1/admin/backup", nil, adminCookie)
+	if wBak.Code != http.StatusForbidden || !strings.Contains(wBak.Body.String(), "admin_mfa_step_up_required") {
+		t.Fatalf("expected 403 step_up_required for stale sensitive admin action, got %d %s", wBak.Code, wBak.Body.String())
+	}
+	wRegen := doReq(http.MethodPost, "/api/v1/account/recovery-codes/regenerate", nil, adminCookie)
+	if wRegen.Code != http.StatusForbidden || !strings.Contains(wRegen.Body.String(), "reauth_required") {
+		t.Fatalf("expected 403 reauth_required for stale account credential action, got %d %s", wRegen.Code, wRegen.Body.String())
+	}
+
+	// Re-auth with password + TOTP refreshes LastMFAAt and restores sensitive actions.
+	reauthCode, err := totpCodeForNow(begResp.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wReauth := doReq(http.MethodPost, "/api/v1/account/reauth", map[string]string{
+		"password": "alice secret password", "totp_code": reauthCode,
+	}, adminCookie)
+	if wReauth.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /account/reauth, got %d %s", wReauth.Code, wReauth.Body.String())
+	}
+	if wBak2 := doReq(http.MethodPost, "/api/v1/admin/backup", nil, adminCookie); wBak2.Code != http.StatusOK {
+		t.Fatalf("expected 200 from /admin/backup after reauth, got %d %s", wBak2.Code, wBak2.Body.String())
+	}
+
+	// Simulate a non-UV (UV=0) passkey session: AMR=["hwk"], LastWebAuthnAt!=nil, LastMFAAt==nil.
+	waAt := time.Now().UTC()
+	sessUV0 := storage.BrowserSession{
+		ID:                 crypto.NewUUIDv7(),
+		TokenSHA256:        hashToken("uv0-session-token"),
+		SubjectPrincipalID: sess.SubjectPrincipalID,
+		ActorPrincipalID:   sess.ActorPrincipalID,
+		AuthSource:         "local",
+		AMR:                []string{"hwk"},
+		LastWebAuthnAt:     &waAt,
+		LastSeenAt:         waAt,
+		ExpiresAt:          waAt.Add(time.Hour),
+		IPAddr:             "127.0.0.1",
+		UserAgent:          "test",
+	}
+	if err := s.CreateSession(ctx, sessUV0); err != nil {
+		t.Fatal(err)
+	}
+	uv0Cookie := &http.Cookie{Name: SessionCookieName(true), Value: "uv0-session-token"}
+	wUV0 := doReq(http.MethodGet, "/api/v1/admin/overview", nil, uv0Cookie)
+	if wUV0.Code != http.StatusForbidden || !strings.Contains(wUV0.Body.String(), "admin_mfa_step_up_required") {
+		t.Fatalf("expected 403 admin_mfa_step_up_required for UV=0 passkey session, got %d %s", wUV0.Code, wUV0.Body.String())
+	}
+	// Confirming password upgrades hwk -> MFA (even when TOTP is enrolled).
+	wUp := doReq(http.MethodPost, "/api/v1/account/reauth", map[string]string{
+		"password": "alice secret password",
+	}, uv0Cookie)
+	if wUp.Code != http.StatusOK {
+		t.Fatalf("expected 200 upgrading UV=0 passkey session with password, got %d %s", wUp.Code, wUp.Body.String())
+	}
+	if wAdmOK := doReq(http.MethodGet, "/api/v1/admin/overview", nil, uv0Cookie); wAdmOK.Code != http.StatusOK {
+		t.Fatalf("expected 200 admin overview after UV=0 passkey upgrade, got %d %s", wAdmOK.Code, wAdmOK.Body.String())
+	}
+}
+
+func totpCodeForNow(secret string) (string, error) {
+	return totp.GenerateCode(secret, time.Now().UTC())
 }

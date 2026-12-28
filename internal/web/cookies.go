@@ -115,14 +115,31 @@ func IsFromTrustedProxy(r *http.Request, cfg *config.Config) bool {
 
 // ClientIP returns the audited client IP, honoring X-Forwarded-For / X-Real-IP
 // ONLY when the immediate peer IP matches cfg.TrustedProxyPrefixes.
+// X-Forwarded-For is parsed right-to-left skipping trusted proxy hops so a
+// client-supplied leftmost address cannot spoof rate-limit buckets or audit IPs.
 func ClientIP(r *http.Request, cfg *config.Config) string {
 	peer := PeerIP(r)
 	if cfg.IsTrustedProxy(peer) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
-			first, _, _ := strings.Cut(xff, ",")
-			first = strings.TrimSpace(first)
-			if addr, err := netip.ParseAddr(first); err == nil {
-				return addr.Unmap().String()
+			parts := strings.Split(xff, ",")
+			var lastValid netip.Addr
+			for i := len(parts) - 1; i >= 0; i-- {
+				entry := strings.TrimSpace(parts[i])
+				if entry == "" {
+					continue
+				}
+				addr, err := netip.ParseAddr(entry)
+				if err != nil {
+					break
+				}
+				addr = addr.Unmap()
+				lastValid = addr
+				if !cfg.IsTrustedProxy(addr) {
+					return addr.String()
+				}
+			}
+			if lastValid.IsValid() {
+				return lastValid.String()
 			}
 		}
 		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {

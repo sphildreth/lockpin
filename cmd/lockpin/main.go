@@ -105,6 +105,11 @@ func openStorage(ctx context.Context, cfg *config.Config, raw bool) (storage.Pro
 }
 
 func loadEnvelope(cfg *config.Config) (*crypto.Envelope, error) {
+	if cfg.Security.MasterKeyFile != "" && cfg.Security.MasterKey == "" {
+		if err := crypto.CheckKeyFilePermissions(cfg.Security.MasterKeyFile); err != nil {
+			return nil, err
+		}
+	}
 	mk, err := crypto.LoadMasterKey(cfg.Security.MasterKeyFile, cfg.Security.MasterKey)
 	if err != nil {
 		return nil, err
@@ -329,6 +334,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		ArgonParams:     argon,
 		MinPasswordLen:  cfg.Security.PasswordMinLength,
 		Issuer:          cfg.Issuer,
+		Envelope:        env,
 	})
 	accessSvc := access.NewService(store, cfg.Issuer, argon)
 	pwVerifier := methods.NewPasswordVerifier(store, argon, cfg.Security.PasswordMinLength)
@@ -355,6 +361,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		return err
 	}
 	smtpDisp := events.NewSMTPDispatcher(cfg.SMTP, smtpPass, logger)
+	smtpDisp.SetEnvelope(env)
 	tgDisp := events.NewTelegramDispatcher(cfg.Notifications.Telegram, tgToken, logger)
 	alertEnq := events.NewAlertEnqueuer(store, cfg.Notifications.Telegram, cfg.Issuer, logger)
 	oidcProv.SetAlerts(alertEnq)

@@ -1893,7 +1893,7 @@ func (s *Store) ClaimOutboxMessages(ctx context.Context, limit int, now, lockUnt
 }
 
 func (s *Store) MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox_messages SET delivered_at=$1, locked_until=NULL WHERE id=$2`, deliveredAt.UTC().Truncate(time.Microsecond), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE outbox_messages SET delivered_at=$1, locked_until=NULL, payload_json='{}' WHERE id=$2`, deliveredAt.UTC().Truncate(time.Microsecond), id)
 	return err
 }
 

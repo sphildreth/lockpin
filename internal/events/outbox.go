@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/sphildreth/lockpin/internal/config"
+	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
 
@@ -31,6 +32,7 @@ type Dispatcher interface {
 type SMTPDispatcher struct {
 	cfg      config.SMTPConfig
 	password string
+	env      *crypto.Envelope
 	logger   *slog.Logger
 }
 
@@ -42,6 +44,11 @@ func NewSMTPDispatcher(cfg config.SMTPConfig, password string, logger *slog.Logg
 	return &SMTPDispatcher{cfg: cfg, password: password, logger: logger}
 }
 
+// SetEnvelope attaches the master-key Envelope used to decrypt encrypted email payloads.
+func (d *SMTPDispatcher) SetEnvelope(env *crypto.Envelope) {
+	d.env = env
+}
+
 func (d *SMTPDispatcher) Dispatch(_ context.Context, msg storage.OutboxMessage) error {
 	if !d.cfg.Enabled {
 		d.logger.Info("outbox skipped (smtp disabled)", "topic", msg.Topic, "id", msg.ID)
@@ -50,8 +57,19 @@ func (d *SMTPDispatcher) Dispatch(_ context.Context, msg storage.OutboxMessage) 
 	if msg.Topic != "email.invite" && msg.Topic != "email.recovery" {
 		return nil
 	}
+	rawPayload := []byte(msg.PayloadJSON)
+	if strings.HasPrefix(msg.PayloadJSON, crypto.OutboxEncryptedPrefix) {
+		if d.env == nil {
+			return fmt.Errorf("outbox message %s is encrypted but no envelope is configured", msg.ID)
+		}
+		var err error
+		rawPayload, err = d.env.DecryptOutboxPayload(msg.ID, msg.PayloadJSON)
+		if err != nil {
+			return fmt.Errorf("decrypt email payload: %w", err)
+		}
+	}
 	var payload map[string]string
-	if err := json.Unmarshal([]byte(msg.PayloadJSON), &payload); err != nil {
+	if err := json.Unmarshal(rawPayload, &payload); err != nil {
 		return fmt.Errorf("invalid email payload: %w", err)
 	}
 	to := payload["to"]

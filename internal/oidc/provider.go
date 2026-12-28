@@ -334,8 +334,9 @@ func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
-		writeOIDCError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
+		writeOIDCError(w, http.StatusBadRequest, "invalid_request", "malformed or oversized form body")
 		return
 	}
 	clientID, clientSecret := extractClientAuth(r)
@@ -349,12 +350,18 @@ func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "unknown or disabled client")
 		return
 	}
-	if client.ClientType == "confidential" {
+	switch client.ClientType {
+	case "confidential":
 		ok, err := lockcrypto.VerifyPassword(clientSecret, client.ClientSecretHash)
 		if err != nil || !ok {
 			writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "invalid client credentials")
 			return
 		}
+	case "public":
+		// Public clients authenticate via PKCE / exact redirect_uri.
+	default:
+		writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "invalid client configuration")
+		return
 	}
 
 	now := time.Now().UTC()

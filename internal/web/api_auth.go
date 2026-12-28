@@ -147,7 +147,9 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 				}
 			}
 			writeAPIError(w, http.StatusUnauthorized, "invalid username or password")
-		case errors.Is(err, storage.ErrPrincipalDisabled), errors.Is(err, login.ErrAccessDenied):
+		case errors.Is(err, storage.ErrPrincipalDisabled):
+			writeAPIError(w, http.StatusUnauthorized, "invalid username or password")
+		case errors.Is(err, login.ErrAccessDenied):
 			writeAPIError(w, http.StatusForbidden, err.Error())
 		default:
 			writeAPIError(w, http.StatusBadRequest, err.Error())
@@ -284,6 +286,7 @@ func (s *Server) handleAuthWebAuthnBegin(w http.ResponseWriter, r *http.Request)
 }
 
 func (s *Server) handleAuthWebAuthnFinish(w http.ResponseWriter, r *http.Request) {
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS()))
 	var activeSess *storage.BrowserSession
 	if sess, _, ok := s.currentSession(r); ok {

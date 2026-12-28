@@ -13,6 +13,7 @@ import {
   Modal,
   NumberInput,
   Paper,
+  PasswordInput,
   Select,
   SimpleGrid,
   Stack,
@@ -195,6 +196,11 @@ export function AdminPage() {
   const [inviteURL, setInviteURL] = useState('');
   const [downloadingBackup, setDownloadingBackup] = useState(false);
   const [sendingTestAlert, setSendingTestAlert] = useState(false);
+  const [reauthOpen, setReauthOpen] = useState(false);
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [reauthTOTP, setReauthTOTP] = useState('');
+  const [reauthError, setReauthError] = useState('');
+  const [reauthLoading, setReauthLoading] = useState(false);
 
   // Create form states
   const [groupSlug, setGroupSlug] = useState('');
@@ -278,6 +284,30 @@ export function AdminPage() {
       setPresets(pr || []);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load admin console');
+    }
+  }
+
+  async function onSubmitReauth(e: React.FormEvent) {
+    e.preventDefault();
+    setReauthError('');
+    setReauthLoading(true);
+    try {
+      await apiRequest('/api/v1/account/reauth', {
+        method: 'POST',
+        body: JSON.stringify({
+          password: reauthPassword,
+          totp_code: reauthTOTP,
+        }),
+      });
+      setReauthOpen(false);
+      setReauthPassword('');
+      setReauthTOTP('');
+      setError('');
+      await loadAll();
+    } catch (err) {
+      setReauthError(err instanceof ApiError ? err.message : 'Verification failed');
+    } finally {
+      setReauthLoading(false);
     }
   }
 
@@ -729,9 +759,54 @@ export function AdminPage() {
           <Stack gap="md">
             {error && (
               <Alert color="red" role="alert" withCloseButton onClose={() => setError('')}>
-                {error}
+                <Stack gap="xs">
+                  <Text size="sm">{error}</Text>
+                  {(error.toLowerCase().includes('mfa') ||
+                    error.toLowerCase().includes('recent') ||
+                    error.toLowerCase().includes('user verification')) && (
+                    <Group gap="xs">
+                      <Button size="compact-xs" variant="filled" onClick={() => setReauthOpen(true)}>
+                        Verify now
+                      </Button>
+                      <Button size="compact-xs" variant="light" onClick={() => navigate('/account/security')}>
+                        Open Account Security
+                      </Button>
+                      <Button size="compact-xs" variant="default" onClick={() => navigate('/login')}>
+                        Sign in again
+                      </Button>
+                    </Group>
+                  )}
+                </Stack>
               </Alert>
             )}
+            <Modal opened={reauthOpen} onClose={() => setReauthOpen(false)} title="Verify identity for Admin access">
+              <form onSubmit={(e) => void onSubmitReauth(e)}>
+                <Stack gap="sm">
+                  <Text size="sm" c="dimmed">
+                    Confirm your password and/or TOTP code to satisfy the administrator MFA freshness policy.
+                  </Text>
+                  {reauthError && (
+                    <Alert color="red" variant="light">{reauthError}</Alert>
+                  )}
+                  <PasswordInput
+                    label="Password"
+                    placeholder="Enter password (optional if verifying with TOTP after passkey)"
+                    value={reauthPassword}
+                    onChange={(e) => setReauthPassword(e.currentTarget.value)}
+                  />
+                  <TextInput
+                    label="TOTP code"
+                    placeholder="123456 (optional after passkey sign-in)"
+                    value={reauthTOTP}
+                    onChange={(e) => setReauthTOTP(e.currentTarget.value)}
+                  />
+                  <Group justify="flex-end">
+                    <Button variant="default" onClick={() => setReauthOpen(false)}>Cancel</Button>
+                    <Button type="submit" loading={reauthLoading}>Verify &amp; continue</Button>
+                  </Group>
+                </Stack>
+              </form>
+            </Modal>
             {notice && (
               <Alert color="green" withCloseButton onClose={() => setNotice('')}>
                 {notice}

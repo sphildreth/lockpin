@@ -97,6 +97,10 @@ security:
   master_key_file: "/run/secrets/lockpin_master.key" # Raw 32-byte or 64-char hex key
   session_idle_timeout: "12h"
   session_max_lifetime: "168h"
+  admin_require_mfa: true
+  admin_mfa_max_age: "1h"
+  admin_sensitive_mfa_max_age: "15m"
+  account_reauth_window: "10m"
   personas_enabled: false                # Hard v1 kill-switch; reserved for v2 non-prod Persona Mode
   password_min_length: 12
   argon2_memory_kib: 65536
@@ -289,8 +293,9 @@ type CodeRedeemer interface {
 
 1. **Master Key Envelope Encryption:**
    * Read 32 bytes of entropy from `security.master_key_file` (or `LOCKPIN_MASTER_KEY`).
-   * Derive subkeys using **HKDF-SHA256** (`info = "lockpin-jwk-v1"` and `info = "lockpin-totp-v1"`).
-   * Encrypt private JWKs and TOTP secrets with **AES-256-GCM** using a fresh 96-bit cryptographic random nonce prepended to the ciphertext (`version_byte || nonce_12b || ciphertext || tag_16b`) and bind the record's primary key (`kid` or `principal_id`) as Additional Authenticated Data (AAD) so ciphertexts cannot be swapped across rows.
+   * Derive subkeys using **HKDF-SHA256** (`info = "lockpin-jwk-v1"`, `info = "lockpin-totp-v1"`, and `info = "lockpin-outbox-v1"`).
+   * Encrypt private JWKs, TOTP secrets, and outbox email payloads with **AES-256-GCM** using a fresh 96-bit cryptographic random nonce prepended to the ciphertext (`version_byte || nonce_12b || ciphertext || tag_16b`) and bind the record's primary key (`kid`, `principal_id`, or `outbox_messages.id`) as Additional Authenticated Data (AAD) so ciphertexts cannot be swapped across rows. Delivered outbox rows have `payload_json` scrubbed to `'{}'` immediately.
+   * Master-key file permissions (`0600` or `0400`) are enforced at startup across `serve`, `bootstrap`, `verify-backup`, and `doctor` (fail-closed).
 2. **Password & Client Secret Hashing:**
    * **Argon2id** (`golang.org/x/crypto/argon2`) encoded in standard PHC string format (`$argon2id$v=19$m=65536,t=3,p=2$...` — 64 MiB memory, 3 iterations, 2 parallelism lanes, 16-byte salt, 32-byte tag), tunable via config for memory-constrained VMs (floor: RFC 9106 second recommendation `m=19456, t=2, p=1`).
 3. **Signing Key Rotation:**
@@ -309,8 +314,8 @@ type CodeRedeemer interface {
 | `/oidc/*` (`authorize`, `token`, `userinfo`, `jwks`, `end_session`) | OIDC protocol rules; tiered per-IP rate limiting on `POST /oidc/token` | Native `404` / OIDC JSON error |
 | `GET /auth/forward` | Browser session cookie -> group policy evaluation | Native `401` / `302` / `403` |
 | `/api/v1/auth/*` | Transaction cookie + tiered per-IP rate limiter + cross-IP per-account exponential lockout + CSRF check | Native `404` JSON |
-| `/api/v1/account/*` | Valid session cookie + CSRF check on mutating methods + credential rate limit on `POST /account/password` | Native `404` JSON |
-| `/api/v1/admin/*` | Valid session + `is_system_admin` + fresh MFA policy + CSRF check + credential rate limit on `POST /notifications/test` | Native `404` JSON |
+| `/api/v1/account/*` | Valid session cookie + CSRF check on mutating methods + credential rate limit on `POST /account/password` & `POST /account/reauth` + fresh re-auth window on credential mutations | Native `404` JSON |
+| `/api/v1/admin/*` | Valid session + `is_system_admin` + fresh MFA policy (`admin_require_mfa`, `admin_mfa_max_age`, `admin_sensitive_mfa_max_age`) + CSRF check + credential rate limit on `POST /notifications/test` | Native `404` JSON |
 | `/assets/*`, `/favicon.ico`, `/notices` | Embedded static files (`Cache-Control: immutable` on hashed assets) | **Native `404` text/plain** (never SPA HTML!) |
 | `/`, `/login`, `/enroll`, `/consent`, `/recover`, `/account/*`, `/admin/*` | Declared SPA routes only | Serve embedded `index.html` with strict CSP |
 
@@ -327,7 +332,7 @@ type CodeRedeemer interface {
   * `Strict-Transport-Security: max-age=63072000; includeSubDomains`
   * `X-Content-Type-Options: nosniff`
   * `Referrer-Policy: no-referrer`
-* **Forwarded Headers:** Middleware inspects `r.RemoteAddr`. Only if `RemoteAddr` falls within `config.trusted_proxies` does LockPin honor `X-Forwarded-For` / `X-Forwarded-Proto` / `Forwarded` for client IP audit logging and HTTPS scheme verification.
+* **Forwarded Headers:** Middleware inspects `r.RemoteAddr`. Only if `RemoteAddr` falls within `config.trusted_proxies` does LockPin honor `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto`. `X-Forwarded-For` is walked right-to-left skipping configured trusted proxy addresses so a client-supplied leftmost hop cannot spoof rate-limit buckets or audit IPs.
 
 ---
 

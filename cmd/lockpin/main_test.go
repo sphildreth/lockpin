@@ -14,6 +14,7 @@ import (
 	"testing"
 
 	"github.com/sphildreth/lockpin/internal/config"
+	"github.com/sphildreth/lockpin/internal/crypto"
 )
 
 func writeKeyFile(t *testing.T, dir string) (string, string) {
@@ -318,5 +319,19 @@ func TestCLIBackupLockedVolumeMessage(t *testing.T) {
 	}
 	if !strings.Contains(err.Error(), "stop `lockpin serve`") || !strings.Contains(err.Error(), "/api/v1/admin/backup") {
 		t.Fatalf("expected friendly locked-volume guidance, got: %v", err)
+	}
+}
+
+func TestLoadEnvelopeRejectsInsecureKeyFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "master.key")
+	if err := os.WriteFile(keyPath, []byte(strings.Repeat("ab", 32)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Security: config.SecurityConfig{MasterKeyFile: keyPath},
+	}
+	if _, err := loadEnvelope(cfg); !errors.Is(err, crypto.ErrInsecureKeyFile) {
+		t.Fatalf("expected ErrInsecureKeyFile for 0644 key file, got %v", err)
 	}
 }

@@ -48,11 +48,11 @@ type AssuranceResult struct {
 }
 
 // EvaluateAssurance checks an application's assurance_policy and max_auth_age_seconds
-// against a session's recorded factor timestamps.
+// against a session's recorded factor timestamps. Unknown policies fail closed.
 func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now time.Time) AssuranceResult {
 	switch app.AssurancePolicy {
 	case storage.AssurancePasskeyRequired:
-		if sess.LastWebAuthnAt == nil {
+		if sess.LastWebAuthnAt == nil || !containsAMR(sess.AMR, "hwk") || (!containsAMR(sess.AMR, "user") && !containsAMR(sess.AMR, "pwd")) {
 			return AssuranceResult{Satisfied: false, RequiredStep: "step_up_passkey", Reason: "passkey_required"}
 		}
 		if app.MaxAuthAgeSeconds != nil && *app.MaxAuthAgeSeconds > 0 {
@@ -65,13 +65,15 @@ func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now
 
 	case storage.AssuranceMFARequired:
 		var latest *time.Time
-		if sess.LastWebAuthnAt != nil {
-			t := *sess.LastWebAuthnAt
-			latest = &t
-		}
-		if sess.LastMFAAt != nil && (latest == nil || sess.LastMFAAt.After(*latest)) {
+		if sess.LastMFAAt != nil {
 			t := *sess.LastMFAAt
 			latest = &t
+		}
+		if sess.LastWebAuthnAt != nil && (containsAMR(sess.AMR, "user") || containsAMR(sess.AMR, "pwd")) {
+			if latest == nil || sess.LastWebAuthnAt.After(*latest) {
+				t := *sess.LastWebAuthnAt
+				latest = &t
+			}
 		}
 		if latest == nil {
 			return AssuranceResult{Satisfied: false, RequiredStep: "mfa", Reason: "mfa_required"}
@@ -84,7 +86,7 @@ func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now
 		}
 		return AssuranceResult{Satisfied: true}
 
-	default:
+	case storage.AssuranceStandard, "":
 		if app.MaxAuthAgeSeconds != nil && *app.MaxAuthAgeSeconds > 0 {
 			maxAge := time.Duration(*app.MaxAuthAgeSeconds) * time.Second
 			last := sess.LastSeenAt
@@ -99,7 +101,73 @@ func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now
 			}
 		}
 		return AssuranceResult{Satisfied: true}
+
+	default:
+		return AssuranceResult{Satisfied: false, RequiredStep: "denied", Reason: "invalid_assurance_policy"}
 	}
+}
+
+func containsAMR(amr []string, target string) bool {
+	for _, a := range amr {
+		if a == target {
+			return true
+		}
+	}
+	return false
+}
+
+// ValidateApplicationSettings validates security-critical enum and bound fields
+// on an application and optional OIDC client before reaching either storage provider.
+func ValidateApplicationSettings(app storage.Application, client *storage.OIDCClient) error {
+	switch app.AssurancePolicy {
+	case storage.AssuranceStandard, storage.AssuranceMFARequired, storage.AssurancePasskeyRequired:
+	default:
+		return fmt.Errorf("invalid assurance_policy %q", app.AssurancePolicy)
+	}
+	if app.MaxAuthAgeSeconds != nil && *app.MaxAuthAgeSeconds < 0 {
+		return fmt.Errorf("max_auth_age_seconds must not be negative")
+	}
+	if len(app.AllowedPrincipalKinds) == 0 {
+		return errors.New("allowed_principal_kinds must not be empty")
+	}
+	for _, k := range app.AllowedPrincipalKinds {
+		switch k {
+		case storage.PrincipalKindHuman, storage.PrincipalKindService, storage.PrincipalKindSynthetic:
+		default:
+			return fmt.Errorf("invalid allowed_principal_kind %q", k)
+		}
+	}
+	if len(app.AllowedAuthSources) == 0 {
+		return errors.New("allowed_auth_sources must not be empty")
+	}
+	for _, src := range app.AllowedAuthSources {
+		if src != "local" && !strings.HasPrefix(src, "oidc:") {
+			return fmt.Errorf("invalid allowed_auth_source %q", src)
+		}
+	}
+	if client != nil {
+		switch client.ClientType {
+		case "confidential", "public":
+		default:
+			return fmt.Errorf("invalid client_type %q (must be confidential or public)", client.ClientType)
+		}
+		switch client.SigningAlg {
+		case "RS256", "EdDSA":
+		default:
+			return fmt.Errorf("invalid signing_alg %q (must be RS256 or EdDSA)", client.SigningAlg)
+		}
+		if len(client.GrantTypes) == 0 {
+			return errors.New("grant_types must not be empty")
+		}
+		for _, gt := range client.GrantTypes {
+			switch gt {
+			case "authorization_code", "refresh_token", "client_credentials":
+			default:
+				return fmt.Errorf("invalid grant_type %q", gt)
+			}
+		}
+	}
+	return nil
 }
 
 // Service manages applications, presets, grants, and access decisions.
@@ -342,6 +410,9 @@ func (s *Service) CreateApplication(ctx context.Context, in CreateAppInput) (Cre
 			ClaimsMappingJSON:      MarshalClaimsMapping(mapping),
 		}
 	}
+	if err := ValidateApplicationSettings(app, client); err != nil {
+		return CreateAppResult{}, err
+	}
 
 	created, err := s.store.CreateApplication(ctx, app, client, in.ActorID, in.ClientIP)
 	if err != nil {
@@ -377,6 +448,12 @@ func (s *Service) ListOIDCClients(ctx context.Context) ([]storage.OIDCClient, er
 func (s *Service) UpdateApplication(ctx context.Context, app storage.Application, client *storage.OIDCClient, actorID, clientIP string) error {
 	app.Icon = strings.TrimSpace(app.Icon)
 	if err := ValidateIconURL(app.Icon); err != nil {
+		return err
+	}
+	if app.AssurancePolicy == "" {
+		app.AssurancePolicy = storage.AssuranceStandard
+	}
+	if err := ValidateApplicationSettings(app, client); err != nil {
 		return err
 	}
 	if client != nil {

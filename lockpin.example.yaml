@@ -12,6 +12,10 @@ security:
   master_key_file: "/run/secrets/lockpin_master.key" # Raw 32-byte or 64-char hex key (mode 0600 or 0400)
   session_idle_timeout: "12h"
   session_max_lifetime: "168h"
+  admin_require_mfa: true                # Require MFA for all /api/v1/admin/* endpoints
+  admin_mfa_max_age: "1h"                # Maximum MFA freshness for general admin access
+  admin_sensitive_mfa_max_age: "15m"     # Tighter MFA freshness for key rotation, backup, admin/app edits
+  account_reauth_window: "10m"           # Fresh auth window before modifying TOTP, passkeys, or recovery codes
   personas_enabled: false                # Hard v1 kill-switch; reserved for v2 non-prod Persona Mode
   password_min_length: 12
   argon2_memory_kib: 65536

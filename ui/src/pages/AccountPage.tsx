@@ -9,6 +9,7 @@ import {
   Container,
   Group,
   Image,
+  Modal,
   Paper,
   PasswordInput,
   SimpleGrid,
@@ -114,6 +115,31 @@ export function AccountPage() {
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qr_png_base64: string } | null>(null);
   const [totpCode, setTotpCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [reauthOpen, setReauthOpen] = useState(false);
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [reauthTOTP, setReauthTOTP] = useState('');
+  const [reauthError, setReauthError] = useState('');
+
+  async function onSubmitReauth(e: React.FormEvent) {
+    e.preventDefault();
+    setReauthError('');
+    try {
+      await apiRequest('/api/v1/account/reauth', {
+        method: 'POST',
+        body: JSON.stringify({
+          password: reauthPassword,
+          totp_code: reauthTOTP,
+        }),
+      });
+      setReauthOpen(false);
+      setReauthPassword('');
+      setReauthTOTP('');
+      setError('');
+      setMessage('Re-authenticated. You may now retry your security action.');
+    } catch (err) {
+      setReauthError(err instanceof Error ? err.message : 'Re-authentication failed');
+    }
+  }
 
   useEffect(() => {
     void loadAll();
@@ -298,9 +324,43 @@ export function AccountPage() {
           <Stack gap="md">
             {error && (
               <Alert color="red" variant="light" role="alert">
-                {error}
+                <Stack gap="xs">
+                  <Text size="sm">{error}</Text>
+                  {error.toLowerCase().includes('recent authentication') && (
+                    <Group gap="xs">
+                      <Button size="compact-xs" variant="light" onClick={() => setReauthOpen(true)}>
+                        Re-authenticate now
+                      </Button>
+                    </Group>
+                  )}
+                </Stack>
               </Alert>
             )}
+            <Modal opened={reauthOpen} onClose={() => setReauthOpen(false)} title="Confirm your identity">
+              <form onSubmit={(e) => void onSubmitReauth(e)}>
+                <Stack gap="sm">
+                  {reauthError && (
+                    <Alert color="red" variant="light">{reauthError}</Alert>
+                  )}
+                  <PasswordInput
+                    label="Current password"
+                    value={reauthPassword}
+                    onChange={(e) => setReauthPassword(e.currentTarget.value)}
+                    required
+                  />
+                  {creds?.totp_enrolled && (
+                    <TextInput
+                      label="TOTP code"
+                      placeholder="123456"
+                      value={reauthTOTP}
+                      onChange={(e) => setReauthTOTP(e.currentTarget.value)}
+                      required
+                    />
+                  )}
+                  <Button type="submit">Verify</Button>
+                </Stack>
+              </form>
+            </Modal>
             {message && (
               <Alert color="green" variant="light">
                 {message}

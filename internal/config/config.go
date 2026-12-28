@@ -21,20 +21,23 @@ const (
 	ProviderDecentDB = "decentdb"
 	ProviderPostgres = "postgres"
 
-	DefaultListenAddr          = "0.0.0.0:8080"
-	DefaultSessionIdleTimeout  = 12 * time.Hour
-	DefaultSessionMaxLifetime  = 168 * time.Hour
-	DefaultPasswordMinLength   = 12
-	DefaultArgon2MemoryKiB     = 65536
-	DefaultArgon2Iterations    = 3
-	DefaultArgon2Parallelism   = 2
-	DefaultPostgresMaxConns    = 15
-	DefaultLogLevel            = "info"
-	DefaultLogFormat           = "json"
-	DefaultSMTPPort            = 587
-	DefaultTelegramAPIBaseURL  = "https://api.telegram.org"
-	DefaultTelegramTimeout     = 10 * time.Second
-	DefaultTelegramDedupWindow = 5 * time.Minute
+	DefaultListenAddr              = "0.0.0.0:8080"
+	DefaultSessionIdleTimeout      = 12 * time.Hour
+	DefaultSessionMaxLifetime      = 168 * time.Hour
+	DefaultAdminMFAMaxAge          = 1 * time.Hour
+	DefaultAdminSensitiveMFAMaxAge = 15 * time.Minute
+	DefaultAccountReauthWindow     = 10 * time.Minute
+	DefaultPasswordMinLength       = 12
+	DefaultArgon2MemoryKiB         = 65536
+	DefaultArgon2Iterations        = 3
+	DefaultArgon2Parallelism       = 2
+	DefaultPostgresMaxConns        = 15
+	DefaultLogLevel                = "info"
+	DefaultLogFormat               = "json"
+	DefaultSMTPPort                = 587
+	DefaultTelegramAPIBaseURL      = "https://api.telegram.org"
+	DefaultTelegramTimeout         = 10 * time.Second
+	DefaultTelegramDedupWindow     = 5 * time.Minute
 
 	DefaultRateLimitGeneralRequests    = 60
 	DefaultRateLimitCredentialRequests = 10
@@ -92,6 +95,7 @@ func DefaultTelegramEvents() []string {
 		"admin.access_denied",
 		"credential.webauthn_failed",
 		"auth.webauthn_failed",
+		"credential.changed",
 		"admin.sessions.revoke_all",
 		"signing_key.rotated",
 	}
@@ -134,16 +138,28 @@ type TelegramConfig struct {
 
 // SecurityConfig controls cryptography, sessions, and authentication defaults.
 type SecurityConfig struct {
-	MasterKeyFile      string          `yaml:"master_key_file"`
-	MasterKey          string          `yaml:"-"` // env-only: LOCKPIN_MASTER_KEY
-	SessionIdleTimeout Duration        `yaml:"session_idle_timeout"`
-	SessionMaxLifetime Duration        `yaml:"session_max_lifetime"`
-	PersonasEnabled    bool            `yaml:"personas_enabled"`
-	PasswordMinLength  int             `yaml:"password_min_length"`
-	Argon2MemoryKiB    uint32          `yaml:"argon2_memory_kib"`
-	Argon2Iterations   uint32          `yaml:"argon2_iterations"`
-	Argon2Parallelism  uint8           `yaml:"argon2_parallelism"`
-	RateLimit          RateLimitConfig `yaml:"rate_limit"`
+	MasterKeyFile           string          `yaml:"master_key_file"`
+	MasterKey               string          `yaml:"-"` // env-only: LOCKPIN_MASTER_KEY
+	SessionIdleTimeout      Duration        `yaml:"session_idle_timeout"`
+	SessionMaxLifetime      Duration        `yaml:"session_max_lifetime"`
+	AdminRequireMFA         *bool           `yaml:"admin_require_mfa"`
+	AdminMFAMaxAge          Duration        `yaml:"admin_mfa_max_age"`
+	AdminSensitiveMFAMaxAge Duration        `yaml:"admin_sensitive_mfa_max_age"`
+	AccountReauthWindow     Duration        `yaml:"account_reauth_window"`
+	PersonasEnabled         bool            `yaml:"personas_enabled"`
+	PasswordMinLength       int             `yaml:"password_min_length"`
+	Argon2MemoryKiB         uint32          `yaml:"argon2_memory_kib"`
+	Argon2Iterations        uint32          `yaml:"argon2_iterations"`
+	Argon2Parallelism       uint8           `yaml:"argon2_parallelism"`
+	RateLimit               RateLimitConfig `yaml:"rate_limit"`
+}
+
+// AdminMFARequired reports whether admin API routes require MFA verification (defaults to true).
+func (s SecurityConfig) AdminMFARequired() bool {
+	if s.AdminRequireMFA == nil {
+		return true
+	}
+	return *s.AdminRequireMFA
 }
 
 // RateLimitConfig controls per-IP rate limiting and per-account exponential lockout.
@@ -293,6 +309,34 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid LOCKPIN_SESSION_MAX_LIFETIME: %w", err)
 		}
 		cfg.Security.SessionMaxLifetime = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_REQUIRE_MFA"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ADMIN_REQUIRE_MFA: %w", err)
+		}
+		cfg.Security.AdminRequireMFA = &b
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_MFA_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ADMIN_MFA_MAX_AGE: %w", err)
+		}
+		cfg.Security.AdminMFAMaxAge = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE: %w", err)
+		}
+		cfg.Security.AdminSensitiveMFAMaxAge = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ACCOUNT_REAUTH_WINDOW"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_REAUTH_WINDOW: %w", err)
+		}
+		cfg.Security.AccountReauthWindow = Duration(d)
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_PERSONAS_ENABLED"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
@@ -494,6 +538,19 @@ func applyDefaults(cfg *Config) {
 	if cfg.Security.SessionMaxLifetime == 0 {
 		cfg.Security.SessionMaxLifetime = Duration(DefaultSessionMaxLifetime)
 	}
+	if cfg.Security.AdminRequireMFA == nil {
+		t := true
+		cfg.Security.AdminRequireMFA = &t
+	}
+	if cfg.Security.AdminMFAMaxAge == 0 {
+		cfg.Security.AdminMFAMaxAge = Duration(DefaultAdminMFAMaxAge)
+	}
+	if cfg.Security.AdminSensitiveMFAMaxAge == 0 {
+		cfg.Security.AdminSensitiveMFAMaxAge = Duration(DefaultAdminSensitiveMFAMaxAge)
+	}
+	if cfg.Security.AccountReauthWindow == 0 {
+		cfg.Security.AccountReauthWindow = Duration(DefaultAccountReauthWindow)
+	}
 	if cfg.Security.PasswordMinLength == 0 {
 		cfg.Security.PasswordMinLength = DefaultPasswordMinLength
 	}
@@ -596,6 +653,18 @@ func (c *Config) Validate() error {
 	}
 	if c.Security.SessionMaxLifetime.Std() < c.Security.SessionIdleTimeout.Std() {
 		return errors.New("security.session_max_lifetime must be >= security.session_idle_timeout")
+	}
+	if c.Security.AdminMFAMaxAge.Std() < 0 {
+		return errors.New("security.admin_mfa_max_age must not be negative")
+	}
+	if c.Security.AdminSensitiveMFAMaxAge.Std() < 0 {
+		return errors.New("security.admin_sensitive_mfa_max_age must not be negative")
+	}
+	if c.Security.AdminMFAMaxAge.Std() > 0 && c.Security.AdminSensitiveMFAMaxAge.Std() > c.Security.AdminMFAMaxAge.Std() {
+		return errors.New("security.admin_sensitive_mfa_max_age must be <= security.admin_mfa_max_age")
+	}
+	if c.Security.AccountReauthWindow.Std() < 0 {
+		return errors.New("security.account_reauth_window must not be negative")
 	}
 	if c.Security.PasswordMinLength < MinPasswordMinLength {
 		return fmt.Errorf("security.password_min_length must be >= %d", MinPasswordMinLength)

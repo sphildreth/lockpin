@@ -255,3 +255,30 @@ func TestUUIDv7MonotonicAndValid(t *testing.T) {
 		t.Fatal("expected invalid UUID to fail")
 	}
 }
+
+func TestEnvelopeOutboxPayloadEncryption(t *testing.T) {
+	mk := make([]byte, MasterKeySize)
+	for i := range mk {
+		mk[i] = byte(i + 1)
+	}
+	env, err := NewEnvelope(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pt := []byte(`{"to":"alice@example.com","enroll_url":"https://auth.example.com/enroll?token=secret"}`)
+	enc, err := env.EncryptOutboxPayload("msg-1", pt)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.HasPrefix(enc, OutboxEncryptedPrefix) || strings.Contains(enc, "secret") {
+		t.Fatalf("expected encrypted prefix without plaintext leak, got %q", enc)
+	}
+	dec, err := env.DecryptOutboxPayload("msg-1", enc)
+	if err != nil || string(dec) != string(pt) {
+		t.Fatalf("decrypt mismatch: got %q err=%v", dec, err)
+	}
+	// Wrong msgID AAD must fail closed.
+	if _, err := env.DecryptOutboxPayload("msg-2", enc); !errors.Is(err, ErrDecryptionFailed) {
+		t.Fatalf("expected ErrDecryptionFailed on swapped msgID, got %v", err)
+	}
+}

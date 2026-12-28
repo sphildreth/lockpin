@@ -10,6 +10,8 @@ import (
 	"testing"
 	"time"
 
+	"github.com/sphildreth/lockpin/internal/config"
+	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
 
@@ -74,5 +76,28 @@ func TestOutboxWorkerDeliveryAndRetry(t *testing.T) {
 	}
 	if len(store.failed) != 1 || store.failed[0] != "m2" {
 		t.Fatalf("unexpected failed: %v", store.failed)
+	}
+}
+
+func TestSMTPDispatcherEncryptedOutboxRequiresEnvelope(t *testing.T) {
+	mk := make([]byte, crypto.MasterKeySize)
+	env, err := crypto.NewEnvelope(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	enc, err := env.EncryptOutboxPayload("m-enc", []byte(`{"to":"bob@example.com","enroll_url":"https://auth.example.com/enroll?token=t"}`))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := NewSMTPDispatcher(config.SMTPConfig{Enabled: true, Host: "127.0.0.1", Port: 2525, From: "a@b.com"}, "", nil)
+	err = d.Dispatch(context.Background(), storage.OutboxMessage{ID: "m-enc", Topic: "email.invite", PayloadJSON: enc})
+	if err == nil || !strings.Contains(err.Error(), "no envelope") {
+		t.Fatalf("expected fail-closed error without envelope, got %v", err)
+	}
+	// With wrong msgID AAD it must fail decryption.
+	d.SetEnvelope(env)
+	err = d.Dispatch(context.Background(), storage.OutboxMessage{ID: "m-wrong", Topic: "email.invite", PayloadJSON: enc})
+	if err == nil || !strings.Contains(err.Error(), "decrypt") {
+		t.Fatalf("expected decryption error with wrong msgID, got %v", err)
 	}
 }

@@ -48,6 +48,40 @@ date or duration estimates.
   logins, multiple sessions, unverified email), and a Recent Activity table
   under Security & Sessions.
 
+### Security
+
+- Enforced configurable MFA and freshness policies on `/api/v1/admin/*`
+  (`security.admin_require_mfa=true`, `security.admin_mfa_max_age=1h`,
+  `security.admin_sensitive_mfa_max_age=15m`) with clear UI guidance to enroll
+  MFA or re-authenticate.
+- Enforced fresh re-authentication (`security.account_reauth_window=10m` and
+  `POST /api/v1/account/reauth`) before modifying TOTP, passkeys, or recovery
+  codes, revoking other active sessions and emitting `credential.changed`
+  alerts after credential changes.
+- Encrypted `email.*` outbox payloads under a dedicated HKDF-SHA256 subkey
+  (`lockpin-outbox-v1`) with row-bound AAD (`outbox_messages:payload_json:<id>`)
+  and scrubbed `payload_json` to `'{}'` on delivery in both DecentDB and
+  PostgreSQL.
+- Validated security-critical application/OIDC enums (`assurance_policy`,
+  `client_type`, `signing_alg`, `grant_types`, `allowed_principal_kinds`,
+  `allowed_auth_sources`, non-negative `max_auth_age_seconds`) in
+  `internal/access`, made `EvaluateAssurance` fail closed on unknown policies,
+  and rejected unknown `client_type` values in `POST /oidc/token`.
+- Tracked actual WebAuthn User Verification (`UV`) flag instead of
+  unconditionally emitting `amr: ["user"]`, preventing standalone non-UV
+  possession keys from satisfying `mfa_required` or `passkey_required`.
+- Parsed `X-Forwarded-For` right-to-left skipping trusted proxy CIDRs so
+  client-supplied leftmost entries cannot spoof rate-limit buckets or audit IPs.
+- Bounded request bodies to `64 KiB` (`http.MaxBytesReader`) on
+  `POST /oidc/token` and WebAuthn finish endpoints.
+- Enforced master-key file permissions (`0600`/`0400`) inside `loadEnvelope`
+  so `serve`, `bootstrap`, and `verify-backup` fail closed on permissive keys.
+- Mitigated username enumeration with dummy Argon2id verification on
+  unknown/disabled accounts and uniform external `401 invalid username or password`
+  responses.
+- Upgraded `react-router-dom` to `^7.18.3` (`npm audit --omit=dev`: 0
+  vulnerabilities).
+
 ### Fixed
 
 - Improved `lockpin backup` error messaging when a DecentDB volume is locked by
