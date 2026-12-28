@@ -1,0 +1,138 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package web
+
+import (
+	"net"
+	"net/http"
+	"net/netip"
+	"strings"
+
+	"github.com/sphildreth/lockpin/internal/config"
+)
+
+const (
+	sessionCookieHTTPS = "__Host-lockpin_session"
+	sessionCookieDev   = "lockpin_session"
+	txCookieHTTPS      = "__Host-lockpin_tx"
+	txCookieDev        = "lockpin_tx"
+)
+
+// SessionCookieName returns the __Host- prefixed name on HTTPS issuers.
+func SessionCookieName(isHTTPS bool) string {
+	if isHTTPS {
+		return sessionCookieHTTPS
+	}
+	return sessionCookieDev
+}
+
+// TxCookieName returns the __Host- prefixed name on HTTPS issuers.
+func TxCookieName(isHTTPS bool) string {
+	if isHTTPS {
+		return txCookieHTTPS
+	}
+	return txCookieDev
+}
+
+// SetSessionCookie writes a Secure (on HTTPS), HttpOnly, SameSite=Lax session cookie.
+func SetSessionCookie(w http.ResponseWriter, isHTTPS bool, rawToken string, maxAgeSeconds int) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName(isHTTPS),
+		Value:    rawToken,
+		Path:     "/",
+		MaxAge:   maxAgeSeconds,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ClearSessionCookie expires the session cookie.
+func ClearSessionCookie(w http.ResponseWriter, isHTTPS bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     SessionCookieName(isHTTPS),
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// SetTxCookie writes a short-lived HttpOnly, SameSite=Lax transaction cookie.
+func SetTxCookie(w http.ResponseWriter, isHTTPS bool, rawTxRef string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     TxCookieName(isHTTPS),
+		Value:    rawTxRef,
+		Path:     "/",
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ClearTxCookie expires the transaction cookie.
+func ClearTxCookie(w http.ResponseWriter, isHTTPS bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     TxCookieName(isHTTPS),
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ReadCookie returns the value of the named cookie or empty string if absent.
+func ReadCookie(r *http.Request, name string) string {
+	c, err := r.Cookie(name)
+	if err != nil {
+		return ""
+	}
+	return c.Value
+}
+
+// PeerIP parses r.RemoteAddr into a netip.Addr.
+func PeerIP(r *http.Request) netip.Addr {
+	host, _, err := net.SplitHostPort(r.RemoteAddr)
+	if err != nil {
+		host = r.RemoteAddr
+	}
+	addr, err := netip.ParseAddr(strings.TrimSpace(host))
+	if err != nil {
+		return netip.Addr{}
+	}
+	return addr.Unmap()
+}
+
+// IsFromTrustedProxy reports whether r.RemoteAddr falls in cfg.TrustedProxyPrefixes.
+func IsFromTrustedProxy(r *http.Request, cfg *config.Config) bool {
+	return cfg.IsTrustedProxy(PeerIP(r))
+}
+
+// ClientIP returns the audited client IP, honoring X-Forwarded-For / X-Real-IP
+// ONLY when the immediate peer IP matches cfg.TrustedProxyPrefixes.
+func ClientIP(r *http.Request, cfg *config.Config) string {
+	peer := PeerIP(r)
+	if cfg.IsTrustedProxy(peer) {
+		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
+			first, _, _ := strings.Cut(xff, ",")
+			first = strings.TrimSpace(first)
+			if addr, err := netip.ParseAddr(first); err == nil {
+				return addr.Unmap().String()
+			}
+		}
+		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
+			if addr, err := netip.ParseAddr(xri); err == nil {
+				return addr.Unmap().String()
+			}
+		}
+	}
+	if peer.IsValid() {
+		return peer.String()
+	}
+	return ""
+}

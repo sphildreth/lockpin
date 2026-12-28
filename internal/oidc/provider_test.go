@@ -1,0 +1,355 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package oidc
+
+import (
+	"context"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/sphildreth/lockpin/internal/access"
+	"github.com/sphildreth/lockpin/internal/config"
+	lockcrypto "github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/directory"
+	"github.com/sphildreth/lockpin/internal/login"
+	"github.com/sphildreth/lockpin/internal/methods"
+	"github.com/sphildreth/lockpin/internal/storage"
+	"github.com/sphildreth/lockpin/internal/storage/decentdb"
+)
+
+type testEnv struct {
+	provider *Provider
+	store    storage.Provider
+	dir      *directory.Service
+	access   *access.Service
+	login    *login.Service
+	keys     *KeyManager
+	mux      *http.ServeMux
+	user     storage.Principal
+	group    storage.Group
+	rawSess  string
+}
+
+func newTestEnv(t *testing.T) *testEnv {
+	t.Helper()
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "oidc.ddb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	mk := make([]byte, lockcrypto.MasterKeySize)
+	_, _ = rand.Read(mk)
+	env, _ := lockcrypto.NewEnvelope(mk)
+
+	rsaKP, _ := lockcrypto.GenerateSigningKey(lockcrypto.AlgRS256)
+	edKP, _ := lockcrypto.GenerateSigningKey(lockcrypto.AlgEdDSA)
+	rsaCT, _ := env.EncryptJWK(rsaKP.KID, string(rsaKP.Alg), rsaKP.PrivateKeyPEM)
+	edCT, _ := env.EncryptJWK(edKP.KID, string(edKP.Alg), edKP.PrivateKeyPEM)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	if err := s.Bootstrap(ctx, []storage.SigningKey{
+		{KID: rsaKP.KID, Alg: string(rsaKP.Alg), Status: storage.KeyStatusActive, PublicJWKJSON: rsaKP.PublicJWKJSON, PrivateKeyCiphertext: rsaCT, CreatedAt: now},
+		{KID: edKP.KID, Alg: string(edKP.Alg), Status: storage.KeyStatusActive, PublicJWKJSON: edKP.PublicJWKJSON, PrivateKeyCiphertext: edCT, CreatedAt: now},
+	}, storage.Invitation{}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Issuer: "https://auth.lab.example.com",
+		Security: config.SecurityConfig{
+			SessionIdleTimeout: config.Duration(12 * time.Hour),
+			SessionMaxLifetime: config.Duration(168 * time.Hour),
+		},
+	}
+	fastArgon := lockcrypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1}
+	dir := directory.NewService(s, directory.Options{ArgonParams: fastArgon, MinPasswordLen: 12, Issuer: cfg.Issuer})
+	acc := access.NewService(s, cfg.Issuer, fastArgon)
+	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
+	loginSvc := login.NewService(s, dir, acc, pw, nil, nil, cfg)
+	km := NewKeyManager(s, env, cfg.Issuer)
+	if err := km.VerifyStartup(ctx); err != nil {
+		t.Fatalf("VerifyStartup failed: %v", err)
+	}
+	prov := NewProvider(cfg, s, acc, loginSvc, km, SessionResolver{
+		SessionCookieName: "__Host-lockpin_session",
+		TxCookieName:      "__Host-lockpin_tx",
+		ClientIPFunc:      func(*http.Request) string { return "127.0.0.1" },
+	})
+
+	mux := http.NewServeMux()
+	mux.HandleFunc("GET /.well-known/openid-configuration", prov.HandleDiscovery)
+	mux.HandleFunc("GET /oidc/jwks", prov.HandleJWKS)
+	mux.HandleFunc("GET /oidc/authorize", prov.HandleAuthorize)
+	mux.HandleFunc("GET /oidc/authorize/resume", prov.HandleAuthorizeResume)
+	mux.HandleFunc("POST /oidc/token", prov.HandleToken)
+	mux.HandleFunc("GET /oidc/userinfo", prov.HandleUserInfo)
+	mux.HandleFunc("GET /oidc/end_session", prov.HandleEndSession)
+
+	u, err := dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "steven", DisplayName: "Steven",
+		Email: "steven@lab.example.com", EmailVerified: true, Password: "correct horse battery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	g, err := dir.CreateGroup(ctx, "devs", "Developers", "", u.ID, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := dir.AddGroupMember(ctx, g.ID, u.ID, u.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	rawSess, _, err := loginSvc.CreateSession(ctx, u.ID, "local", []string{"pwd", "hwk", "user"}, &now, &now, &now, "127.0.0.1", "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &testEnv{provider: prov, store: s, dir: dir, access: acc, login: loginSvc, keys: km, mux: mux, user: u, group: g, rawSess: rawSess}
+}
+
+func pkcePair(verifier string) string {
+	sum := sha256.Sum256([]byte(verifier))
+	return base64.RawURLEncoding.EncodeToString(sum[:])
+}
+
+func TestOIDCFullLifecycleSecurityAndEntra_T04_T05_T06_T12_T16_T17(t *testing.T) {
+	ctx := context.Background()
+	te := newTestEnv(t)
+
+	// Discovery & JWKS
+	w := httptest.NewRecorder()
+	te.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/.well-known/openid-configuration", nil))
+	if w.Code != http.StatusOK {
+		t.Fatalf("discovery status=%d body=%s", w.Code, w.Body.String())
+	}
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oidc/jwks", nil))
+	var jwks struct{ Keys []map[string]any }
+	_ = json.Unmarshal(w.Body.Bytes(), &jwks)
+	if len(jwks.Keys) != 2 {
+		t.Fatalf("expected 2 JWKs (RS256 + EdDSA), got %d", len(jwks.Keys))
+	}
+
+	// Create Entra-compat app (PKCE required, RS256)
+	entraRes, err := te.access.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "my-dotnet", DisplayName: "My .NET App", Preset: "entra_compat",
+		RedirectURIs:           []string{"https://app.lab.example.com/signin-oidc"},
+		PostLogoutRedirectURIs: []string{"https://app.lab.example.com/signout-oidc"},
+		Enabled:                true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// T12: Unregistered redirect_uri must fail with 400 before UI redirect.
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, "/oidc/authorize?client_id=my-dotnet&response_type=code&redirect_uri=https://evil.example.com/cb", nil))
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on unregistered redirect_uri, got %d", w.Code)
+	}
+
+	verifier := "a-very-long-pkce-code-verifier-string-1234567890"
+	challenge := pkcePair(verifier)
+	authURL := "/oidc/authorize?client_id=my-dotnet&response_type=code&scope=" + url.QueryEscape("openid profile email offline_access access_as_user") +
+		"&redirect_uri=" + url.QueryEscape("https://app.lab.example.com/signin-oidc") +
+		"&state=xyz&nonce=n1&code_challenge=" + challenge + "&code_challenge_method=S256"
+
+	// T04: Deny-by-default before explicit group grant.
+	req := httptest.NewRequest(http.MethodGet, authURL, nil)
+	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 deny-by-default, got %d", w.Code)
+	}
+
+	// Grant access with app role "Approver".
+	if err := te.access.UpsertGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: entraRes.Application.ID, GroupID: te.group.ID, AppRoles: []string{"Approver"},
+	}, te.user.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// T16: Missing PKCE must redirect with error when require_pkce=true.
+	noPKCE := "/oidc/authorize?client_id=my-dotnet&response_type=code&redirect_uri=" + url.QueryEscape("https://app.lab.example.com/signin-oidc") + "&state=s1"
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, httptest.NewRequest(http.MethodGet, noPKCE, nil))
+	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "error=invalid_request") {
+		t.Fatalf("expected PKCE error redirect, got %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+
+	// Authorized request issues code redirect.
+	req = httptest.NewRequest(http.MethodGet, authURL, nil)
+	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusFound {
+		t.Fatalf("expected 302 with code, got %d body=%s", w.Code, w.Body.String())
+	}
+	loc, _ := url.Parse(w.Header().Get("Location"))
+	code := loc.Query().Get("code")
+	if code == "" || loc.Query().Get("state") != "xyz" {
+		t.Fatalf("missing code/state in redirect %q", loc.String())
+	}
+
+	// Exchange code with valid PKCE verifier.
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {code},
+		"redirect_uri":  {"https://app.lab.example.com/signin-oidc"},
+		"code_verifier": {verifier},
+	}
+	tokReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.SetBasicAuth("my-dotnet", entraRes.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, tokReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("token exchange failed: %d %s", w.Code, w.Body.String())
+	}
+	var tokResp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &tokResp)
+	idTok, _ := tokResp["id_token"].(string)
+	accessTok, _ := tokResp["access_token"].(string)
+	ref1, _ := tokResp["refresh_token"].(string)
+
+	// Verify JWT signature & Entra-compat claims (T17).
+	claims, err := te.keys.VerifyJWT(idTok)
+	if err != nil {
+		t.Fatalf("VerifyJWT(id_token) failed: %v", err)
+	}
+	if claims["oid"] != te.user.ID || claims["tid"] == "" || claims["scp"] != "access_as_user" {
+		t.Fatalf("missing Entra claims: %+v", claims)
+	}
+	if claims["nonce"] != "n1" {
+		t.Fatalf("missing nonce claim: %+v", claims)
+	}
+
+	// UserInfo works with Bearer token.
+	uiReq := httptest.NewRequest(http.MethodGet, "/oidc/userinfo", nil)
+	uiReq.Header.Set("Authorization", "Bearer "+accessTok)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, uiReq)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "steven@lab.example.com") {
+		t.Fatalf("userinfo failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// T05: Reusing auth code must fail.
+	tokReq2 := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	tokReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq2.SetBasicAuth("my-dotnet", entraRes.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, tokReq2)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on auth code reuse, got %d", w.Code)
+	}
+
+	// T06: Refresh rotation & replay revocation.
+	rForm := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {ref1}}
+	rReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(rForm.Encode()))
+	rReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rReq.SetBasicAuth("my-dotnet", entraRes.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, rReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("refresh rotation failed: %d %s", w.Code, w.Body.String())
+	}
+	var rResp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &rResp)
+	ref2, _ := rResp["refresh_token"].(string)
+
+	// Replay ref1 -> fails & revokes ref2.
+	replayReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(rForm.Encode()))
+	replayReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	replayReq.SetBasicAuth("my-dotnet", entraRes.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, replayReq)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on refresh replay, got %d", w.Code)
+	}
+	rForm2 := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {ref2}}
+	rReq2 := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(rForm2.Encode()))
+	rReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rReq2.SetBasicAuth("my-dotnet", entraRes.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, rReq2)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on revoked family refresh token, got %d", w.Code)
+	}
+
+	// RP-Initiated Logout validates post_logout_redirect_uri (T16).
+	badLogout := httptest.NewRequest(http.MethodGet, "/oidc/end_session?client_id=my-dotnet&post_logout_redirect_uri=https://evil.example.com", nil)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, badLogout)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for unregistered post_logout_redirect_uri, got %d", w.Code)
+	}
+	goodLogout := httptest.NewRequest(http.MethodGet, "/oidc/end_session?client_id=my-dotnet&post_logout_redirect_uri="+url.QueryEscape("https://app.lab.example.com/signout-oidc")+"&state=bye", nil)
+	goodLogout.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, goodLogout)
+	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "state=bye") {
+		t.Fatalf("expected valid logout redirect, got %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+}
+
+func TestOIDCProxmoxPresetAndEdDSA_T16_T17(t *testing.T) {
+	ctx := context.Background()
+	te := newTestEnv(t)
+
+	pveRes, err := te.access.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "pve", DisplayName: "Proxmox VE", Preset: "proxmox",
+		SigningAlg:   "EdDSA",
+		RedirectURIs: []string{"https://pve.lab.example.com/"},
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = te.access.UpsertGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: pveRes.Application.ID, GroupID: te.group.ID, AppRoles: []string{"Administrator"},
+	}, te.user.ID, "127.0.0.1")
+
+	// Proxmox preset allows omitting PKCE.
+	authURL := "/oidc/authorize?client_id=pve&response_type=code&redirect_uri=" + url.QueryEscape("https://pve.lab.example.com/")
+	req := httptest.NewRequest(http.MethodGet, authURL, nil)
+	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
+	w := httptest.NewRecorder()
+	te.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusFound {
+		t.Fatalf("proxmox PKCE-less authorize failed: %d %s", w.Code, w.Body.String())
+	}
+	loc, _ := url.Parse(w.Header().Get("Location"))
+	form := url.Values{
+		"grant_type":   {"authorization_code"},
+		"code":         {loc.Query().Get("code")},
+		"redirect_uri": {"https://pve.lab.example.com/"},
+	}
+	tokReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.SetBasicAuth("pve", pveRes.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, tokReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("proxmox token failed: %d %s", w.Code, w.Body.String())
+	}
+	var resp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &resp)
+	claims, err := te.keys.VerifyJWT(resp["id_token"].(string))
+	if err != nil {
+		t.Fatalf("EdDSA VerifyJWT failed: %v", err)
+	}
+	if claims["preferred_username"] != "steven" {
+		t.Fatalf("unexpected preferred_username: %+v", claims)
+	}
+}
