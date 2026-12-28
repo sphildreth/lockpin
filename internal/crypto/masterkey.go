@@ -1,0 +1,192 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package crypto provides LockPin's cryptographic primitives: master key
+// envelope encryption (HKDF-SHA256 + AES-256-GCM with row-bound AAD), Argon2id
+// password hashing, constant-time token hashing, signing key generation, and
+// monotonic UUIDv7 identifiers.
+package crypto
+
+import (
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/hkdf"
+	"crypto/rand"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"os"
+	"strings"
+)
+
+const (
+	MasterKeySize        = 32
+	envelopeVersion byte = 0x01
+	envelopeNonce        = 12
+	envelopeHeader       = 1 + envelopeNonce
+
+	hkdfInfoJWK  = "lockpin-jwk-v1"
+	hkdfInfoTOTP = "lockpin-totp-v1"
+)
+
+var (
+	// ErrInvalidMasterKey is returned when the master key cannot be decoded or has wrong length.
+	ErrInvalidMasterKey = errors.New("master key must be 32 raw bytes or 64 hex characters")
+	// ErrInsecureKeyFile is returned when the master key file has group or world permissions.
+	ErrInsecureKeyFile = errors.New("master key file permissions are too permissive")
+	// ErrDecryptionFailed is returned when envelope decryption or AAD verification fails.
+	ErrDecryptionFailed = errors.New("envelope decryption failed")
+)
+
+// LoadMasterKey loads the 32-byte master key from envValue if non-empty,
+// otherwise from filePath. Both raw 32-byte keys and 64-char hex encodings
+// are accepted.
+func LoadMasterKey(filePath, envValue string) ([]byte, error) {
+	if envValue != "" {
+		return parseMasterKey([]byte(envValue))
+	}
+	if filePath == "" {
+		return nil, ErrInvalidMasterKey
+	}
+	raw, err := os.ReadFile(filePath)
+	if err != nil {
+		return nil, fmt.Errorf("read master key file: %w", err)
+	}
+	return parseMasterKey(raw)
+}
+
+// CheckKeyFilePermissions fails if filePath grants any group or world permissions.
+func CheckKeyFilePermissions(filePath string) error {
+	info, err := os.Stat(filePath)
+	if err != nil {
+		return fmt.Errorf("stat master key file: %w", err)
+	}
+	mode := info.Mode().Perm()
+	if mode&0o077 != 0 {
+		return fmt.Errorf("%w: %04o (expected 0600 or 0400)", ErrInsecureKeyFile, mode)
+	}
+	return nil
+}
+
+func parseMasterKey(raw []byte) ([]byte, error) {
+	if len(raw) == MasterKeySize {
+		out := make([]byte, MasterKeySize)
+		copy(out, raw)
+		return out, nil
+	}
+	trimmed := strings.TrimSpace(string(raw))
+	if len(trimmed) == MasterKeySize*2 {
+		decoded, err := hex.DecodeString(trimmed)
+		if err == nil && len(decoded) == MasterKeySize {
+			return decoded, nil
+		}
+	}
+	// Handle 32-byte raw key followed by single trailing newline.
+	if len(raw) == MasterKeySize+1 && raw[MasterKeySize] == '\n' {
+		out := make([]byte, MasterKeySize)
+		copy(out, raw[:MasterKeySize])
+		return out, nil
+	}
+	return nil, ErrInvalidMasterKey
+}
+
+// Envelope encrypts and decrypts sensitive database columns using domain-separated
+// HKDF-SHA256 subkeys and AES-256-GCM with row-bound AAD.
+type Envelope struct {
+	jwkAEAD  cipher.AEAD
+	totpAEAD cipher.AEAD
+}
+
+// NewEnvelope derives HKDF-SHA256 subkeys from masterKey and prepares AES-256-GCM ciphers.
+func NewEnvelope(masterKey []byte) (*Envelope, error) {
+	if len(masterKey) != MasterKeySize {
+		return nil, ErrInvalidMasterKey
+	}
+	jwkKey, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoJWK, MasterKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive jwk subkey: %w", err)
+	}
+	totpKey, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoTOTP, MasterKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive totp subkey: %w", err)
+	}
+
+	jwkAEAD, err := newGCM(jwkKey)
+	if err != nil {
+		return nil, err
+	}
+	totpAEAD, err := newGCM(totpKey)
+	if err != nil {
+		return nil, err
+	}
+	return &Envelope{
+		jwkAEAD:  jwkAEAD,
+		totpAEAD: totpAEAD,
+	}, nil
+}
+
+func newGCM(key []byte) (cipher.AEAD, error) {
+	block, err := aes.NewCipher(key)
+	if err != nil {
+		return nil, fmt.Errorf("new aes cipher: %w", err)
+	}
+	aead, err := cipher.NewGCM(block)
+	if err != nil {
+		return nil, fmt.Errorf("new gcm: %w", err)
+	}
+	return aead, nil
+}
+
+// EncryptJWK encrypts a signing key private payload bound to (kid, alg).
+func (e *Envelope) EncryptJWK(kid, alg string, plaintext []byte) ([]byte, error) {
+	return seal(e.jwkAEAD, jwkAAD(kid, alg), plaintext)
+}
+
+// DecryptJWK decrypts a signing key private payload and verifies its (kid, alg) AAD.
+func (e *Envelope) DecryptJWK(kid, alg string, ciphertext []byte) ([]byte, error) {
+	return open(e.jwkAEAD, jwkAAD(kid, alg), ciphertext)
+}
+
+// EncryptTOTP encrypts a principal's TOTP secret bound to principalID.
+func (e *Envelope) EncryptTOTP(principalID string, plaintext []byte) ([]byte, error) {
+	return seal(e.totpAEAD, totpAAD(principalID), plaintext)
+}
+
+// DecryptTOTP decrypts a principal's TOTP secret and verifies its principalID AAD.
+func (e *Envelope) DecryptTOTP(principalID string, ciphertext []byte) ([]byte, error) {
+	return open(e.totpAEAD, totpAAD(principalID), ciphertext)
+}
+
+func jwkAAD(kid, alg string) []byte {
+	return []byte("signing_keys:private_key:" + kid + ":" + alg)
+}
+
+func totpAAD(principalID string) []byte {
+	return []byte("credentials_totp:secret:" + principalID)
+}
+
+func seal(aead cipher.AEAD, aad, plaintext []byte) ([]byte, error) {
+	out := make([]byte, envelopeHeader, envelopeHeader+len(plaintext)+aead.Overhead())
+	out[0] = envelopeVersion
+	if _, err := io.ReadFull(rand.Reader, out[1:envelopeHeader]); err != nil {
+		return nil, fmt.Errorf("generate nonce: %w", err)
+	}
+	return aead.Seal(out, out[1:envelopeHeader], plaintext, aad), nil
+}
+
+func open(aead cipher.AEAD, aad, ciphertext []byte) ([]byte, error) {
+	if len(ciphertext) < envelopeHeader+aead.Overhead() {
+		return nil, ErrDecryptionFailed
+	}
+	if ciphertext[0] != envelopeVersion {
+		return nil, ErrDecryptionFailed
+	}
+	nonce := ciphertext[1:envelopeHeader]
+	body := ciphertext[envelopeHeader:]
+	plaintext, err := aead.Open(nil, nonce, body, aad)
+	if err != nil {
+		return nil, ErrDecryptionFailed
+	}
+	return plaintext, nil
+}

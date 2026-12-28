@@ -1,0 +1,214 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package config
+
+import (
+	"bytes"
+	"encoding/json"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+)
+
+func writeTempFile(t *testing.T, name, content string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), name)
+	if err := os.WriteFile(p, []byte(content), 0o600); err != nil {
+		t.Fatalf("write temp file: %v", err)
+	}
+	return p
+}
+
+func TestLoadValidDecentDBYAML(t *testing.T) {
+	cfgPath := writeTempFile(t, "lockpin.yaml", `
+issuer: "https://auth.lab.example.com"
+listen_addr: "127.0.0.1:9090"
+trusted_proxies:
+  - "127.0.0.1/32"
+  - "10.10.0.0/24"
+  - "192.168.1.5"
+security:
+  master_key_file: "/run/secrets/lockpin_master.key"
+  session_idle_timeout: "6h"
+  session_max_lifetime: "72h"
+  personas_enabled: false
+storage:
+  provider: "decentdb"
+  decentdb:
+    path: "/var/lib/lockpin/lockpin.ddb"
+logging:
+  level: "debug"
+  format: "text"
+`)
+
+	cfg, err := Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Issuer != "https://auth.lab.example.com" {
+		t.Fatalf("issuer mismatch: %q", cfg.Issuer)
+	}
+	if cfg.IssuerOrigin() != "https://auth.lab.example.com" {
+		t.Fatalf("origin mismatch: %q", cfg.IssuerOrigin())
+	}
+	if cfg.WebAuthnRPID() != "auth.lab.example.com" {
+		t.Fatalf("RPID mismatch: %q", cfg.WebAuthnRPID())
+	}
+	if !cfg.IsHTTPS() {
+		t.Fatal("expected IsHTTPS=true")
+	}
+	if cfg.Security.SessionIdleTimeout.Std() != 6*time.Hour {
+		t.Fatalf("idle timeout mismatch: %v", cfg.Security.SessionIdleTimeout.Std())
+	}
+	if cfg.Security.SessionMaxLifetime.Std() != 72*time.Hour {
+		t.Fatalf("max lifetime mismatch: %v", cfg.Security.SessionMaxLifetime.Std())
+	}
+	if cfg.Security.PersonasEnabled {
+		t.Fatal("expected personas_enabled=false")
+	}
+	if !cfg.IsTrustedProxy(netip.MustParseAddr("10.10.0.42")) {
+		t.Fatal("expected 10.10.0.42 to be trusted")
+	}
+	if !cfg.IsTrustedProxy(netip.MustParseAddr("192.168.1.5")) {
+		t.Fatal("expected bare IP 192.168.1.5 to be trusted")
+	}
+	if cfg.IsTrustedProxy(netip.MustParseAddr("203.0.113.9")) {
+		t.Fatal("expected 203.0.113.9 to be untrusted")
+	}
+}
+
+func TestLoadEnvOverridesPrecedence(t *testing.T) {
+	cfgPath := writeTempFile(t, "lockpin.yaml", `
+issuer: "https://old.example.com"
+security:
+  master_key_file: "/old/key"
+storage:
+  provider: "decentdb"
+  decentdb:
+    path: "/old/lockpin.ddb"
+`)
+	dsnFile := writeTempFile(t, "pg_dsn", "postgres://user:pass@localhost:5432/lockpin?sslmode=disable\n")
+
+	t.Setenv("LOCKPIN_ISSUER", "https://new.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "postgres")
+	t.Setenv("LOCKPIN_POSTGRES_DSN_FILE", dsnFile)
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "10.0.0.0/8, 172.16.0.1")
+	t.Setenv("LOCKPIN_MASTER_KEY", strings.Repeat("ab", 32))
+
+	cfg, err := Load(cfgPath, LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Issuer != "https://new.example.com" {
+		t.Fatalf("expected env issuer override, got %q", cfg.Issuer)
+	}
+	if cfg.Storage.Provider != ProviderPostgres {
+		t.Fatalf("expected postgres provider, got %q", cfg.Storage.Provider)
+	}
+	dsn, err := cfg.ResolvePostgresDSN()
+	if err != nil || !strings.HasPrefix(dsn, "postgres://") {
+		t.Fatalf("unexpected DSN result: %q, err=%v", dsn, err)
+	}
+	if len(cfg.TrustedProxyPrefixes) != 2 {
+		t.Fatalf("expected 2 trusted proxies, got %d", len(cfg.TrustedProxyPrefixes))
+	}
+}
+
+func TestValidateRejections(t *testing.T) {
+	validBase := func() *Config {
+		c := &Config{
+			Issuer: "https://auth.example.com",
+			Security: SecurityConfig{
+				MasterKeyFile:      "/run/secrets/key",
+				SessionIdleTimeout: Duration(12 * time.Hour),
+				SessionMaxLifetime: Duration(24 * time.Hour),
+				PasswordMinLength:  12,
+				Argon2MemoryKiB:    65536,
+				Argon2Iterations:   3,
+				Argon2Parallelism:  2,
+			},
+			Storage: StorageConfig{
+				Provider: ProviderDecentDB,
+				DecentDB: DecentDBConfig{Path: "/var/lib/lockpin/lockpin.ddb"},
+			},
+			Logging: LoggingConfig{Level: "info", Format: "json"},
+		}
+		return c
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*Config)
+		want   string
+	}{
+		{"missing issuer", func(c *Config) { c.Issuer = "" }, "issuer is required"},
+		{"trailing slash", func(c *Config) { c.Issuer = "https://auth.example.com/" }, "trailing slash"},
+		{"query in issuer", func(c *Config) { c.Issuer = "https://auth.example.com?a=1" }, "query"},
+		{"http without dev flag", func(c *Config) { c.Issuer = "http://localhost:8080" }, "must use https"},
+		{"http remote with dev flag", func(c *Config) { c.Issuer = "http://auth.example.com"; c.DevInsecureLocalhost = true }, "must use https"},
+		{"unknown provider", func(c *Config) { c.Storage.Provider = "sqlite" }, "storage.provider"},
+		{"empty provider", func(c *Config) { c.Storage.Provider = "" }, "storage.provider"},
+		{"missing decentdb path", func(c *Config) { c.Storage.DecentDB.Path = "" }, "storage.decentdb.path"},
+		{"missing postgres dsn", func(c *Config) { c.Storage.Provider = ProviderPostgres }, "dsn_file"},
+		{"missing master key", func(c *Config) { c.Security.MasterKeyFile = ""; c.Security.MasterKey = "" }, "master_key_file"},
+		{"argon2 memory floor", func(c *Config) { c.Security.Argon2MemoryKiB = 1024 }, "argon2_memory_kib"},
+		{"argon2 iter floor", func(c *Config) { c.Security.Argon2Iterations = 1 }, "argon2_iterations"},
+		{"argon2 parallel floor", func(c *Config) { c.Security.Argon2Parallelism = 0 }, "argon2_parallelism"},
+		{"password min length", func(c *Config) { c.Security.PasswordMinLength = 8 }, "password_min_length"},
+		{"max < idle timeout", func(c *Config) { c.Security.SessionMaxLifetime = Duration(1 * time.Hour) }, "session_max_lifetime"},
+		{"invalid cidr", func(c *Config) { c.TrustedProxies = []string{"not-a-cidr"} }, "trusted_proxies"},
+		{"invalid log level", func(c *Config) { c.Logging.Level = "verbose" }, "logging.level"},
+		{"invalid log format", func(c *Config) { c.Logging.Format = "xml" }, "logging.format"},
+		{"smtp missing host", func(c *Config) { c.SMTP.Enabled = true; c.SMTP.From = "a@b.com"; c.SMTP.Port = 587 }, "smtp.host"},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := validBase()
+			tc.mutate(cfg)
+			err := cfg.Validate()
+			if err == nil {
+				t.Fatalf("expected error containing %q, got nil", tc.want)
+			}
+			if !strings.Contains(err.Error(), tc.want) {
+				t.Fatalf("expected error containing %q, got %q", tc.want, err.Error())
+			}
+		})
+	}
+}
+
+func TestDevInsecureLocalhostAllowed(t *testing.T) {
+	t.Setenv("LOCKPIN_ISSUER", "http://localhost:8080")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", "/tmp/test.ddb")
+	t.Setenv("LOCKPIN_MASTER_KEY", strings.Repeat("01", 32))
+
+	cfg, err := Load("", LoadOptions{DevInsecureLocalhost: true})
+	if err != nil {
+		t.Fatalf("expected localhost http with dev flag to succeed: %v", err)
+	}
+	if cfg.IsHTTPS() {
+		t.Fatal("expected IsHTTPS=false")
+	}
+}
+
+func TestNewLoggerFormats(t *testing.T) {
+	var jsonBuf bytes.Buffer
+	NewLogger(LoggingConfig{Level: "info", Format: "json"}, &jsonBuf).Info("hello", "k", "v")
+	var parsed map[string]any
+	if err := json.Unmarshal(jsonBuf.Bytes(), &parsed); err != nil {
+		t.Fatalf("expected valid JSON log line: %v (got %q)", err, jsonBuf.String())
+	}
+	if parsed["msg"] != "hello" || parsed["k"] != "v" {
+		t.Fatalf("unexpected log fields: %v", parsed)
+	}
+
+	var textBuf bytes.Buffer
+	NewLogger(LoggingConfig{Level: "debug", Format: "text"}, &textBuf).Debug("dbg")
+	if !strings.Contains(textBuf.String(), "msg=dbg") {
+		t.Fatalf("unexpected text log output: %q", textBuf.String())
+	}
+}

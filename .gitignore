@@ -1,0 +1,10 @@
+/bin/
+/lockpin
+*.ddb
+*.ddb.*
+*.key
+ui/node_modules/
+ui/dist/
+coverage.out
+.env
+*.test
