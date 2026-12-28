@@ -211,7 +211,11 @@ func (s *WebAuthnService) FinishLogin(ctx context.Context, principal storage.Pri
 	if err := json.Unmarshal([]byte(sessionJSON), &sessionData); err != nil {
 		return storage.WebAuthnCredential{}, false, fmt.Errorf("invalid webauthn session: %w", err)
 	}
-	cred, err := s.wa.FinishLogin(u, sessionData, r)
+	parsedResponse, err := protocol.ParseCredentialRequestResponse(r)
+	if err != nil {
+		return storage.WebAuthnCredential{}, false, err
+	}
+	cred, err := s.wa.ValidateLogin(u, sessionData, parsedResponse)
 	if err != nil {
 		return storage.WebAuthnCredential{}, false, err
 	}
@@ -229,7 +233,7 @@ func (s *WebAuthnService) FinishLogin(ctx context.Context, principal storage.Pri
 	stored.SignCount = int64(cred.Authenticator.SignCount)
 	stored.BackupState = cred.Flags.BackupState
 	stored.LastUsedAt = &now
-	return stored, cred.Flags.UserVerified, nil
+	return stored, parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified(), nil
 }
 
 // BeginDiscoverableLogin starts a passwordless discoverable passkey assertion.
@@ -264,7 +268,11 @@ func (s *WebAuthnService) FinishDiscoverableLogin(ctx context.Context, sessionJS
 		matched = p
 		return s.loadUser(ctx, p)
 	}
-	cred, err := s.wa.FinishDiscoverableLogin(handler, sessionData, r)
+	parsedResponse, err := protocol.ParseCredentialRequestResponse(r)
+	if err != nil {
+		return storage.Principal{}, storage.WebAuthnCredential{}, false, err
+	}
+	cred, err := s.wa.ValidateDiscoverableLogin(handler, sessionData, parsedResponse)
 	if err != nil {
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, err
 	}
@@ -279,7 +287,7 @@ func (s *WebAuthnService) FinishDiscoverableLogin(ctx context.Context, sessionJS
 	if err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, int64(cred.Authenticator.SignCount), cred.Flags.BackupState, now); err != nil {
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, err
 	}
-	return matched, stored, cred.Flags.UserVerified, nil
+	return matched, stored, parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified(), nil
 }
 
 func (s *WebAuthnService) ListCredentials(ctx context.Context, principalID string) ([]storage.WebAuthnCredential, error) {

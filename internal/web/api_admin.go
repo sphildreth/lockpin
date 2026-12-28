@@ -1198,11 +1198,15 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	}
 
 	var enabledApps, appsWithoutGrants int
+	hasForwardAuthApps := false
 	for _, app := range apps {
 		if !app.Enabled {
 			continue
 		}
 		enabledApps++
+		if app.Mode == storage.AppModeForwardAuth {
+			hasForwardAuthApps = true
+		}
 		if app.Mode == storage.AppModeOIDC || app.Mode == storage.AppModeForwardAuth {
 			if grants, gErr := s.store.ListApplicationGrants(ctx, app.ID); gErr == nil && len(grants) == 0 {
 				appsWithoutGrants++
@@ -1277,12 +1281,12 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			Detail:   "Server is running with an HTTP localhost development issuer. Use HTTPS behind TLS in production.",
 		})
 	}
-	if len(s.cfg.TrustedProxyPrefixes) == 0 {
+	if len(s.cfg.TrustedProxyPrefixes) == 0 && (!s.cfg.DevInsecureLocalhost || hasForwardAuthApps) {
 		concerns = append(concerns, concernDTO{
 			Severity: "info",
 			Code:     "no_trusted_proxies",
 			Title:    "No trusted proxies configured",
-			Detail:   "Forwarded / X-Forwarded-* headers are ignored and Forward Auth expects direct connections unless trusted_proxies is set.",
+			Detail:   "X-Forwarded-* headers are ignored and /auth/forward requests are rejected (403) until your reverse proxy IP/CIDR is added to trusted_proxies.",
 		})
 	}
 	if len(adminsWithoutMFA) > 0 {
