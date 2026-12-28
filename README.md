@@ -102,7 +102,7 @@ docker build -t lockpin:local .
 
 Automated releases are defined in [`.github/workflows/release.yml`](.github/workflows/release.yml) (triggered on `v*` tag pushes, or `workflow_dispatch` for dry-run verification). Each release:
 
-1. Runs FOSS license verification ([`scripts/generate-notices.sh`](scripts/generate-notices.sh)), `go vet`, and `go test -race -count=1 ./...` against both DecentDB and PostgreSQL 16.
+1. Runs FOSS license verification ([`scripts/generate-notices.sh`](scripts/generate-notices.sh)), `go vet`, and `go test -race -count=1 ./...` against both DecentDB and PostgreSQL 18.
 2. Builds `linux/amd64` and `linux/arm64` tarballs for both dual-engine (`decentdb` + `postgres` with `$ORIGIN/../lib` rpath and bundled `libdecentdb.so`) and pure-Go `postgres-only` binaries, accompanied by `SHA256SUMS`.
 3. Publishes multi-arch (`linux/amd64`, `linux/arm64`) container images to `ghcr.io/sphildreth/lockpin` using [`Dockerfile.release`](Dockerfile.release) (`gcr.io/distroless/cc-debian13:nonroot`, dual-engine).
 4. Creates the GitHub Release (automatically marked `--prerelease` when the tag contains `-`).
