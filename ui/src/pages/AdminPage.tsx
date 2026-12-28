@@ -7,16 +7,29 @@ import {
   Card,
   Code,
   Container,
+  Divider,
   Group,
+  Modal,
+  NumberInput,
   Select,
   Stack,
+  Switch,
   Table,
   Tabs,
   Text,
+  Textarea,
   TextInput,
   Title,
 } from '@mantine/core';
-import { IconArrowLeft, IconKey, IconRefresh } from '@tabler/icons-react';
+import {
+  IconArrowLeft,
+  IconEdit,
+  IconKey,
+  IconRefresh,
+  IconShieldCheck,
+  IconTrash,
+  IconUsers,
+} from '@tabler/icons-react';
 import { useNavigate } from 'react-router-dom';
 import { ApiError, apiRequest, fetchSession } from '../api';
 import { LockPinLogo } from '../components/LockPinLogo';
@@ -27,6 +40,7 @@ interface Principal {
   username: string;
   display_name: string;
   email: string;
+  email_verified?: boolean;
   status: string;
   is_system_admin: boolean;
 }
@@ -37,15 +51,37 @@ interface GroupRow {
   display_name: string;
 }
 
+interface OIDCInfo {
+  client_id: string;
+  client_type: string;
+  redirect_uris: string[];
+  post_logout_redirect_uris: string[];
+  require_pkce: boolean;
+  signing_alg: string;
+}
+
 interface AppRow {
   id: string;
   slug: string;
   display_name: string;
+  category: string;
+  icon: string;
+  launch_url: string;
+  show_in_portal: boolean;
   mode: string;
   preset: string;
   assurance_policy: string;
-  launch_url: string;
+  max_auth_age_seconds?: number;
   enabled: boolean;
+  oidc?: OIDCInfo;
+}
+
+interface GrantRow {
+  id: string;
+  application_id: string;
+  group_id?: string;
+  principal_id?: string;
+  app_roles: string[];
 }
 
 interface KeyRow {
@@ -72,6 +108,7 @@ interface PresetRow {
 
 export function AdminPage() {
   const navigate = useNavigate();
+  const [currentAdminId, setCurrentAdminId] = useState('');
   const [principals, setPrincipals] = useState<Principal[]>([]);
   const [groups, setGroups] = useState<GroupRow[]>([]);
   const [apps, setApps] = useState<AppRow[]>([]);
@@ -83,7 +120,7 @@ export function AdminPage() {
   const [oneTimeSecret, setOneTimeSecret] = useState('');
   const [inviteURL, setInviteURL] = useState('');
 
-  // Form states
+  // Create form states
   const [groupSlug, setGroupSlug] = useState('');
   const [groupName, setGroupName] = useState('');
   const [appSlug, setAppSlug] = useState('');
@@ -92,6 +129,40 @@ export function AdminPage() {
   const [appMode, setAppMode] = useState('oidc');
   const [appRedirect, setAppRedirect] = useState('');
   const [appLaunch, setAppLaunch] = useState('');
+
+  // Edit User modal state
+  const [editingUser, setEditingUser] = useState<Principal | null>(null);
+  const [editUsername, setEditUsername] = useState('');
+  const [editDisplayName, setEditDisplayName] = useState('');
+  const [editEmail, setEditEmail] = useState('');
+  const [editIsAdmin, setEditIsAdmin] = useState(false);
+
+  // Group Members modal state
+  const [managingGroup, setManagingGroup] = useState<GroupRow | null>(null);
+  const [groupMembers, setGroupMembers] = useState<Principal[]>([]);
+  const [selectedPrincipalId, setSelectedPrincipalId] = useState<string | null>(null);
+
+  // Edit Application modal state
+  const [editingApp, setEditingApp] = useState<AppRow | null>(null);
+  const [editAppSlug, setEditAppSlug] = useState('');
+  const [editAppName, setEditAppName] = useState('');
+  const [editAppCategory, setEditAppCategory] = useState('');
+  const [editAppLaunch, setEditAppLaunch] = useState('');
+  const [editAppPortal, setEditAppPortal] = useState(true);
+  const [editAppEnabled, setEditAppEnabled] = useState(true);
+  const [editAppPolicy, setEditAppPolicy] = useState('standard');
+  const [editAppMaxAge, setEditAppMaxAge] = useState<string | number>('');
+  const [editAppRedirectURIs, setEditAppRedirectURIs] = useState('');
+  const [editAppPostLogoutURIs, setEditAppPostLogoutURIs] = useState('');
+  const [editAppRequirePKCE, setEditAppRequirePKCE] = useState(true);
+  const [editAppSigningAlg, setEditAppSigningAlg] = useState('RS256');
+
+  // Application Grants modal state
+  const [grantApp, setGrantApp] = useState<AppRow | null>(null);
+  const [appGrants, setAppGrants] = useState<GrantRow[]>([]);
+  const [grantTargetType, setGrantTargetType] = useState<'group' | 'principal'>('group');
+  const [grantTargetId, setGrantTargetId] = useState<string | null>(null);
+  const [grantRoles, setGrantRoles] = useState('');
 
   useEffect(() => {
     void loadAll();
@@ -105,6 +176,7 @@ export function AdminPage() {
         setError('Administrator privileges required.');
         return;
       }
+      setCurrentAdminId(s.principal.id);
       const [p, g, a, k, au, pr] = await Promise.all([
         apiRequest<Principal[]>('/api/v1/admin/principals'),
         apiRequest<GroupRow[]>('/api/v1/admin/groups'),
@@ -126,51 +198,299 @@ export function AdminPage() {
 
   async function onCreateInvite() {
     setError('');
-    const res = await apiRequest<{ enroll_url: string }>('/api/v1/admin/invitations', {
-      method: 'POST',
-      body: JSON.stringify({ ttl_hours: 24 }),
-    });
-    setInviteURL(res.enroll_url);
-    setNotice('Single-use invitation link created (valid 24h).');
+    try {
+      const res = await apiRequest<{ enroll_url: string }>('/api/v1/admin/invitations', {
+        method: 'POST',
+        body: JSON.stringify({ ttl_hours: 24 }),
+      });
+      setInviteURL(res.enroll_url);
+      setNotice('Single-use invitation link created (valid 24h).');
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to create invitation');
+    }
+  }
+
+  function openEditUser(p: Principal) {
+    setEditingUser(p);
+    setEditUsername(p.username);
+    setEditDisplayName(p.display_name);
+    setEditEmail(p.email || '');
+    setEditIsAdmin(p.is_system_admin);
+    setError('');
+  }
+
+  async function onSaveUser(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingUser) return;
+    setError('');
+    try {
+      await apiRequest(`/api/v1/admin/principals/${editingUser.id}`, {
+        method: 'PATCH',
+        body: JSON.stringify({
+          username: editUsername,
+          display_name: editDisplayName,
+          email: editEmail,
+          is_system_admin: editIsAdmin,
+        }),
+      });
+      setEditingUser(null);
+      setNotice(`Updated user ${editUsername}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to update user');
+    }
+  }
+
+  async function onToggleUserStatus(p: Principal) {
+    setError('');
+    try {
+      const action = p.status === 'active' ? 'disable' : 'enable';
+      await apiRequest(`/api/v1/admin/principals/${p.id}/${action}`, { method: 'POST' });
+      setNotice(`${p.username} ${action === 'disable' ? 'disabled' : 'enabled'}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to change user status');
+    }
   }
 
   async function onCreateGroup(e: React.FormEvent) {
     e.preventDefault();
     setError('');
-    await apiRequest('/api/v1/admin/groups', {
-      method: 'POST',
-      body: JSON.stringify({ slug: groupSlug, display_name: groupName || groupSlug }),
-    });
-    setGroupSlug('');
-    setGroupName('');
-    await loadAll();
+    try {
+      await apiRequest('/api/v1/admin/groups', {
+        method: 'POST',
+        body: JSON.stringify({ slug: groupSlug, display_name: groupName || groupSlug }),
+      });
+      setGroupSlug('');
+      setGroupName('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to create group');
+    }
+  }
+
+  async function openGroupMembers(g: GroupRow) {
+    setManagingGroup(g);
+    setSelectedPrincipalId(null);
+    setError('');
+    try {
+      const members = await apiRequest<Principal[]>(`/api/v1/admin/groups/${g.id}/members`);
+      setGroupMembers(members || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load group members');
+    }
+  }
+
+  async function onAddGroupMember() {
+    if (!managingGroup || !selectedPrincipalId) return;
+    setError('');
+    try {
+      await apiRequest(`/api/v1/admin/groups/${managingGroup.id}/members`, {
+        method: 'POST',
+        body: JSON.stringify({ principal_id: selectedPrincipalId }),
+      });
+      setSelectedPrincipalId(null);
+      const members = await apiRequest<Principal[]>(`/api/v1/admin/groups/${managingGroup.id}/members`);
+      setGroupMembers(members || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to add member');
+    }
+  }
+
+  async function onRemoveGroupMember(principalId: string) {
+    if (!managingGroup) return;
+    setError('');
+    try {
+      await apiRequest(`/api/v1/admin/groups/${managingGroup.id}/members/${principalId}`, {
+        method: 'DELETE',
+      });
+      const members = await apiRequest<Principal[]>(`/api/v1/admin/groups/${managingGroup.id}/members`);
+      setGroupMembers(members || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to remove member');
+    }
+  }
+
+  async function onDeleteGroup(g: GroupRow) {
+    setError('');
+    try {
+      await apiRequest(`/api/v1/admin/groups/${g.id}`, { method: 'DELETE' });
+      setNotice(`Deleted group ${g.slug}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to delete group');
+    }
   }
 
   async function onCreateApp(e: React.FormEvent) {
     e.preventDefault();
     setError('');
     setOneTimeSecret('');
-    const res = await apiRequest<{ client_secret?: string }>('/api/v1/admin/applications', {
-      method: 'POST',
-      body: JSON.stringify({
-        slug: appSlug,
-        display_name: appName || appSlug,
-        mode: appMode,
-        preset: appPreset,
-        launch_url: appLaunch,
-        redirect_uris: appRedirect ? [appRedirect] : [],
-        show_in_portal: true,
-        enabled: true,
-      }),
-    });
-    if (res.client_secret) {
-      setOneTimeSecret(res.client_secret);
+    try {
+      const res = await apiRequest<{ client_secret?: string }>('/api/v1/admin/applications', {
+        method: 'POST',
+        body: JSON.stringify({
+          slug: appSlug,
+          display_name: appName || appSlug,
+          mode: appMode,
+          preset: appPreset,
+          launch_url: appLaunch,
+          redirect_uris: appRedirect ? [appRedirect] : [],
+          show_in_portal: true,
+          enabled: true,
+        }),
+      });
+      if (res.client_secret) {
+        setOneTimeSecret(res.client_secret);
+      }
+      setAppSlug('');
+      setAppName('');
+      setAppRedirect('');
+      setAppLaunch('');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to create application');
     }
-    setAppSlug('');
-    setAppName('');
-    setAppRedirect('');
-    setAppLaunch('');
-    await loadAll();
+  }
+
+  function openEditApp(a: AppRow) {
+    setEditingApp(a);
+    setEditAppSlug(a.slug);
+    setEditAppName(a.display_name);
+    setEditAppCategory(a.category || '');
+    setEditAppLaunch(a.launch_url || '');
+    setEditAppPortal(a.show_in_portal);
+    setEditAppEnabled(a.enabled);
+    setEditAppPolicy(a.assurance_policy || 'standard');
+    setEditAppMaxAge(a.max_auth_age_seconds ?? '');
+    setEditAppRedirectURIs((a.oidc?.redirect_uris || []).join('\n'));
+    setEditAppPostLogoutURIs((a.oidc?.post_logout_redirect_uris || []).join('\n'));
+    setEditAppRequirePKCE(a.oidc?.require_pkce ?? true);
+    setEditAppSigningAlg(a.oidc?.signing_alg || 'RS256');
+    setError('');
+  }
+
+  async function onSaveApp(e: React.FormEvent) {
+    e.preventDefault();
+    if (!editingApp) return;
+    setError('');
+    const parseLines = (raw: string) =>
+      raw
+        .split('\n')
+        .map((s) => s.trim())
+        .filter(Boolean);
+    const maxAgeNum = typeof editAppMaxAge === 'number' ? editAppMaxAge : Number(editAppMaxAge);
+    const body: Record<string, unknown> = {
+      slug: editAppSlug,
+      display_name: editAppName,
+      category: editAppCategory,
+      launch_url: editAppLaunch,
+      show_in_portal: editAppPortal,
+      enabled: editAppEnabled,
+      assurance_policy: editAppPolicy,
+      clear_max_auth_age: editAppMaxAge === '' || Number.isNaN(maxAgeNum) || maxAgeNum <= 0,
+    };
+    if (editAppMaxAge !== '' && !Number.isNaN(maxAgeNum) && maxAgeNum > 0) {
+      body.max_auth_age_seconds = maxAgeNum;
+    }
+    if (editingApp.mode === 'oidc') {
+      body.redirect_uris = parseLines(editAppRedirectURIs);
+      body.post_logout_redirect_uris = parseLines(editAppPostLogoutURIs);
+      body.require_pkce = editAppRequirePKCE;
+      body.signing_alg = editAppSigningAlg;
+    }
+    try {
+      await apiRequest(`/api/v1/admin/applications/${editingApp.id}`, {
+        method: 'PUT',
+        body: JSON.stringify(body),
+      });
+      setEditingApp(null);
+      setNotice(`Updated application ${editAppName}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to update application');
+    }
+  }
+
+  async function onRotateAppSecret() {
+    if (!editingApp) return;
+    setError('');
+    try {
+      const res = await apiRequest<{ client_secret: string }>(
+        `/api/v1/admin/applications/${editingApp.id}/rotate-secret`,
+        { method: 'POST' },
+      );
+      setOneTimeSecret(res.client_secret);
+      setNotice(`Rotated OIDC client secret for ${editingApp.display_name}. Copy it now.`);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to rotate client secret');
+    }
+  }
+
+  async function onDeleteApp(a: AppRow) {
+    setError('');
+    try {
+      await apiRequest(`/api/v1/admin/applications/${a.id}`, { method: 'DELETE' });
+      setNotice(`Deleted application ${a.display_name}.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to delete application');
+    }
+  }
+
+  async function openAppGrants(a: AppRow) {
+    setGrantApp(a);
+    setGrantTargetId(null);
+    setGrantRoles('');
+    setError('');
+    try {
+      const rows = await apiRequest<GrantRow[]>(`/api/v1/admin/applications/${a.id}/grants`);
+      setAppGrants(rows || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to load grants');
+    }
+  }
+
+  async function onAddGrant(e: React.FormEvent) {
+    e.preventDefault();
+    if (!grantApp || !grantTargetId) return;
+    setError('');
+    const roles = grantRoles
+      .split(',')
+      .map((s) => s.trim())
+      .filter(Boolean);
+    const body: Record<string, unknown> = { app_roles: roles };
+    if (grantTargetType === 'group') {
+      body.group_id = grantTargetId;
+    } else {
+      body.principal_id = grantTargetId;
+    }
+    try {
+      await apiRequest(`/api/v1/admin/applications/${grantApp.id}/grants`, {
+        method: 'POST',
+        body: JSON.stringify(body),
+      });
+      setGrantTargetId(null);
+      setGrantRoles('');
+      const rows = await apiRequest<GrantRow[]>(`/api/v1/admin/applications/${grantApp.id}/grants`);
+      setAppGrants(rows || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to add grant');
+    }
+  }
+
+  async function onDeleteGrant(grantId: string) {
+    if (!grantApp) return;
+    setError('');
+    try {
+      await apiRequest(`/api/v1/admin/applications/${grantApp.id}/grants/${grantId}`, {
+        method: 'DELETE',
+      });
+      const rows = await apiRequest<GrantRow[]>(`/api/v1/admin/applications/${grantApp.id}/grants`);
+      setAppGrants(rows || []);
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to remove grant');
+    }
   }
 
   async function onRotateKey(alg: 'RS256' | 'EdDSA') {
@@ -181,6 +501,10 @@ export function AdminPage() {
     setNotice(`Rotated active ${alg} signing key.`);
     await loadAll();
   }
+
+  const groupLabelById = Object.fromEntries(groups.map((g) => [g.id, g.slug]));
+  const userLabelById = Object.fromEntries(principals.map((p) => [p.id, p.username]));
+  const memberIds = new Set(groupMembers.map((m) => m.id));
 
   return (
     <AppShell header={{ height: 60 }} padding="md">
@@ -205,18 +529,32 @@ export function AdminPage() {
         <Container size="xl">
           <Stack gap="md">
             {error && (
-              <Alert color="red" role="alert">
+              <Alert color="red" role="alert" withCloseButton onClose={() => setError('')}>
                 {error}
               </Alert>
             )}
-            {notice && <Alert color="green">{notice}</Alert>}
+            {notice && (
+              <Alert color="green" withCloseButton onClose={() => setNotice('')}>
+                {notice}
+              </Alert>
+            )}
             {inviteURL && (
-              <Alert color="blue" title="Enrollment Link (copy now)">
+              <Alert
+                color="blue"
+                title="Enrollment Link (copy now)"
+                withCloseButton
+                onClose={() => setInviteURL('')}
+              >
                 <Code block>{inviteURL}</Code>
               </Alert>
             )}
             {oneTimeSecret && (
-              <Alert color="yellow" title="OIDC Client Secret (shown once — never re-displayed)">
+              <Alert
+                color="yellow"
+                title="OIDC Client Secret (shown once — never re-displayed)"
+                withCloseButton
+                onClose={() => setOneTimeSecret('')}
+              >
                 <Code block>{oneTimeSecret}</Code>
               </Alert>
             )}
@@ -243,22 +581,46 @@ export function AdminPage() {
                       <Table.Thead>
                         <Table.Tr>
                           <Table.Th>Username</Table.Th>
+                          <Table.Th>Display Name</Table.Th>
                           <Table.Th>Kind</Table.Th>
                           <Table.Th>Email</Table.Th>
                           <Table.Th>Status</Table.Th>
                           <Table.Th>Role</Table.Th>
+                          <Table.Th>Actions</Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
                         {principals.map((p) => (
                           <Table.Tr key={p.id}>
                             <Table.Td>{p.username}</Table.Td>
+                            <Table.Td>{p.display_name}</Table.Td>
                             <Table.Td>{p.kind}</Table.Td>
                             <Table.Td>{p.email || '—'}</Table.Td>
                             <Table.Td>
                               <Badge color={p.status === 'active' ? 'green' : 'red'}>{p.status}</Badge>
                             </Table.Td>
                             <Table.Td>{p.is_system_admin ? 'System Admin' : 'User'}</Table.Td>
+                            <Table.Td>
+                              <Group gap="xs">
+                                <Button
+                                  size="xs"
+                                  variant="light"
+                                  leftSection={<IconEdit size={14} />}
+                                  onClick={() => openEditUser(p)}
+                                >
+                                  Edit
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="subtle"
+                                  color={p.status === 'active' ? 'red' : 'green'}
+                                  disabled={p.id === currentAdminId && p.status === 'active'}
+                                  onClick={() => onToggleUserStatus(p)}
+                                >
+                                  {p.status === 'active' ? 'Disable' : 'Enable'}
+                                </Button>
+                              </Group>
+                            </Table.Td>
                           </Table.Tr>
                         ))}
                       </Table.Tbody>
@@ -295,6 +657,7 @@ export function AdminPage() {
                         <Table.Tr>
                           <Table.Th>Slug</Table.Th>
                           <Table.Th>Display Name</Table.Th>
+                          <Table.Th>Actions</Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
@@ -304,6 +667,27 @@ export function AdminPage() {
                               <Code>{g.slug}</Code>
                             </Table.Td>
                             <Table.Td>{g.display_name}</Table.Td>
+                            <Table.Td>
+                              <Group gap="xs">
+                                <Button
+                                  size="xs"
+                                  variant="light"
+                                  leftSection={<IconUsers size={14} />}
+                                  onClick={() => openGroupMembers(g)}
+                                >
+                                  Members
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="subtle"
+                                  color="red"
+                                  leftSection={<IconTrash size={14} />}
+                                  onClick={() => onDeleteGroup(g)}
+                                >
+                                  Delete
+                                </Button>
+                              </Group>
+                            </Table.Td>
                           </Table.Tr>
                         ))}
                       </Table.Tbody>
@@ -379,6 +763,8 @@ export function AdminPage() {
                           <Table.Th>Mode</Table.Th>
                           <Table.Th>Preset</Table.Th>
                           <Table.Th>Policy</Table.Th>
+                          <Table.Th>Status</Table.Th>
+                          <Table.Th>Actions</Table.Th>
                         </Table.Tr>
                       </Table.Thead>
                       <Table.Tbody>
@@ -391,6 +777,40 @@ export function AdminPage() {
                             <Table.Td>{a.mode}</Table.Td>
                             <Table.Td>{a.preset}</Table.Td>
                             <Table.Td>{a.assurance_policy}</Table.Td>
+                            <Table.Td>
+                              <Badge color={a.enabled ? 'green' : 'gray'}>
+                                {a.enabled ? 'enabled' : 'disabled'}
+                              </Badge>
+                            </Table.Td>
+                            <Table.Td>
+                              <Group gap="xs">
+                                <Button
+                                  size="xs"
+                                  variant="light"
+                                  leftSection={<IconEdit size={14} />}
+                                  onClick={() => openEditApp(a)}
+                                >
+                                  Edit
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="default"
+                                  leftSection={<IconShieldCheck size={14} />}
+                                  onClick={() => openAppGrants(a)}
+                                >
+                                  Grants
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="subtle"
+                                  color="red"
+                                  leftSection={<IconTrash size={14} />}
+                                  onClick={() => onDeleteApp(a)}
+                                >
+                                  Delete
+                                </Button>
+                              </Group>
+                            </Table.Td>
                           </Table.Tr>
                         ))}
                       </Table.Tbody>
@@ -509,6 +929,371 @@ export function AdminPage() {
           </Stack>
         </Container>
       </AppShell.Main>
+
+      {/* Edit User Modal */}
+      <Modal
+        opened={editingUser !== null}
+        onClose={() => setEditingUser(null)}
+        title={`Edit User: ${editingUser?.username || ''}`}
+      >
+        <form onSubmit={onSaveUser}>
+          <Stack gap="sm">
+            <TextInput
+              label="Username"
+              required
+              value={editUsername}
+              onChange={(e) => setEditUsername(e.currentTarget.value)}
+            />
+            <TextInput
+              label="Display Name"
+              required
+              value={editDisplayName}
+              onChange={(e) => setEditDisplayName(e.currentTarget.value)}
+            />
+            <TextInput
+              label="Email"
+              type="email"
+              value={editEmail}
+              onChange={(e) => setEditEmail(e.currentTarget.value)}
+            />
+            <Switch
+              label="System Administrator"
+              checked={editIsAdmin}
+              disabled={editingUser?.id === currentAdminId}
+              onChange={(e) => setEditIsAdmin(e.currentTarget.checked)}
+            />
+            <Group justify="flex-end" mt="xs">
+              <Button variant="default" onClick={() => setEditingUser(null)}>
+                Cancel
+              </Button>
+              <Button type="submit">Save changes</Button>
+            </Group>
+          </Stack>
+        </form>
+      </Modal>
+
+      {/* Group Members Modal */}
+      <Modal
+        opened={managingGroup !== null}
+        onClose={() => setManagingGroup(null)}
+        title={`Members of ${managingGroup?.display_name || managingGroup?.slug || ''}`}
+        size="lg"
+      >
+        <Stack gap="md">
+          <Group align="flex-end">
+            <Select
+              label="Add user to group"
+              placeholder="Select user"
+              searchable
+              style={{ flex: 1 }}
+              data={principals
+                .filter((p) => !memberIds.has(p.id))
+                .map((p) => ({ value: p.id, label: `${p.username} (${p.display_name})` }))}
+              value={selectedPrincipalId}
+              onChange={setSelectedPrincipalId}
+            />
+            <Button disabled={!selectedPrincipalId} onClick={onAddGroupMember}>
+              Add member
+            </Button>
+          </Group>
+          <Table>
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>Username</Table.Th>
+                <Table.Th>Display Name</Table.Th>
+                <Table.Th />
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
+              {groupMembers.length === 0 ? (
+                <Table.Tr>
+                  <Table.Td colSpan={3}>
+                    <Text size="sm" c="dimmed">
+                      No members in this group.
+                    </Text>
+                  </Table.Td>
+                </Table.Tr>
+              ) : (
+                groupMembers.map((m) => (
+                  <Table.Tr key={m.id}>
+                    <Table.Td>{m.username}</Table.Td>
+                    <Table.Td>{m.display_name}</Table.Td>
+                    <Table.Td>
+                      <Button
+                        size="xs"
+                        color="red"
+                        variant="subtle"
+                        onClick={() => onRemoveGroupMember(m.id)}
+                      >
+                        Remove
+                      </Button>
+                    </Table.Td>
+                  </Table.Tr>
+                ))
+              )}
+            </Table.Tbody>
+          </Table>
+        </Stack>
+      </Modal>
+
+      {/* Edit Application Modal */}
+      <Modal
+        opened={editingApp !== null}
+        onClose={() => setEditingApp(null)}
+        title={`Edit Application: ${editingApp?.display_name || ''}`}
+        size="lg"
+      >
+        <form onSubmit={onSaveApp}>
+          <Stack gap="sm">
+            <Group grow>
+              <TextInput
+                label="Slug"
+                required
+                value={editAppSlug}
+                onChange={(e) => setEditAppSlug(e.currentTarget.value)}
+              />
+              <TextInput
+                label="Display Name"
+                required
+                value={editAppName}
+                onChange={(e) => setEditAppName(e.currentTarget.value)}
+              />
+            </Group>
+            <Group grow>
+              <TextInput
+                label="Category"
+                value={editAppCategory}
+                onChange={(e) => setEditAppCategory(e.currentTarget.value)}
+              />
+              <TextInput
+                label="Launch URL"
+                value={editAppLaunch}
+                onChange={(e) => setEditAppLaunch(e.currentTarget.value)}
+              />
+            </Group>
+            <Group grow>
+              <Select
+                label="Assurance Policy"
+                data={[
+                  { value: 'standard', label: 'Standard' },
+                  { value: 'mfa_required', label: 'MFA Required' },
+                  { value: 'passkey_required', label: 'Passkey Required' },
+                ]}
+                value={editAppPolicy}
+                onChange={(v) => setEditAppPolicy(v || 'standard')}
+              />
+              <NumberInput
+                label="Max Auth Age (seconds)"
+                placeholder="Optional (e.g. 900)"
+                min={0}
+                value={editAppMaxAge}
+                onChange={setEditAppMaxAge}
+              />
+            </Group>
+            <Group>
+              <Switch
+                label="Show in portal"
+                checked={editAppPortal}
+                onChange={(e) => setEditAppPortal(e.currentTarget.checked)}
+              />
+              <Switch
+                label="Enabled"
+                checked={editAppEnabled}
+                onChange={(e) => setEditAppEnabled(e.currentTarget.checked)}
+              />
+            </Group>
+
+            {editingApp?.mode === 'oidc' && (
+              <>
+                <Divider label="OIDC Client Settings" />
+                {editingApp.oidc?.client_id && (
+                  <Text size="sm">
+                    Client ID: <Code>{editingApp.oidc.client_id}</Code>
+                  </Text>
+                )}
+                <Textarea
+                  label="Redirect URIs (one exact URL per line)"
+                  autosize
+                  minRows={2}
+                  value={editAppRedirectURIs}
+                  onChange={(e) => setEditAppRedirectURIs(e.currentTarget.value)}
+                />
+                <Textarea
+                  label="Post-Logout Redirect URIs (one exact URL per line)"
+                  autosize
+                  minRows={2}
+                  value={editAppPostLogoutURIs}
+                  onChange={(e) => setEditAppPostLogoutURIs(e.currentTarget.value)}
+                />
+                <Group grow align="flex-end">
+                  <Select
+                    label="Signing Algorithm"
+                    data={[
+                      { value: 'RS256', label: 'RS256' },
+                      { value: 'EdDSA', label: 'EdDSA' },
+                    ]}
+                    value={editAppSigningAlg}
+                    onChange={(v) => setEditAppSigningAlg(v || 'RS256')}
+                  />
+                  <Switch
+                    label="Require S256 PKCE"
+                    checked={editAppRequirePKCE}
+                    onChange={(e) => setEditAppRequirePKCE(e.currentTarget.checked)}
+                  />
+                </Group>
+                {editingApp.oidc?.client_type === 'confidential' && (
+                  <Button
+                    variant="outline"
+                    color="orange"
+                    leftSection={<IconKey size={14} />}
+                    w="fit-content"
+                    onClick={onRotateAppSecret}
+                  >
+                    Rotate client secret
+                  </Button>
+                )}
+              </>
+            )}
+
+            {editingApp?.mode === 'forward_auth' && (
+              <>
+                <Divider label="Caddy forward_auth Snippet" />
+                <Code block>
+                  {`forward_auth ${window.location.host} {\n    uri /auth/forward?app=${editAppSlug}\n    copy_headers X-LockPin-Sub X-LockPin-User X-LockPin-Email X-LockPin-Groups\n}`}
+                </Code>
+              </>
+            )}
+
+            <Group justify="flex-end" mt="xs">
+              <Button variant="default" onClick={() => setEditingApp(null)}>
+                Cancel
+              </Button>
+              <Button type="submit">Save application</Button>
+            </Group>
+          </Stack>
+        </form>
+      </Modal>
+
+      {/* Application Grants Modal */}
+      <Modal
+        opened={grantApp !== null}
+        onClose={() => setGrantApp(null)}
+        title={`Access Grants: ${grantApp?.display_name || ''}`}
+        size="lg"
+      >
+        <Stack gap="md">
+          <form onSubmit={onAddGrant}>
+            <Stack gap="xs">
+              <Group grow align="flex-end">
+                <Select
+                  label="Assign to"
+                  data={[
+                    { value: 'group', label: 'Group' },
+                    { value: 'principal', label: 'User' },
+                  ]}
+                  value={grantTargetType}
+                  onChange={(v) => {
+                    setGrantTargetType((v as 'group' | 'principal') || 'group');
+                    setGrantTargetId(null);
+                  }}
+                />
+                <Select
+                  label={grantTargetType === 'group' ? 'Group' : 'User'}
+                  placeholder={`Select ${grantTargetType}`}
+                  searchable
+                  data={
+                    grantTargetType === 'group'
+                      ? groups.map((g) => ({ value: g.id, label: g.slug }))
+                      : principals.map((p) => ({ value: p.id, label: p.username }))
+                  }
+                  value={grantTargetId}
+                  onChange={setGrantTargetId}
+                />
+              </Group>
+              <Group align="flex-end">
+                <TextInput
+                  label="App roles (comma-separated, optional)"
+                  placeholder="Administrator, Viewer"
+                  style={{ flex: 1 }}
+                  value={grantRoles}
+                  onChange={(e) => setGrantRoles(e.currentTarget.value)}
+                />
+                <Button type="submit" disabled={!grantTargetId}>
+                  Add grant
+                </Button>
+              </Group>
+            </Stack>
+          </form>
+
+          <Table>
+            <Table.Thead>
+              <Table.Tr>
+                <Table.Th>Target</Table.Th>
+                <Table.Th>Roles</Table.Th>
+                <Table.Th />
+              </Table.Tr>
+            </Table.Thead>
+            <Table.Tbody>
+              {appGrants.length === 0 ? (
+                <Table.Tr>
+                  <Table.Td colSpan={3}>
+                    <Text size="sm" c="dimmed">
+                      No grants assigned (deny-by-default).
+                    </Text>
+                  </Table.Td>
+                </Table.Tr>
+              ) : (
+                appGrants.map((gr) => (
+                  <Table.Tr key={gr.id}>
+                    <Table.Td>
+                      {gr.group_id ? (
+                        <Group gap="xs">
+                          <Badge size="xs" variant="light">
+                            group
+                          </Badge>
+                          <Code>{groupLabelById[gr.group_id] || gr.group_id}</Code>
+                        </Group>
+                      ) : (
+                        <Group gap="xs">
+                          <Badge size="xs" variant="outline">
+                            user
+                          </Badge>
+                          <Code>{userLabelById[gr.principal_id || ''] || gr.principal_id}</Code>
+                        </Group>
+                      )}
+                    </Table.Td>
+                    <Table.Td>
+                      {(gr.app_roles || []).length === 0 ? (
+                        <Text size="xs" c="dimmed">
+                          —
+                        </Text>
+                      ) : (
+                        <Group gap={4}>
+                          {gr.app_roles.map((r) => (
+                            <Badge key={r} size="xs" color="cobalt">
+                              {r}
+                            </Badge>
+                          ))}
+                        </Group>
+                      )}
+                    </Table.Td>
+                    <Table.Td>
+                      <Button
+                        size="xs"
+                        color="red"
+                        variant="subtle"
+                        onClick={() => onDeleteGrant(gr.id)}
+                      >
+                        Remove
+                      </Button>
+                    </Table.Td>
+                  </Table.Tr>
+                ))
+              )}
+            </Table.Tbody>
+          </Table>
+        </Stack>
+      </Modal>
     </AppShell>
   );
 }

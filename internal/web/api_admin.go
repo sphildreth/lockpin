@@ -28,6 +28,7 @@ func (s *Server) handleAdminListPrincipals(w http.ResponseWriter, r *http.Reques
 		Username      string `json:"username"`
 		DisplayName   string `json:"display_name"`
 		Email         string `json:"email"`
+		EmailVerified bool   `json:"email_verified"`
 		Status        string `json:"status"`
 		IsSystemAdmin bool   `json:"is_system_admin"`
 	}
@@ -35,10 +36,71 @@ func (s *Server) handleAdminListPrincipals(w http.ResponseWriter, r *http.Reques
 	for i, p := range list {
 		out[i] = dto{
 			ID: p.ID, Kind: p.Kind, Username: p.Username, DisplayName: p.DisplayName,
-			Email: p.Email, Status: p.Status, IsSystemAdmin: p.IsSystemAdmin,
+			Email: p.Email, EmailVerified: p.EmailVerified, Status: p.Status, IsSystemAdmin: p.IsSystemAdmin,
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleAdminUpdatePrincipal(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	id := chi.URLParam(r, "id")
+	existing, err := s.dir.GetPrincipal(r.Context(), id)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "principal not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load principal")
+		return
+	}
+	var req struct {
+		Username      *string `json:"username"`
+		DisplayName   *string `json:"display_name"`
+		Email         *string `json:"email"`
+		EmailVerified *bool   `json:"email_verified"`
+		IsSystemAdmin *bool   `json:"is_system_admin"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Username != nil {
+		existing.Username = *req.Username
+	}
+	if req.DisplayName != nil {
+		existing.DisplayName = *req.DisplayName
+	}
+	if req.Email != nil {
+		existing.Email = *req.Email
+	}
+	if req.EmailVerified != nil {
+		existing.EmailVerified = *req.EmailVerified
+	}
+	if req.IsSystemAdmin != nil {
+		if id == actor.ID && !*req.IsSystemAdmin {
+			writeAPIError(w, http.StatusBadRequest, "cannot remove system admin privileges from your own account")
+			return
+		}
+		existing.IsSystemAdmin = *req.IsSystemAdmin
+	}
+	if err := s.dir.UpdatePrincipal(r.Context(), existing, actor.ID, ClientIP(r, s.cfg)); err != nil {
+		if errors.Is(err, storage.ErrUsernameTaken) {
+			writeAPIError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"id":              existing.ID,
+		"username":        existing.Username,
+		"display_name":    existing.DisplayName,
+		"email":           existing.Email,
+		"email_verified":  existing.EmailVerified,
+		"is_system_admin": existing.IsSystemAdmin,
+		"status":          existing.Status,
+	})
 }
 
 func (s *Server) handleAdminCreatePrincipal(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +138,10 @@ func (s *Server) handleAdminCreatePrincipal(w http.ResponseWriter, r *http.Reque
 func (s *Server) handleAdminDisablePrincipal(w http.ResponseWriter, r *http.Request) {
 	_, actor, _ := s.currentSession(r)
 	id := chi.URLParam(r, "id")
+	if id == actor.ID {
+		writeAPIError(w, http.StatusBadRequest, "cannot disable your own account")
+		return
+	}
 	if err := s.dir.DisablePrincipal(r.Context(), id, actor.ID, ClientIP(r, s.cfg)); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
@@ -167,6 +233,41 @@ func (s *Server) handleAdminCreateGroup(w http.ResponseWriter, r *http.Request) 
 	})
 }
 
+func (s *Server) handleAdminDeleteGroup(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	id := chi.URLParam(r, "id")
+	if err := s.dir.DeleteGroup(r.Context(), id, actor.ID, ClientIP(r, s.cfg)); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "group not found")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminListGroupMembers(w http.ResponseWriter, r *http.Request) {
+	groupID := chi.URLParam(r, "id")
+	members, err := s.dir.ListGroupMembers(r.Context(), groupID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list group members")
+		return
+	}
+	type dto struct {
+		ID          string `json:"id"`
+		Username    string `json:"username"`
+		DisplayName string `json:"display_name"`
+		Email       string `json:"email"`
+		Status      string `json:"status"`
+	}
+	out := make([]dto, len(members))
+	for i, p := range members {
+		out[i] = dto{ID: p.ID, Username: p.Username, DisplayName: p.DisplayName, Email: p.Email, Status: p.Status}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handleAdminAddGroupMember(w http.ResponseWriter, r *http.Request) {
 	_, actor, _ := s.currentSession(r)
 	groupID := chi.URLParam(r, "id")
@@ -184,6 +285,17 @@ func (s *Server) handleAdminAddGroupMember(w http.ResponseWriter, r *http.Reques
 	w.WriteHeader(http.StatusNoContent)
 }
 
+func (s *Server) handleAdminRemoveGroupMember(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	groupID := chi.URLParam(r, "id")
+	principalID := chi.URLParam(r, "principalId")
+	if err := s.dir.RemoveGroupMember(r.Context(), groupID, principalID, actor.ID, ClientIP(r, s.cfg)); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
 func (s *Server) handleAdminListPresets(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, access.ListPresets())
 }
@@ -194,26 +306,202 @@ func (s *Server) handleAdminListApplications(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, http.StatusInternalServerError, "failed to list applications")
 		return
 	}
+	clients, _ := s.access.ListOIDCClients(r.Context())
+	clientByApp := make(map[string]storage.OIDCClient, len(clients))
+	for _, c := range clients {
+		clientByApp[c.ApplicationID] = c
+	}
+	type oidcDTO struct {
+		ClientID               string   `json:"client_id"`
+		ClientType             string   `json:"client_type"`
+		RedirectURIs           []string `json:"redirect_uris"`
+		PostLogoutRedirectURIs []string `json:"post_logout_redirect_uris"`
+		RequirePKCE            bool     `json:"require_pkce"`
+		SigningAlg             string   `json:"signing_alg"`
+	}
 	type dto struct {
-		ID              string `json:"id"`
-		Slug            string `json:"slug"`
-		DisplayName     string `json:"display_name"`
-		Category        string `json:"category"`
-		LaunchURL       string `json:"launch_url"`
-		Mode            string `json:"mode"`
-		Preset          string `json:"preset"`
-		AssurancePolicy string `json:"assurance_policy"`
-		Enabled         bool   `json:"enabled"`
+		ID                string   `json:"id"`
+		Slug              string   `json:"slug"`
+		DisplayName       string   `json:"display_name"`
+		Category          string   `json:"category"`
+		Icon              string   `json:"icon"`
+		LaunchURL         string   `json:"launch_url"`
+		ShowInPortal      bool     `json:"show_in_portal"`
+		Mode              string   `json:"mode"`
+		Preset            string   `json:"preset"`
+		AssurancePolicy   string   `json:"assurance_policy"`
+		MaxAuthAgeSeconds *int     `json:"max_auth_age_seconds,omitempty"`
+		Enabled           bool     `json:"enabled"`
+		OIDC              *oidcDTO `json:"oidc,omitempty"`
 	}
 	out := make([]dto, len(apps))
 	for i, a := range apps {
-		out[i] = dto{
-			ID: a.ID, Slug: a.Slug, DisplayName: a.DisplayName, Category: a.Category,
-			LaunchURL: a.LaunchURL, Mode: a.Mode, Preset: a.Preset,
-			AssurancePolicy: a.AssurancePolicy, Enabled: a.Enabled,
+		row := dto{
+			ID: a.ID, Slug: a.Slug, DisplayName: a.DisplayName, Category: a.Category, Icon: a.Icon,
+			LaunchURL: a.LaunchURL, ShowInPortal: a.ShowInPortal, Mode: a.Mode, Preset: a.Preset,
+			AssurancePolicy: a.AssurancePolicy, MaxAuthAgeSeconds: a.MaxAuthAgeSeconds, Enabled: a.Enabled,
 		}
+		if c, ok := clientByApp[a.ID]; ok {
+			redir := c.RedirectURIs
+			if redir == nil {
+				redir = []string{}
+			}
+			postLogout := c.PostLogoutRedirectURIs
+			if postLogout == nil {
+				postLogout = []string{}
+			}
+			row.OIDC = &oidcDTO{
+				ClientID:               c.ClientID,
+				ClientType:             c.ClientType,
+				RedirectURIs:           redir,
+				PostLogoutRedirectURIs: postLogout,
+				RequirePKCE:            c.RequirePKCE,
+				SigningAlg:             c.SigningAlg,
+			}
+		}
+		out[i] = row
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleAdminUpdateApplication(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	appID := chi.URLParam(r, "id")
+	app, err := s.access.GetApplicationByID(r.Context(), appID)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "application not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load application")
+		return
+	}
+	var req struct {
+		Slug              *string  `json:"slug"`
+		DisplayName       *string  `json:"display_name"`
+		Category          *string  `json:"category"`
+		Icon              *string  `json:"icon"`
+		LaunchURL         *string  `json:"launch_url"`
+		ShowInPortal      *bool    `json:"show_in_portal"`
+		AssurancePolicy   *string  `json:"assurance_policy"`
+		MaxAuthAgeSeconds *int     `json:"max_auth_age_seconds"`
+		ClearMaxAuthAge   bool     `json:"clear_max_auth_age"`
+		Enabled           *bool    `json:"enabled"`
+		RedirectURIs      []string `json:"redirect_uris"`
+		PostLogoutURIs    []string `json:"post_logout_redirect_uris"`
+		RequirePKCE       *bool    `json:"require_pkce"`
+		SigningAlg        *string  `json:"signing_alg"`
+	}
+	if err := decodeJSON(r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	if req.Slug != nil {
+		app.Slug = *req.Slug
+	}
+	if req.DisplayName != nil {
+		app.DisplayName = *req.DisplayName
+	}
+	if req.Category != nil {
+		app.Category = *req.Category
+	}
+	if req.Icon != nil {
+		app.Icon = *req.Icon
+	}
+	if req.LaunchURL != nil {
+		app.LaunchURL = *req.LaunchURL
+	}
+	if req.ShowInPortal != nil {
+		app.ShowInPortal = *req.ShowInPortal
+	}
+	if req.AssurancePolicy != nil {
+		app.AssurancePolicy = *req.AssurancePolicy
+	}
+	if req.ClearMaxAuthAge {
+		app.MaxAuthAgeSeconds = nil
+	} else if req.MaxAuthAgeSeconds != nil {
+		app.MaxAuthAgeSeconds = req.MaxAuthAgeSeconds
+	}
+	if req.Enabled != nil {
+		app.Enabled = *req.Enabled
+	}
+
+	var clientPtr *storage.OIDCClient
+	if app.Mode == storage.AppModeOIDC {
+		clients, _ := s.access.ListOIDCClients(r.Context())
+		for _, c := range clients {
+			if c.ApplicationID == app.ID {
+				cc := c
+				// Preserve existing client secret hash by clearing it before UpdateApplication.
+				cc.ClientSecretHash = ""
+				if req.RedirectURIs != nil {
+					cc.RedirectURIs = req.RedirectURIs
+				}
+				if req.PostLogoutURIs != nil {
+					cc.PostLogoutRedirectURIs = req.PostLogoutURIs
+				}
+				if req.RequirePKCE != nil {
+					cc.RequirePKCE = *req.RequirePKCE
+				}
+				if req.SigningAlg != nil && *req.SigningAlg != "" {
+					cc.SigningAlg = *req.SigningAlg
+				}
+				clientPtr = &cc
+				break
+			}
+		}
+	}
+
+	if err := s.access.UpdateApplication(r.Context(), app, clientPtr, actor.ID, ClientIP(r, s.cfg)); err != nil {
+		if errors.Is(err, storage.ErrSlugTaken) || errors.Is(err, storage.ErrClientIDTaken) {
+			writeAPIError(w, http.StatusConflict, err.Error())
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminDeleteApplication(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	appID := chi.URLParam(r, "id")
+	if err := s.access.DeleteApplication(r.Context(), appID, actor.ID, ClientIP(r, s.cfg)); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "application not found")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func (s *Server) handleAdminRotateAppSecret(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	appID := chi.URLParam(r, "id")
+	clients, err := s.access.ListOIDCClients(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load oidc clients")
+		return
+	}
+	var clientID string
+	for _, c := range clients {
+		if c.ApplicationID == appID {
+			clientID = c.ClientID
+			break
+		}
+	}
+	if clientID == "" {
+		writeAPIError(w, http.StatusNotFound, "oidc client not found for application")
+		return
+	}
+	raw, err := s.access.RotateClientSecret(r.Context(), clientID, actor.ID, ClientIP(r, s.cfg))
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"client_secret": raw})
 }
 
 func (s *Server) handleAdminCreateApplication(w http.ResponseWriter, r *http.Request) {
@@ -275,6 +563,31 @@ func (s *Server) handleAdminCreateApplication(w http.ResponseWriter, r *http.Req
 	writeJSON(w, http.StatusCreated, resp)
 }
 
+func (s *Server) handleAdminListGrants(w http.ResponseWriter, r *http.Request) {
+	appID := chi.URLParam(r, "id")
+	grants, err := s.access.ListGrants(r.Context(), appID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list application grants")
+		return
+	}
+	type dto struct {
+		ID            string   `json:"id"`
+		ApplicationID string   `json:"application_id"`
+		GroupID       string   `json:"group_id,omitempty"`
+		PrincipalID   string   `json:"principal_id,omitempty"`
+		AppRoles      []string `json:"app_roles"`
+	}
+	out := make([]dto, len(grants))
+	for i, g := range grants {
+		roles := g.AppRoles
+		if roles == nil {
+			roles = []string{}
+		}
+		out[i] = dto{ID: g.ID, ApplicationID: g.ApplicationID, GroupID: g.GroupID, PrincipalID: g.PrincipalID, AppRoles: roles}
+	}
+	writeJSON(w, http.StatusOK, out)
+}
+
 func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) {
 	_, actor, _ := s.currentSession(r)
 	appID := chi.URLParam(r, "id")
@@ -298,6 +611,20 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 		return
 	}
 	writeJSON(w, http.StatusCreated, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAdminDeleteGrant(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	grantID := chi.URLParam(r, "grantId")
+	if err := s.access.DeleteGrant(r.Context(), grantID, actor.ID, ClientIP(r, s.cfg)); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "grant not found")
+			return
+		}
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
 }
 
 func (s *Server) handleAdminListKeys(w http.ResponseWriter, r *http.Request) {

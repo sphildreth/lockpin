@@ -266,3 +266,169 @@ func TestSPARoutingCSRFNoticesAndAdminIsolation_T19_T20_T24(t *testing.T) {
 		t.Fatalf("expected >= 5 admin.access_denied audit rows, got %d (err=%v)", len(denied), err)
 	}
 }
+
+func TestAdminEditUsersGroupsAppsAndGrants(t *testing.T) {
+	h, _, rawInv := newTestServer(t)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	doJSON := func(method, path string, body any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Enroll admin.
+	w := doJSON(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "admin1", "display_name": "Admin One",
+		"email": "admin1@lab.example.com", "password": "correct horse battery",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("enroll failed: %d %s", w.Code, w.Body.String())
+	}
+	var adminCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+	w = doJSON(http.MethodGet, "/api/v1/session", nil, adminCookie)
+	var sess struct {
+		Principal struct {
+			ID string `json:"id"`
+		} `json:"principal"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &sess)
+	adminID := sess.Principal.ID
+
+	// Self-demote and self-disable must fail closed with 400.
+	if w := doJSON(http.MethodPatch, "/api/v1/admin/principals/"+adminID, map[string]any{"is_system_admin": false}, adminCookie); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on self-demote, got %d %s", w.Code, w.Body.String())
+	}
+	if w := doJSON(http.MethodPost, "/api/v1/admin/principals/"+adminID+"/disable", nil, adminCookie); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on self-disable, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Create & edit non-admin user.
+	w = doJSON(http.MethodPost, "/api/v1/admin/principals", map[string]any{
+		"kind": "human", "username": "bob", "display_name": "Bob", "password": "bob secret password",
+	}, adminCookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create bob failed: %d %s", w.Code, w.Body.String())
+	}
+	var bob struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &bob)
+
+	w = doJSON(http.MethodPatch, "/api/v1/admin/principals/"+bob.ID, map[string]any{
+		"display_name": "Bob Updated", "email": "bob@lab.example.com",
+	}, adminCookie)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Bob Updated") {
+		t.Fatalf("update bob failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Log in as bob.
+	w = doJSON(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "bob", "password": "bob secret password",
+	})
+	var bobCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			bobCookie = c
+		}
+	}
+
+	// Group CRUD + member management.
+	w = doJSON(http.MethodPost, "/api/v1/admin/groups", map[string]string{"slug": "homelab", "display_name": "Homelab"}, adminCookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create group failed: %d %s", w.Code, w.Body.String())
+	}
+	var grp struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &grp)
+
+	if w := doJSON(http.MethodPost, "/api/v1/admin/groups/"+grp.ID+"/members", map[string]string{"principal_id": bob.ID}, adminCookie); w.Code != http.StatusNoContent {
+		t.Fatalf("add member failed: %d %s", w.Code, w.Body.String())
+	}
+	w = doJSON(http.MethodGet, "/api/v1/admin/groups/"+grp.ID+"/members", nil, adminCookie)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "bob") {
+		t.Fatalf("list group members failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Application create, edit, rotate secret, grant, verify bob portal, remove grant, verify hidden, delete app & group.
+	w = doJSON(http.MethodPost, "/api/v1/admin/applications", map[string]any{
+		"slug": "pve", "display_name": "Proxmox", "mode": "oidc", "preset": "proxmox",
+		"redirect_uris": []string{"https://pve.lab.example.com/"}, "show_in_portal": true, "enabled": true,
+	}, adminCookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create app failed: %d %s", w.Code, w.Body.String())
+	}
+	var app struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &app)
+
+	w = doJSON(http.MethodPut, "/api/v1/admin/applications/"+app.ID, map[string]any{
+		"display_name": "Proxmox VE 9", "signing_alg": "EdDSA", "require_pkce": true,
+		"redirect_uris": []string{"https://pve.lab.example.com/", "https://pve2.lab.example.com/"},
+	}, adminCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("update app failed: %d %s", w.Code, w.Body.String())
+	}
+
+	w = doJSON(http.MethodPost, "/api/v1/admin/applications/"+app.ID+"/rotate-secret", nil, adminCookie)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "client_secret") {
+		t.Fatalf("rotate secret failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Grant group access to app.
+	w = doJSON(http.MethodPost, "/api/v1/admin/applications/"+app.ID+"/grants", map[string]any{
+		"group_id": grp.ID, "app_roles": []string{"Administrator"},
+	}, adminCookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("add grant failed: %d %s", w.Code, w.Body.String())
+	}
+
+	// Bob now sees Proxmox VE 9 in /api/v1/account/apps.
+	w = doJSON(http.MethodGet, "/api/v1/account/apps", nil, bobCookie)
+	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "Proxmox VE 9") {
+		t.Fatalf("expected bob to see granted app, got %d %s", w.Code, w.Body.String())
+	}
+
+	// Remove grant -> bob no longer sees it.
+	w = doJSON(http.MethodGet, "/api/v1/admin/applications/"+app.ID+"/grants", nil, adminCookie)
+	var grants []struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &grants)
+	if len(grants) != 1 {
+		t.Fatalf("expected 1 grant, got %d", len(grants))
+	}
+	if w := doJSON(http.MethodDelete, "/api/v1/admin/applications/"+app.ID+"/grants/"+grants[0].ID, nil, adminCookie); w.Code != http.StatusNoContent {
+		t.Fatalf("delete grant failed: %d %s", w.Code, w.Body.String())
+	}
+	w = doJSON(http.MethodGet, "/api/v1/account/apps", nil, bobCookie)
+	if strings.Contains(w.Body.String(), "Proxmox VE 9") {
+		t.Fatalf("bob should no longer see app after grant removal: %s", w.Body.String())
+	}
+
+	// Remove member, delete app, delete group.
+	if w := doJSON(http.MethodDelete, "/api/v1/admin/groups/"+grp.ID+"/members/"+bob.ID, nil, adminCookie); w.Code != http.StatusNoContent {
+		t.Fatalf("remove member failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := doJSON(http.MethodDelete, "/api/v1/admin/applications/"+app.ID, nil, adminCookie); w.Code != http.StatusNoContent {
+		t.Fatalf("delete app failed: %d %s", w.Code, w.Body.String())
+	}
+	if w := doJSON(http.MethodDelete, "/api/v1/admin/groups/"+grp.ID, nil, adminCookie); w.Code != http.StatusNoContent {
+		t.Fatalf("delete group failed: %d %s", w.Code, w.Body.String())
+	}
+}
