@@ -204,9 +204,20 @@ func (s *Server) Handler() http.Handler {
 
 	// Static embedded assets — missing files MUST return native 404 text/plain, never SPA HTML (T19).
 	r.Get("/assets/*", s.serveStaticAsset(true))
-	r.Get("/logo.png", s.serveStaticFile("logo.png"))
-	r.Get("/logo-with-text.png", s.serveStaticFile("logo-with-text.png"))
-	r.Get("/favicon.ico", s.serveStaticFile("logo.png"))
+	for _, asset := range []string{
+		"favicon.ico",
+		"favicon.svg",
+		"apple-touch-icon.png",
+		"icon-192x192.png",
+		"icon-512x512.png",
+		"logo.svg",
+		"logo-dark.svg",
+		"logo.png",
+		"logo-with-text.png",
+		"site.webmanifest",
+	} {
+		r.Get("/"+asset, s.serveStaticFile(asset))
+	}
 
 	// Strict declared SPA routes ONLY.
 	for _, route := range []string{"/", "/login", "/enroll", "/consent", "/recover", "/account", "/admin"} {
@@ -275,6 +286,10 @@ func contentTypeFor(name string) string {
 		return "image/png"
 	case strings.HasSuffix(name, ".svg"):
 		return "image/svg+xml"
+	case strings.HasSuffix(name, ".ico"):
+		return "image/x-icon"
+	case strings.HasSuffix(name, ".webmanifest"):
+		return "application/manifest+json"
 	case strings.HasSuffix(name, ".woff2"):
 		return "font/woff2"
 	case strings.HasSuffix(name, ".json"):

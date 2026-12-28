@@ -5,7 +5,6 @@ import {
   Card,
   Center,
   Container,
-  Image,
   PasswordInput,
   Stack,
   Text,
@@ -15,6 +14,7 @@ import {
 import { IconAlertCircle, IconUserPlus } from '@tabler/icons-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError, apiRequest, fetchSession } from '../api';
+import { LockPinLogo } from '../components/LockPinLogo';
 
 export function EnrollPage() {
   const [params] = useSearchParams();
@@ -60,7 +60,7 @@ export function EnrollPage() {
         <Card withBorder shadow="sm" radius="md" p="xl">
           <Stack gap="md">
             <Center>
-              <Image src="/logo-with-text.png" alt="LockPin" h={44} w="auto" fit="contain" />
+              <LockPinLogo height={44} />
             </Center>
             <Title order={3} ta="center">Complete Account Enrollment</Title>
             {!token && (

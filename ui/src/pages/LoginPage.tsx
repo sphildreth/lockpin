@@ -6,7 +6,6 @@ import {
   Center,
   Container,
   Divider,
-  Image,
   PasswordInput,
   Stack,
   Text,
@@ -15,6 +14,7 @@ import {
 } from '@mantine/core';
 import { IconAlertCircle, IconKey, IconLock, IconShieldLock } from '@tabler/icons-react';
 import { useNavigate } from 'react-router-dom';
+import { LockPinLogo } from '../components/LockPinLogo';
 import {
   ApiError,
   apiRequest,
@@ -176,7 +176,7 @@ export function LoginPage() {
         <Card withBorder shadow="sm" radius="md" p="xl">
           <Stack gap="md">
             <Center>
-              <Image src="/logo-with-text.png" alt="LockPin" h={44} w="auto" fit="contain" />
+              <LockPinLogo height={44} />
             </Center>
             <Stack gap={2} ta="center">
               <Title order={3}>

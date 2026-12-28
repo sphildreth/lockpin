@@ -36,6 +36,7 @@ import {
   bytesToBase64url,
   fetchSession,
 } from '../api';
+import { LockPinLogo } from '../components/LockPinLogo';
 
 interface PortalApp {
   id: string;
@@ -217,7 +218,7 @@ export function AccountPage() {
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
           <Group gap="sm">
-            <Image src="/logo-with-text.png" alt="LockPin" h={32} w="auto" fit="contain" />
+            <LockPinLogo height={32} />
             <Badge variant="light">{session?.principal?.username}</Badge>
           </Group>
           <Group gap="xs">

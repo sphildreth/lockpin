@@ -8,7 +8,6 @@ import {
   Code,
   Container,
   Group,
-  Image,
   Select,
   Stack,
   Table,
@@ -20,6 +19,7 @@ import {
 import { IconArrowLeft, IconKey, IconRefresh } from '@tabler/icons-react';
 import { useNavigate } from 'react-router-dom';
 import { ApiError, apiRequest, fetchSession } from '../api';
+import { LockPinLogo } from '../components/LockPinLogo';
 
 interface Principal {
   id: string;
@@ -187,8 +187,8 @@ export function AdminPage() {
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
           <Group gap="sm">
-            <Image src="/logo-with-text.png" alt="LockPin" h={30} w="auto" fit="contain" />
-            <Badge color="indigo">Admin</Badge>
+            <LockPinLogo height={30} />
+            <Badge color="cobalt">Admin</Badge>
           </Group>
           <Button
             variant="default"

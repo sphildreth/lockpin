@@ -130,6 +130,29 @@ func TestSPARoutingCSRFNoticesAndAdminIsolation_T19_T20_T24(t *testing.T) {
 		}
 	}
 
+	// Static brand assets from ui/public/ are served with exact MIME types.
+	for path, wantCT := range map[string]string{
+		"/favicon.ico":          "image/x-icon",
+		"/favicon.svg":          "image/svg+xml",
+		"/apple-touch-icon.png": "image/png",
+		"/icon-192x192.png":     "image/png",
+		"/icon-512x512.png":     "image/png",
+		"/logo.svg":             "image/svg+xml",
+		"/logo-dark.svg":        "image/svg+xml",
+		"/logo.png":             "image/png",
+		"/logo-with-text.png":   "image/png",
+		"/site.webmanifest":     "application/manifest+json",
+	} {
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, httptest.NewRequest(http.MethodGet, path, nil))
+		if w.Code != http.StatusOK {
+			t.Fatalf("expected 200 for static asset %s, got %d", path, w.Code)
+		}
+		if got := w.Header().Get("Content-Type"); got != wantCT {
+			t.Fatalf("asset %s Content-Type: want %q, got %q", path, wantCT, got)
+		}
+	}
+
 	// T19: Missing static assets, unknown API, unknown OIDC, unknown random path return real 404 (never HTML).
 	for _, missing := range []string{"/assets/missing.js", "/api/v1/unknown", "/oidc/unknown", "/definitely-not-a-route"} {
 		w := httptest.NewRecorder()
