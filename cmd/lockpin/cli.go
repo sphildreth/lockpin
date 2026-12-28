@@ -47,6 +47,9 @@ var commonEnvVars = []string{
 	"LOCKPIN_POSTGRES_DSN             PostgreSQL DSN (alternative to file)",
 	"LOCKPIN_LOG_LEVEL                debug | info | warn | error (default: info)",
 	"LOCKPIN_LOG_FORMAT               json | text (default: json)",
+	"LOCKPIN_TELEGRAM_ENABLED         true to enable Telegram security alert notifications",
+	"LOCKPIN_TELEGRAM_BOT_TOKEN_FILE  Path to Telegram bot token file (0600 or 0400)",
+	"LOCKPIN_TELEGRAM_CHAT_ID         Target Telegram user, group, or channel chat ID",
 	"LOCKPIN_DEV_INSECURE_LOCALHOST   true to allow http://localhost issuer in dev",
 }
 
@@ -110,8 +113,10 @@ prints the previous and current schema versions.`,
 			Usage:   "lockpin doctor [flags]",
 			Description: `Runs non-destructive readiness diagnostics: validates configuration and HTTPS
 issuer alignment, checks master_key_file permissions (must be 0600 or 0400),
-verifies storage connectivity and schema version, and confirms active RS256 and
-EdDSA signing keys decrypt cleanly with the configured master key.`,
+verifies notifications.telegram.bot_token_file permissions and token resolution
+when Telegram alerts are enabled, verifies storage connectivity and schema
+version, and confirms active RS256 and EdDSA signing keys decrypt cleanly with
+the configured master key.`,
 			Flags: addCommonConfigFlags,
 			Examples: []string{
 				"lockpin doctor --config /etc/lockpin/lockpin.yaml",
