@@ -1,0 +1,26 @@
+{
+  "name": "LockPin",
+  "short_name": "LockPin",
+  "description": "Self-hosted OpenID Connect Identity Provider & Application Portal",
+  "start_url": "/account",
+  "display": "standalone",
+  "background_color": "#141D26",
+  "theme_color": "#141D26",
+  "icons": [
+    {
+      "src": "/favicon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml"
+    },
+    {
+      "src": "/icon-192x192.png",
+      "sizes": "192x192",
+      "type": "image/png"
+    },
+    {
+      "src": "/icon-512x512.png",
+      "sizes": "512x512",
+      "type": "image/png"
+    }
+  ]
+}

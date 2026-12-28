@@ -1,0 +1,43 @@
+/* LockPin Brand CSS Custom Properties (Apache-2.0) */
+:root {
+  /* Core Brand Palette */
+  --lp-deep-slate: #141D26;
+  --lp-cobalt-cylinder: #1E5AA8;
+  --lp-tumbler-gold: #E09F24;
+  --lp-porcelain-mist: #F5F6F3;
+  --lp-slate-steel: #8FA8C8;
+
+  /* Light Mode Semantic Surfaces */
+  --lp-bg-canvas: #F5F6F3;
+  --lp-bg-surface: #FFFFFF;
+  --lp-bg-subtle: #EAECE8;
+  --lp-border-default: #D2D8E0;
+  --lp-text-primary: #141D26;
+  --lp-text-secondary: #4A5D73;
+  --lp-action-primary: #1E5AA8;
+  --lp-action-primary-hover: #184A8C;
+  --lp-accent-highlight: #E09F24;
+
+  /* Typography */
+  --lp-font-heading: 'Plus Jakarta Sans', 'Inter', system-ui, -apple-system, sans-serif;
+  --lp-font-body: 'Inter', system-ui, -apple-system, sans-serif;
+  --lp-font-mono: 'JetBrains Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
+
+  /* Geometry */
+  --lp-radius-sm: 6px;
+  --lp-radius-md: 8px;
+  --lp-radius-lg: 12px;
+}
+
+[data-mantine-color-scheme='dark'],
+.lp-dark {
+  --lp-bg-canvas: #0D131A;
+  --lp-bg-surface: #141D26;
+  --lp-bg-subtle: #1C2733;
+  --lp-border-default: #273545;
+  --lp-text-primary: #F5F6F3;
+  --lp-text-secondary: #8FA8C8;
+  --lp-action-primary: #326DD9;
+  --lp-action-primary-hover: #4B7FDD;
+  --lp-accent-highlight: #E09F24;
+}

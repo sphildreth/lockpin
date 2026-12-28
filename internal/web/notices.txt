@@ -1,0 +1,23 @@
+LockPin — Third-Party Software Notices & Licenses
+====================================================
+
+LockPin is licensed under the Apache License, Version 2.0.
+Copyright 2026 LockPin Contributors.
+
+Primary Go & Frontend Components (OSI-Approved FOSS):
+- Go Standard Library (BSD-3-Clause)
+- github.com/zitadel/oidc/v3 (Apache-2.0)
+- github.com/go-webauthn/webauthn (BSD-3-Clause)
+- github.com/pquerna/otp (Apache-2.0)
+- github.com/jackc/pgx/v5 (MIT)
+- github.com/go-chi/chi/v5 (MIT)
+- golang.org/x/crypto, golang.org/x/text, golang.org/x/sys (BSD-3-Clause)
+- DecentDB / decentdb-go (Apache-2.0)
+- gopkg.in/yaml.v3 (MIT / Apache-2.0)
+- React, React DOM, React Router (MIT)
+- Mantine UI (@mantine/core, @mantine/hooks, @mantine/form) (MIT)
+- Tabler Icons (@tabler/icons-react) (MIT)
+- Vite (MIT)
+- TypeScript (Apache-2.0)
+
+Run `make notices` to regenerate complete transitive dependency attributions.

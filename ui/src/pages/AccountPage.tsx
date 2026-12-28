@@ -1,0 +1,503 @@
+import { useEffect, useState } from 'react';
+import {
+  Alert,
+  AppShell,
+  Badge,
+  Button,
+  Card,
+  Code,
+  Container,
+  Group,
+  Image,
+  PasswordInput,
+  SimpleGrid,
+  Stack,
+  Table,
+  Tabs,
+  Text,
+  TextInput,
+  Title,
+} from '@mantine/core';
+import {
+  IconApps,
+  IconExternalLink,
+  IconKey,
+  IconLogout,
+  IconSettings,
+  IconShieldCheck,
+  IconTrash,
+} from '@tabler/icons-react';
+import { useLocation, useNavigate } from 'react-router-dom';
+import {
+  ApiError,
+  SessionInfo,
+  apiRequest,
+  base64urlToBytes,
+  bytesToBase64url,
+  fetchSession,
+} from '../api';
+
+interface PortalApp {
+  id: string;
+  slug: string;
+  display_name: string;
+  category: string;
+  launch_url: string;
+  mode: string;
+}
+
+interface CredInfo {
+  webauthn: Array<{ id: string; name: string; created_at: string; last_used_at?: string }>;
+  totp_enrolled: boolean;
+  recovery_codes_remaining: number;
+}
+
+interface ActiveSession {
+  id: string;
+  amr: string[];
+  ip_addr: string;
+  user_agent: string;
+  last_seen_at: string;
+}
+
+export function AccountPage() {
+  const navigate = useNavigate();
+  const location = useLocation();
+  const activeTab = location.pathname.includes('/security') ? 'security' : 'apps';
+
+  const [session, setSession] = useState<SessionInfo | null>(null);
+  const [apps, setApps] = useState<PortalApp[]>([]);
+  const [creds, setCreds] = useState<CredInfo | null>(null);
+  const [sessions, setSessions] = useState<ActiveSession[]>([]);
+  const [message, setMessage] = useState('');
+  const [error, setError] = useState('');
+
+  const [passkeyName, setPasskeyName] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [totpSetup, setTotpSetup] = useState<{ secret: string; qr_png_base64: string } | null>(null);
+  const [totpCode, setTotpCode] = useState('');
+  const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+
+  useEffect(() => {
+    void loadAll();
+  }, []);
+
+  async function loadAll() {
+    try {
+      const s = await fetchSession();
+      if (!s.authenticated) {
+        navigate('/login', { replace: true });
+        return;
+      }
+      setSession(s);
+      const [appList, credData, sessList] = await Promise.all([
+        apiRequest<PortalApp[]>('/api/v1/account/apps'),
+        apiRequest<CredInfo>('/api/v1/account/credentials'),
+        apiRequest<ActiveSession[]>('/api/v1/account/sessions'),
+      ]);
+      setApps(appList || []);
+      setCreds(credData);
+      setSessions(sessList || []);
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        navigate('/login', { replace: true });
+        return;
+      }
+      setError(err instanceof Error ? err.message : 'Failed to load account');
+    }
+  }
+
+  async function onLogout() {
+    await apiRequest('/api/v1/logout', { method: 'POST' });
+    navigate('/login', { replace: true });
+  }
+
+  async function onChangePassword(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setMessage('');
+    try {
+      await apiRequest('/api/v1/account/password', {
+        method: 'POST',
+        body: JSON.stringify({ new_password: newPassword }),
+      });
+      setNewPassword('');
+      setMessage('Password updated.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update password');
+    }
+  }
+
+  async function onBeginTOTP() {
+    setError('');
+    try {
+      const res = await apiRequest<{ secret: string; qr_png_base64: string }>(
+        '/api/v1/account/totp/begin',
+        { method: 'POST' },
+      );
+      setTotpSetup(res);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to start TOTP setup');
+    }
+  }
+
+  async function onConfirmTOTP(e: React.FormEvent) {
+    e.preventDefault();
+    if (!totpSetup) return;
+    setError('');
+    try {
+      const res = await apiRequest<{ recovery_codes: string[] }>('/api/v1/account/totp/confirm', {
+        method: 'POST',
+        body: JSON.stringify({ secret: totpSetup.secret, code: totpCode }),
+      });
+      setTotpSetup(null);
+      setTotpCode('');
+      setRecoveryCodes(res.recovery_codes);
+      setMessage('TOTP enrolled. Save your recovery codes now—they are shown once.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Invalid verification code');
+    }
+  }
+
+  async function onRegisterPasskey() {
+    setError('');
+    setMessage('');
+    try {
+      const begin = await apiRequest<{ publicKey: Record<string, unknown> }>(
+        '/api/v1/account/webauthn/begin',
+        { method: 'POST', body: JSON.stringify({ discoverable: true }) },
+      );
+      const pk = begin.publicKey as unknown as {
+        challenge: string;
+        rp: PublicKeyCredentialRpEntity;
+        user: { id: string; name: string; displayName: string };
+        pubKeyCredParams: PublicKeyCredentialParameters[];
+        excludeCredentials?: Array<{ id: string; type: PublicKeyCredentialType }>;
+        authenticatorSelection?: AuthenticatorSelectionCriteria;
+      };
+      const created = (await navigator.credentials.create({
+        publicKey: {
+          ...pk,
+          challenge: base64urlToBytes(pk.challenge),
+          user: { ...pk.user, id: base64urlToBytes(pk.user.id) },
+          excludeCredentials: pk.excludeCredentials?.map((c) => ({
+            ...c,
+            id: base64urlToBytes(c.id),
+          })),
+        },
+      })) as PublicKeyCredential | null;
+      if (!created) return;
+      const resp = created.response as AuthenticatorAttestationResponse;
+      await apiRequest(
+        `/api/v1/account/webauthn/finish?name=${encodeURIComponent(passkeyName || 'Passkey')}&discoverable=true`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            id: created.id,
+            rawId: bytesToBase64url(created.rawId),
+            type: created.type,
+            response: {
+              attestationObject: bytesToBase64url(resp.attestationObject),
+              clientDataJSON: bytesToBase64url(resp.clientDataJSON),
+            },
+          }),
+        },
+      );
+      setPasskeyName('');
+      setMessage('Passkey registered.');
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Passkey registration failed');
+    }
+  }
+
+  return (
+    <AppShell header={{ height: 60 }} padding="md">
+      <AppShell.Header>
+        <Group h="100%" px="md" justify="space-between">
+          <Group gap="sm">
+            <Image src="/logo-with-text.png" alt="LockPin" h={32} w="auto" fit="contain" />
+            <Badge variant="light">{session?.principal?.username}</Badge>
+          </Group>
+          <Group gap="xs">
+            {session?.principal?.is_system_admin && (
+              <Button
+                variant="light"
+                size="xs"
+                leftSection={<IconSettings size={14} />}
+                onClick={() => navigate('/admin')}
+              >
+                Admin
+              </Button>
+            )}
+            <Button
+              variant="default"
+              size="xs"
+              leftSection={<IconLogout size={14} />}
+              onClick={onLogout}
+            >
+              Sign out
+            </Button>
+          </Group>
+        </Group>
+      </AppShell.Header>
+
+      <AppShell.Main>
+        <Container size="lg">
+          <Stack gap="md">
+            {error && (
+              <Alert color="red" variant="light" role="alert">
+                {error}
+              </Alert>
+            )}
+            {message && (
+              <Alert color="green" variant="light">
+                {message}
+              </Alert>
+            )}
+
+            <Tabs
+              value={activeTab}
+              onChange={(val) => navigate(val === 'security' ? '/account/security' : '/account')}
+            >
+              <Tabs.List>
+                <Tabs.Tab value="apps" leftSection={<IconApps size={16} />}>
+                  Applications
+                </Tabs.Tab>
+                <Tabs.Tab value="security" leftSection={<IconShieldCheck size={16} />}>
+                  Security &amp; Sessions
+                </Tabs.Tab>
+              </Tabs.List>
+
+              <Tabs.Panel value="apps" pt="md">
+                {apps.length === 0 ? (
+                  <Card withBorder p="xl" ta="center">
+                    <Text c="dimmed">
+                      No applications are assigned to your account yet. Contact your administrator.
+                    </Text>
+                  </Card>
+                ) : (
+                  <SimpleGrid cols={{ base: 1, sm: 2, md: 3 }} spacing="md">
+                    {apps.map((app) => (
+                      <Card key={app.id} withBorder shadow="xs" radius="md" p="lg">
+                        <Stack gap="xs" justify="space-between" h="100%">
+                          <Stack gap={4}>
+                            <Group justify="space-between">
+                              <Title order={5}>{app.display_name}</Title>
+                              <Badge size="xs" variant="outline">
+                                {app.mode}
+                              </Badge>
+                            </Group>
+                            {app.category && (
+                              <Text size="xs" c="dimmed">
+                                {app.category}
+                              </Text>
+                            )}
+                          </Stack>
+                          {app.launch_url && (
+                            <Button
+                              component="a"
+                              href={app.launch_url}
+                              target="_blank"
+                              rel="noopener noreferrer"
+                              variant="light"
+                              rightSection={<IconExternalLink size={14} />}
+                              fullWidth
+                            >
+                              Launch
+                            </Button>
+                          )}
+                        </Stack>
+                      </Card>
+                    ))}
+                  </SimpleGrid>
+                )}
+              </Tabs.Panel>
+
+              <Tabs.Panel value="security" pt="md">
+                <Stack gap="lg">
+                  {recoveryCodes && (
+                    <Alert color="yellow" title="Save your recovery codes now">
+                      <Code block>{recoveryCodes.join('\n')}</Code>
+                    </Alert>
+                  )}
+
+                  <Card withBorder p="lg">
+                    <Stack gap="sm">
+                      <Title order={5}>Passkeys &amp; Security Keys</Title>
+                      <Group>
+                        <TextInput
+                          placeholder="Key label (e.g. YubiKey 5)"
+                          value={passkeyName}
+                          onChange={(e) => setPasskeyName(e.currentTarget.value)}
+                          style={{ flex: 1 }}
+                        />
+                        <Button leftSection={<IconKey size={16} />} onClick={onRegisterPasskey}>
+                          Add passkey
+                        </Button>
+                      </Group>
+                      {(creds?.webauthn || []).length > 0 && (
+                        <Table>
+                          <Table.Thead>
+                            <Table.Tr>
+                              <Table.Th>Name</Table.Th>
+                              <Table.Th>Created</Table.Th>
+                              <Table.Th />
+                            </Table.Tr>
+                          </Table.Thead>
+                          <Table.Tbody>
+                            {creds!.webauthn.map((c) => (
+                              <Table.Tr key={c.id}>
+                                <Table.Td>{c.name}</Table.Td>
+                                <Table.Td>{new Date(c.created_at).toLocaleDateString()}</Table.Td>
+                                <Table.Td>
+                                  <Button
+                                    size="xs"
+                                    color="red"
+                                    variant="subtle"
+                                    leftSection={<IconTrash size={14} />}
+                                    onClick={async () => {
+                                      await apiRequest(`/api/v1/account/webauthn/${c.id}`, {
+                                        method: 'DELETE',
+                                      });
+                                      await loadAll();
+                                    }}
+                                  >
+                                    Remove
+                                  </Button>
+                                </Table.Td>
+                              </Table.Tr>
+                            ))}
+                          </Table.Tbody>
+                        </Table>
+                      )}
+                    </Stack>
+                  </Card>
+
+                  <Card withBorder p="lg">
+                    <Stack gap="sm">
+                      <Group justify="space-between">
+                        <Title order={5}>Authenticator App (TOTP)</Title>
+                        <Badge color={creds?.totp_enrolled ? 'green' : 'gray'}>
+                          {creds?.totp_enrolled ? 'Enabled' : 'Not configured'}
+                        </Badge>
+                      </Group>
+                      {creds?.totp_enrolled && (
+                        <Text size="sm" c="dimmed">
+                          Unused recovery codes remaining: {creds.recovery_codes_remaining}
+                        </Text>
+                      )}
+                      {!totpSetup ? (
+                        <Group>
+                          <Button variant="light" onClick={onBeginTOTP}>
+                            {creds?.totp_enrolled ? 'Rotate authenticator app' : 'Set up TOTP'}
+                          </Button>
+                          {creds?.totp_enrolled && (
+                            <Button
+                              variant="default"
+                              onClick={async () => {
+                                const res = await apiRequest<{ recovery_codes: string[] }>(
+                                  '/api/v1/account/recovery-codes/regenerate',
+                                  { method: 'POST' },
+                                );
+                                setRecoveryCodes(res.recovery_codes);
+                                await loadAll();
+                              }}
+                            >
+                              Regenerate recovery codes
+                            </Button>
+                          )}
+                        </Group>
+                      ) : (
+                        <form onSubmit={onConfirmTOTP}>
+                          <Stack gap="sm" align="flex-start">
+                            <Image
+                              src={`data:image/png;base64,${totpSetup.qr_png_base64}`}
+                              alt="TOTP QR code"
+                              w={200}
+                              h={200}
+                            />
+                            <Code>{totpSetup.secret}</Code>
+                            <Group>
+                              <TextInput
+                                placeholder="6-digit code"
+                                required
+                                value={totpCode}
+                                onChange={(e) => setTotpCode(e.currentTarget.value)}
+                              />
+                              <Button type="submit">Confirm</Button>
+                            </Group>
+                          </Stack>
+                        </form>
+                      )}
+                    </Stack>
+                  </Card>
+
+                  <Card withBorder p="lg">
+                    <form onSubmit={onChangePassword}>
+                      <Stack gap="sm">
+                        <Title order={5}>Change Password</Title>
+                        <PasswordInput
+                          label="New password (minimum 12 characters)"
+                          autoComplete="new-password"
+                          minLength={12}
+                          required
+                          value={newPassword}
+                          onChange={(e) => setNewPassword(e.currentTarget.value)}
+                        />
+                        <Button type="submit" w="fit-content">
+                          Update password
+                        </Button>
+                      </Stack>
+                    </form>
+                  </Card>
+
+                  <Card withBorder p="lg">
+                    <Stack gap="sm">
+                      <Title order={5}>Active Sessions</Title>
+                      <Table>
+                        <Table.Thead>
+                          <Table.Tr>
+                            <Table.Th>IP Address</Table.Th>
+                            <Table.Th>Methods</Table.Th>
+                            <Table.Th>Last Seen</Table.Th>
+                            <Table.Th />
+                          </Table.Tr>
+                        </Table.Thead>
+                        <Table.Tbody>
+                          {sessions.map((s) => (
+                            <Table.Tr key={s.id}>
+                              <Table.Td>{s.ip_addr || '—'}</Table.Td>
+                              <Table.Td>{(s.amr || []).join(', ')}</Table.Td>
+                              <Table.Td>{new Date(s.last_seen_at).toLocaleString()}</Table.Td>
+                              <Table.Td>
+                                <Button
+                                  size="xs"
+                                  variant="subtle"
+                                  color="red"
+                                  onClick={async () => {
+                                    await apiRequest(`/api/v1/account/sessions/${s.id}`, {
+                                      method: 'DELETE',
+                                    });
+                                    await loadAll();
+                                  }}
+                                >
+                                  Revoke
+                                </Button>
+                              </Table.Td>
+                            </Table.Tr>
+                          ))}
+                        </Table.Tbody>
+                      </Table>
+                    </Stack>
+                  </Card>
+                </Stack>
+              </Tabs.Panel>
+            </Tabs>
+          </Stack>
+        </Container>
+      </AppShell.Main>
+    </AppShell>
+  );
+}

@@ -56,9 +56,9 @@ Captured prior to Phase 1 initialization:
 - [x] Phase 4 verification (`go test -race ./...`) & clean git commit
 
 ### Phase 5: HTTP API & Embedded React + Mantine SPA
-- [ ] Implement `internal/web` (`go-chi/chi/v5` router, `__Host-` `SameSite=Lax` cookies, CSRF `Sec-Fetch-Site` + `X-LockPin-CSRF`, `trusted_proxies` middleware, security headers/CSP, rate limiting, `/api/v1/{auth,account,admin}/*`, `/notices`, strict SPA route allowlist returning native `404` on unknown assets/API/OIDC paths) — *Maps to: FR-15, FR-16, FR-17, FR-22; Verifies: T12, T14, T18, T19, T20, T24*
-- [ ] Scaffold & build `ui/` (Vite + React + TypeScript + Mantine + Tabler Icons + self-hosted fonts): `/login`, `/enroll`, `/consent`, `/recover`, `/account/*` launcher & self-service, lazy-loaded `/admin/*` console; embed `ui/dist` via `go:embed` — *Maps to: FR-15, FR-16, FR-17; Verifies: T19, T20*
-- [ ] Phase 5 verification (frontend typecheck/build + HTTP integration tests for route isolation, CSRF, deep-link refresh, admin isolation) & clean git commit
+- [x] Implement `internal/web` (`go-chi/chi/v5` router, `__Host-` `SameSite=Lax` cookies, CSRF `Sec-Fetch-Site` + `X-LockPin-CSRF`, `trusted_proxies` middleware, security headers/CSP, rate limiting, `/api/v1/{auth,account,admin}/*`, `/notices`, strict SPA route allowlist returning native `404` on unknown assets/API/OIDC paths) — *Maps to: FR-15, FR-16, FR-17, FR-22; Verifies: T12, T14, T18, T19, T20, T24*
+- [x] Scaffold & build `ui/` (Vite + React + TypeScript + Mantine + Tabler Icons + self-hosted fonts): `/login`, `/enroll`, `/consent`, `/recover`, `/account/*` launcher & self-service, lazy-loaded `/admin/*` console; embed `ui/dist` via `go:embed` — *Maps to: FR-15, FR-16, FR-17; Verifies: T19, T20*
+- [x] Phase 5 verification (frontend typecheck/build + HTTP integration tests for route isolation, CSRF, deep-link refresh, admin isolation) & clean git commit
 
 ### Phase 6: CLI Commands, Packaging & FOSS License Verification
 - [ ] Complete `cmd/lockpin` subcommands: `bootstrap`, `serve` (fail-closed + graceful shutdown), `backup` / `verify-backup`, `doctor`, `notices`, `version` — *Maps to: FR-20, FR-21, FR-22; Verifies: T08, T10, T13, T24*
@@ -111,16 +111,16 @@ Captured prior to Phase 1 initialization:
 | T09 | Contention & Outbox | Phase 2–3 | `[x] Passed (Storage)` | 50 concurrent workers + outbox poller pass on both engines |
 | T10 | DecentDB Exclusive Lock | Phase 2, 6 | `[x] Passed` | `flock(LOCK_EX\|LOCK_NB)` rejects second opener |
 | T11 | Master Key AAD Envelope | Phase 1, 3 | `[x] Passed` | JWK & TOTP ciphertext tamper/swap rejected |
-| T12 | Open Redirect & Tx Binding | Phase 4–5 | `[~] Partial` | Unregistered redirect_uri & spoofed X-Forwarded-Host blocked |
+| T12 | Open Redirect & Tx Binding | Phase 4–5 | `[x] Passed` | Unregistered redirect_uri, spoofed X-Forwarded-Host, server-bound tx |
 | T13 | Clean VM Disaster Restore | Phase 6 | `[ ] Pending` | Backup + master key + JWKS/passkey continuity |
-| T14 | Audit Redaction | Phase 1, 3, 5 | `[~] Partial` | `events.RedactJSON` scrubs secrets/tokens/passwords |
+| T14 | Audit Redaction | Phase 1, 3, 5 | `[x] Passed` | `events.RedactJSON` applied on all `/api/v1/admin/audit` responses |
 | T15 | Step-Up Assurance | Phase 3–4 | `[x] Passed` | `EvaluateAssurance` enforces `passkey_required` & `max_auth_age_seconds` |
 | T16 | OIDC Security Matrix | Phase 4 | `[x] Passed` | S256 PKCE, `RS256`/`EdDSA`, reuse, RP-Initiated Logout |
 | T17 | Presets & Entra Compat | Phase 3–4 | `[x] Passed` | Proxmox PKCE-off & `entra_compat` (`oid`, `tid`, `roles`, `scp`) |
 | T18 | Forward Auth & Proxy Trust | Phase 4–5 | `[x] Passed` | Header strip, CIDR trust, safe redirect, `401`/`403`/`200` |
-| T19 | SPA Routing & CSRF | Phase 5 | `[ ] Pending` | Deep-link SPA vs `404` on asset/API/OIDC; CSRF `403` |
-| T20 | Admin Isolation | Phase 5 | `[ ] Pending` | Non-admin -> `403` + `'denied'` audit event |
+| T19 | SPA Routing & CSRF | Phase 5 | `[x] Passed` | Deep-link SPA vs `404` on asset/API/OIDC; CSRF & `Sec-Fetch-Site` `403` |
+| T20 | Admin Isolation | Phase 5 | `[x] Passed` | Non-admin -> `403` + `admin.access_denied` audit rows |
 | T21 | Live Homelab Targets | Phase 6 | `[ ] Pending` | Proxmox VE, Vaultwarden, Caddy `forward_auth` |
 | T22 | Break-Glass Verification | Phase 6 | `[ ] Pending` | Documented emergency logins when LockPin stopped |
 | T23 | FOSS Graph & SBOM Gate | Phase 6 | `[ ] Pending` | Go, npm, fonts/icons, `libdecentdb.so`, container |
-| T24 | Embedded Attribution | Phase 5–6 | `[ ] Pending` | `GET /notices` + `lockpin notices` CLI |
+| T24 | Embedded Attribution | Phase 5–6 | `[~] Partial` | `GET /notices` serves Apache-2.0 text; full archive + CLI in Phase 6 |

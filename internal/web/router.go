@@ -1,0 +1,289 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package web
+
+import (
+	"context"
+	"crypto/rand"
+	"io/fs"
+	"log/slog"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+
+	"github.com/sphildreth/lockpin/internal/access"
+	"github.com/sphildreth/lockpin/internal/config"
+	"github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/directory"
+	"github.com/sphildreth/lockpin/internal/login"
+	"github.com/sphildreth/lockpin/internal/methods"
+	"github.com/sphildreth/lockpin/internal/storage"
+)
+
+// Server wires all LockPin HTTP routes, API handlers, OIDC endpoints, Forward Auth,
+// security middleware, and the embedded React + Mantine SPA.
+type Server struct {
+	cfg       *config.Config
+	store     storage.Provider
+	dir       *directory.Service
+	access    *access.Service
+	login     *login.Service
+	passwords *methods.PasswordVerifier
+	totp      *methods.TOTPService
+	webauthn  *methods.WebAuthnService
+	oidc      OIDCAdapter
+	logger    *slog.Logger
+	csrfKey   []byte
+	distFS    fs.FS
+}
+
+// OIDCAdapter exposes OIDC protocol handlers and key rotation cleanly without
+// importing internal/oidc (preventing any third-party OIDC type leakage).
+type OIDCAdapter interface {
+	HandleDiscovery(w http.ResponseWriter, r *http.Request)
+	HandleJWKS(w http.ResponseWriter, r *http.Request)
+	HandleAuthorize(w http.ResponseWriter, r *http.Request)
+	HandleAuthorizeResume(w http.ResponseWriter, r *http.Request)
+	HandleToken(w http.ResponseWriter, r *http.Request)
+	HandleUserInfo(w http.ResponseWriter, r *http.Request)
+	HandleEndSession(w http.ResponseWriter, r *http.Request)
+	RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error)
+}
+
+// ServerDeps holds explicit dependencies injected from cmd/lockpin.
+type ServerDeps struct {
+	Config    *config.Config
+	Store     storage.Provider
+	Directory *directory.Service
+	Access    *access.Service
+	Login     *login.Service
+	Passwords *methods.PasswordVerifier
+	TOTP      *methods.TOTPService
+	WebAuthn  *methods.WebAuthnService
+	OIDC      OIDCAdapter
+	Logger    *slog.Logger
+}
+
+// NewServer constructs a configured LockPin HTTP Server.
+func NewServer(deps ServerDeps) *Server {
+	csrfKey := make([]byte, 32)
+	_, _ = rand.Read(csrfKey)
+	distSub, _ := fs.Sub(spaFS, "dist")
+	logger := deps.Logger
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &Server{
+		cfg:       deps.Config,
+		store:     deps.Store,
+		dir:       deps.Directory,
+		access:    deps.Access,
+		login:     deps.Login,
+		passwords: deps.Passwords,
+		totp:      deps.TOTP,
+		webauthn:  deps.WebAuthn,
+		oidc:      deps.OIDC,
+		logger:    logger,
+		csrfKey:   csrfKey,
+		distFS:    distSub,
+	}
+}
+
+// Handler builds the full chi HTTP handler enforcing route boundaries per SPEC.md Section 7.1.
+func (s *Server) Handler() http.Handler {
+	r := chi.NewRouter()
+	r.Use(SecurityHeaders(s.cfg))
+
+	authRL := newRateLimiter(60, time.Minute)
+
+	// Health & readiness probes
+	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+	})
+	r.Get("/readyz", func(w http.ResponseWriter, r *http.Request) {
+		if err := s.store.Ping(r.Context()); err != nil {
+			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "unavailable"})
+			return
+		}
+		writeJSON(w, http.StatusOK, map[string]string{"status": "ready"})
+	})
+
+	// Embedded FOSS license attribution (T24)
+	r.Get("/notices", func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write([]byte(NoticesText))
+	})
+
+	// OIDC Discovery & protocol endpoints (native 404 JSON on unknown /oidc/*)
+	if s.oidc != nil {
+		r.Get("/.well-known/openid-configuration", s.oidc.HandleDiscovery)
+		r.Route("/oidc", func(or chi.Router) {
+			or.Get("/jwks", s.oidc.HandleJWKS)
+			or.Get("/authorize", s.oidc.HandleAuthorize)
+			or.Get("/authorize/resume", s.oidc.HandleAuthorizeResume)
+			or.With(authRL.middleware(s.cfg)).Post("/token", s.oidc.HandleToken)
+			or.Get("/userinfo", s.oidc.HandleUserInfo)
+			or.Post("/userinfo", s.oidc.HandleUserInfo)
+			or.Get("/end_session", s.oidc.HandleEndSession)
+			or.Post("/end_session", s.oidc.HandleEndSession)
+			or.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+				writeAPIError(w, http.StatusNotFound, "unknown oidc endpoint")
+			})
+		})
+	} else {
+		r.Get("/.well-known/*", func(w http.ResponseWriter, _ *http.Request) {
+			writeAPIError(w, http.StatusNotFound, "not found")
+		})
+		r.HandleFunc("/oidc/*", func(w http.ResponseWriter, _ *http.Request) {
+			writeAPIError(w, http.StatusNotFound, "not found")
+		})
+	}
+
+	// Reverse-proxy Forward Auth endpoint (T18)
+	r.Get("/auth/forward", ForwardAuthHandler(s.cfg, s.store, s.access, s.login))
+
+	// REST Management & Auth API (native 404 JSON on unknown /api/v1/*)
+	r.Route("/api/v1", func(api chi.Router) {
+		api.Use(s.RequireCSRF)
+
+		api.Get("/session", s.handleGetSession)
+		api.Post("/logout", s.handleLogout)
+
+		api.Route("/auth", func(ar chi.Router) {
+			ar.Use(authRL.middleware(s.cfg))
+			ar.Get("/tx", s.handleAuthTx)
+			ar.Post("/password", s.handleAuthPassword)
+			ar.Post("/totp", s.handleAuthTOTP)
+			ar.Post("/recovery", s.handleAuthRecovery)
+			ar.Post("/webauthn/begin", s.handleAuthWebAuthnBegin)
+			ar.Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
+			ar.Post("/enroll", s.handleAuthEnroll)
+		})
+
+		api.Route("/account", func(acc chi.Router) {
+			acc.Use(s.requireSession)
+			acc.Get("/apps", s.handleAccountApps)
+			acc.Get("/credentials", s.handleAccountCredentials)
+			acc.Get("/sessions", s.handleAccountSessions)
+			acc.Delete("/sessions/{id}", s.handleAccountRevokeSession)
+			acc.Post("/password", s.handleAccountPassword)
+			acc.Post("/totp/begin", s.handleAccountTOTPBegin)
+			acc.Post("/totp/confirm", s.handleAccountTOTPConfirm)
+			acc.Post("/recovery-codes/regenerate", s.handleAccountRegenerateRecoveryCodes)
+			acc.Post("/webauthn/begin", s.handleAccountWebAuthnBegin)
+			acc.Post("/webauthn/finish", s.handleAccountWebAuthnFinish)
+			acc.Delete("/webauthn/{id}", s.handleAccountWebAuthnDelete)
+		})
+
+		api.Route("/admin", func(adm chi.Router) {
+			adm.Use(s.requireAdmin)
+			adm.Get("/principals", s.handleAdminListPrincipals)
+			adm.Post("/principals", s.handleAdminCreatePrincipal)
+			adm.Post("/principals/{id}/disable", s.handleAdminDisablePrincipal)
+			adm.Post("/principals/{id}/enable", s.handleAdminEnablePrincipal)
+			adm.Post("/invitations", s.handleAdminCreateInvitation)
+			adm.Get("/groups", s.handleAdminListGroups)
+			adm.Post("/groups", s.handleAdminCreateGroup)
+			adm.Post("/groups/{id}/members", s.handleAdminAddGroupMember)
+			adm.Get("/presets", s.handleAdminListPresets)
+			adm.Get("/applications", s.handleAdminListApplications)
+			adm.Post("/applications", s.handleAdminCreateApplication)
+			adm.Post("/applications/{id}/grants", s.handleAdminUpsertGrant)
+			adm.Get("/keys", s.handleAdminListKeys)
+			adm.Post("/keys/rotate", s.handleAdminRotateKey)
+			adm.Get("/audit", s.handleAdminListAudit)
+		})
+
+		api.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+			writeAPIError(w, http.StatusNotFound, "unknown api endpoint")
+		})
+	})
+
+	// Static embedded assets — missing files MUST return native 404 text/plain, never SPA HTML (T19).
+	r.Get("/assets/*", s.serveStaticAsset(true))
+	r.Get("/logo.png", s.serveStaticFile("logo.png"))
+	r.Get("/logo-with-text.png", s.serveStaticFile("logo-with-text.png"))
+	r.Get("/favicon.ico", s.serveStaticFile("logo.png"))
+
+	// Strict declared SPA routes ONLY.
+	for _, route := range []string{"/", "/login", "/enroll", "/consent", "/recover", "/account", "/admin"} {
+		r.Get(route, s.serveSPAIndex)
+	}
+	r.Get("/account/*", s.serveSPAIndex)
+	r.Get("/admin/*", s.serveSPAIndex)
+
+	// Any other path returns native 404 text/plain (never index.html).
+	r.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+		http.Error(w, "404 page not found", http.StatusNotFound)
+	})
+
+	return r
+}
+
+func (s *Server) serveStaticAsset(immutable bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		name := strings.TrimPrefix(r.URL.Path, "/")
+		data, err := fs.ReadFile(s.distFS, name)
+		if err != nil {
+			http.Error(w, "404 asset not found", http.StatusNotFound)
+			return
+		}
+		if immutable {
+			w.Header().Set("Cache-Control", "public, max-age=31536000, immutable")
+		}
+		w.Header().Set("Content-Type", contentTypeFor(name))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) serveStaticFile(name string) http.HandlerFunc {
+	return func(w http.ResponseWriter, _ *http.Request) {
+		data, err := fs.ReadFile(s.distFS, name)
+		if err != nil {
+			http.Error(w, "404 not found", http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", contentTypeFor(name))
+		w.WriteHeader(http.StatusOK)
+		_, _ = w.Write(data)
+	}
+}
+
+func (s *Server) serveSPAIndex(w http.ResponseWriter, _ *http.Request) {
+	data, err := fs.ReadFile(s.distFS, "index.html")
+	if err != nil {
+		http.Error(w, "SPA shell missing", http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.Header().Set("Cache-Control", "no-store")
+	w.WriteHeader(http.StatusOK)
+	_, _ = w.Write(data)
+}
+
+func contentTypeFor(name string) string {
+	switch {
+	case strings.HasSuffix(name, ".js"):
+		return "application/javascript; charset=utf-8"
+	case strings.HasSuffix(name, ".css"):
+		return "text/css; charset=utf-8"
+	case strings.HasSuffix(name, ".png"):
+		return "image/png"
+	case strings.HasSuffix(name, ".svg"):
+		return "image/svg+xml"
+	case strings.HasSuffix(name, ".woff2"):
+		return "font/woff2"
+	case strings.HasSuffix(name, ".json"):
+		return "application/json"
+	default:
+		return "application/octet-stream"
+	}
+}
+
+func hashToken(raw string) []byte {
+	return crypto.HashTokenSHA256(raw)
+}
