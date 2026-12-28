@@ -22,7 +22,20 @@ func writeTempFile(t *testing.T, name, content string) string {
 	return p
 }
 
+func clearLockPinEnv(t *testing.T) {
+	t.Helper()
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || !strings.HasPrefix(key, "LOCKPIN_") || key == "LOCKPIN_TEST_POSTGRES_DSN" {
+			continue
+		}
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
+}
+
 func TestLoadValidDecentDBYAML(t *testing.T) {
+	clearLockPinEnv(t)
 	cfgPath := writeTempFile(t, "lockpin.yaml", `
 issuer: "https://auth.lab.example.com"
 listen_addr: "127.0.0.1:9090"
@@ -81,6 +94,7 @@ logging:
 }
 
 func TestLoadEnvOverridesPrecedence(t *testing.T) {
+	clearLockPinEnv(t)
 	cfgPath := writeTempFile(t, "lockpin.yaml", `
 issuer: "https://old.example.com"
 security:
@@ -181,6 +195,7 @@ func TestValidateRejections(t *testing.T) {
 }
 
 func TestDevInsecureLocalhostAllowed(t *testing.T) {
+	clearLockPinEnv(t)
 	t.Setenv("LOCKPIN_ISSUER", "http://localhost:8080")
 	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
 	t.Setenv("LOCKPIN_DECENTDB_PATH", "/tmp/test.ddb")

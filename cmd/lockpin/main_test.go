@@ -25,10 +25,23 @@ func writeKeyFile(t *testing.T, dir string) (string, string) {
 	return p, hexKey
 }
 
+func clearLockPinEnv(t *testing.T) {
+	t.Helper()
+	for _, entry := range os.Environ() {
+		key, _, ok := strings.Cut(entry, "=")
+		if !ok || !strings.HasPrefix(key, "LOCKPIN_") || key == "LOCKPIN_TEST_POSTGRES_DSN" {
+			continue
+		}
+		t.Setenv(key, "")
+		_ = os.Unsetenv(key)
+	}
+}
+
 func TestCLIFailClosedStartup_T08(t *testing.T) {
 	if strings.Contains(compiledProviders, "nodecentdb") {
 		t.Skip("decentdb disabled in this build")
 	}
+	clearLockPinEnv(t)
 	dir := t.TempDir()
 	keyPath, _ := writeKeyFile(t, dir)
 	missingDB := filepath.Join(dir, "missing.ddb")
@@ -63,6 +76,7 @@ func TestCLIBootstrapDoctorBackupVerifyAndNotices_T13_T24(t *testing.T) {
 	if strings.Contains(compiledProviders, "nodecentdb") {
 		t.Skip("decentdb disabled in this build")
 	}
+	clearLockPinEnv(t)
 	dir := t.TempDir()
 	keyPath, _ := writeKeyFile(t, dir)
 	dbPath := filepath.Join(dir, "lockpin.ddb")
@@ -228,6 +242,7 @@ func TestCLIMigrateIdempotentAndVersion(t *testing.T) {
 	if strings.Contains(compiledProviders, "nodecentdb") {
 		t.Skip("decentdb disabled in this build")
 	}
+	clearLockPinEnv(t)
 	dir := t.TempDir()
 	keyPath, _ := writeKeyFile(t, dir)
 	dbPath := filepath.Join(dir, "lockpin.ddb")

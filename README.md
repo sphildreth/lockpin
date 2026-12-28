@@ -270,6 +270,8 @@ Key repository paths:
 
 ## Documentation & Status
 
+- [`AGENTS.md`](AGENTS.md) — Contributor and coding-agent rules, build prerequisites, and quality gates
+- [`CHANGELOG.md`](CHANGELOG.md) — Release and capability history (Keep a Changelog / SemVer 2.0.0)
 - [`design/PROD.md`](design/PROD.md) — Product Requirements Document (`FR-01`–`FR-22`)
 - [`design/SPEC.md`](design/SPEC.md) — Technical Architecture, 16-table schema, and test matrix (`T01`–`T24`)
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) — Automated multi-arch release and GHCR publishing workflow
