@@ -61,9 +61,9 @@ Captured prior to Phase 1 initialization:
 - [x] Phase 5 verification (frontend typecheck/build + HTTP integration tests for route isolation, CSRF, deep-link refresh, admin isolation) & clean git commit
 
 ### Phase 6: CLI Commands, Packaging & FOSS License Verification
-- [ ] Complete `cmd/lockpin` subcommands: `bootstrap`, `serve` (fail-closed + graceful shutdown), `backup` / `verify-backup`, `doctor`, `notices`, `version` — *Maps to: FR-20, FR-21, FR-22; Verifies: T08, T10, T13, T24*
-- [ ] Add packaging & ops artifacts: `Dockerfile` (`gcr.io/distroless/base-debian12:nonroot` + `libdecentdb.so`), `lockpin.example.yaml`, `lockpin.service`, automated FOSS license verification & `THIRD_PARTY_NOTICES` — *Maps to: FR-22; Verifies: T23, T24*
-- [ ] Execute end-to-end verification matrix (`T01`–`T24`), update results below, & clean git commit
+- [x] Complete `cmd/lockpin` subcommands: `bootstrap`, `serve` (fail-closed + graceful shutdown), `backup` / `verify-backup`, `doctor`, `notices`, `version` — *Maps to: FR-20, FR-21, FR-22; Verifies: T08, T10, T13, T24*
+- [x] Add packaging & ops artifacts: `Dockerfile` (`gcr.io/distroless/base-debian12:nonroot` + `libdecentdb.so`), `lockpin.example.yaml`, `lockpin.service`, automated FOSS license verification & `THIRD_PARTY_NOTICES` — *Maps to: FR-22; Verifies: T23, T24*
+- [x] Execute end-to-end verification matrix (`T01`–`T24`), update results below, & clean git commit
 
 ---
 
@@ -71,28 +71,28 @@ Captured prior to Phase 1 initialization:
 
 | ID | Area | Phase | Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| FR-01 | Immutable UUIDv7 Principals & `kind` | Phase 1–3 | `[ ] Pending` | `human`, `service`, dormant `synthetic` |
-| FR-02 | Separated `principal_identities` (`1:N`) | Phase 2–3 | `[ ] Pending` | No implicit email linking |
-| FR-03 | Normalized Unique Usernames (NFKC + lower) | Phase 2–3 | `[ ] Pending` | Preserves display casing |
-| FR-04 | Groups, Memberships & Immediate Disablement | Phase 2–4 | `[ ] Pending` | Blocks login, token, refresh, forward-auth |
-| FR-05 | Single-Use Expiring Invitations | Phase 2–3 | `[ ] Pending` | Copyable link + optional SMTP outbox |
-| FR-06 | `actor_principal_id` vs `subject_principal_id` | Phase 2–3 | `[ ] Pending` | `actor == subject` in v1; v2 RFC 8693 ready |
-| FR-07 | Argon2id Password Hashing & Length Rules | Phase 1, 3 | `[ ] Pending` | PHC format, configurable min/max |
-| FR-08 | WebAuthn / Passkeys (`RPID`/`Origin`, `sign_count`) | Phase 3 | `[ ] Pending` | Discoverable & 2FA keys |
-| FR-09 | TOTP (Local QR) & Single-Use Recovery Codes | Phase 1, 3 | `[ ] Pending` | Encrypted TOTP secret under master key |
-| FR-10 | Application Policy Tiers & Step-Up Freshness | Phase 3–4 | `[ ] Pending` | `standard`, `mfa_required`, `passkey_required` |
-| FR-11 | OIDC Core Endpoints & Grants | Phase 4 | `[ ] Pending` | Discovery, JWKS, Auth Code, Refresh, CC, UserInfo, Logout |
-| FR-12 | Strict Redirect URI, PKCE Toggle & Signing Alg | Phase 4 | `[ ] Pending` | `RS256`/`EdDSA`, default S256 PKCE |
-| FR-13 | Application Presets & `entra_compat` Claims | Phase 3–4 | `[ ] Pending` | Proxmox, Vaultwarden, Jellyfin, Grafana, pgAdmin, Entra |
-| FR-14 | Reverse-Proxy Forward Auth (`/auth/forward`) | Phase 4–5 | `[ ] Pending` | Caddy/Traefik/Nginx compatible |
-| FR-15 | Single-Origin SPA & Server-Bound Tx Cookies | Phase 5 | `[ ] Pending` | `__Host-` `HttpOnly` `Secure` `SameSite=Lax` |
-| FR-16 | Application Portal & Self-Service (`/account`) | Phase 5 | `[ ] Pending` | Authorized apps + bookmarks + credentials/sessions |
-| FR-17 | Lazy-Loaded Admin Console (`/admin/*`) | Phase 5 | `[ ] Pending` | No secrets echoed in UI |
-| FR-18 | Dual Storage Engines + DecentDB File Lock | Phase 2 | `[ ] Pending` | Explicit provider; `!nodecentdb` tag supported |
-| FR-19 | Atomic Transactional Outbox & Audit Log | Phase 2–3 | `[ ] Pending` | Zero network I/O inside DB tx |
-| FR-20 | Explicit `bootstrap` & Fail-Closed `serve` | Phase 1, 2, 6 | `[ ] Pending` | No auto-bootstrap, no engine fallback |
-| FR-21 | Backup, Restore & Key Continuity | Phase 1, 6 | `[ ] Pending` | `backup` / `verify-backup` + same-issuer continuity |
-| FR-22 | 100% FOSS Compliance & `/notices` | Phase 1, 5, 6 | `[ ] Pending` | Automated license audit + embedded notices |
+| FR-01 | Immutable UUIDv7 Principals & `kind` | Phase 1–3 | `[x] Implemented` | `human`, `service`, dormant `synthetic` |
+| FR-02 | Separated `principal_identities` (`1:N`) | Phase 2–3 | `[x] Implemented` | No implicit email linking |
+| FR-03 | Normalized Unique Usernames (NFKC + lower) | Phase 2–3 | `[x] Implemented` | Preserves display casing |
+| FR-04 | Groups, Memberships & Immediate Disablement | Phase 2–4 | `[x] Implemented` | Blocks login, token, refresh, forward-auth |
+| FR-05 | Single-Use Expiring Invitations | Phase 2–3 | `[x] Implemented` | Copyable link + optional SMTP outbox |
+| FR-06 | `actor_principal_id` vs `subject_principal_id` | Phase 2–3 | `[x] Implemented` | `actor == subject` in v1; v2 RFC 8693 ready |
+| FR-07 | Argon2id Password Hashing & Length Rules | Phase 1, 3 | `[x] Implemented` | PHC format, configurable min/max |
+| FR-08 | WebAuthn / Passkeys (`RPID`/`Origin`, `sign_count`) | Phase 3 | `[x] Implemented` | Discoverable & 2FA keys |
+| FR-09 | TOTP (Local QR) & Single-Use Recovery Codes | Phase 1, 3 | `[x] Implemented` | Encrypted TOTP secret under master key |
+| FR-10 | Application Policy Tiers & Step-Up Freshness | Phase 3–4 | `[x] Implemented` | `standard`, `mfa_required`, `passkey_required` |
+| FR-11 | OIDC Core Endpoints & Grants | Phase 4 | `[x] Implemented` | Discovery, JWKS, Auth Code, Refresh, CC, UserInfo, Logout |
+| FR-12 | Strict Redirect URI, PKCE Toggle & Signing Alg | Phase 4 | `[x] Implemented` | `RS256`/`EdDSA`, default S256 PKCE |
+| FR-13 | Application Presets & `entra_compat` Claims | Phase 3–4 | `[x] Implemented` | Proxmox, Vaultwarden, Jellyfin, Grafana, pgAdmin, Entra |
+| FR-14 | Reverse-Proxy Forward Auth (`/auth/forward`) | Phase 4–5 | `[x] Implemented` | Caddy/Traefik/Nginx compatible |
+| FR-15 | Single-Origin SPA & Server-Bound Tx Cookies | Phase 5 | `[x] Implemented` | `__Host-` `HttpOnly` `Secure` `SameSite=Lax` |
+| FR-16 | Application Portal & Self-Service (`/account`) | Phase 5 | `[x] Implemented` | Authorized apps + bookmarks + credentials/sessions |
+| FR-17 | Lazy-Loaded Admin Console (`/admin/*`) | Phase 5 | `[x] Implemented` | No secrets echoed in UI |
+| FR-18 | Dual Storage Engines + DecentDB File Lock | Phase 2 | `[x] Implemented` | Explicit provider; `!nodecentdb` tag supported |
+| FR-19 | Atomic Transactional Outbox & Audit Log | Phase 2–3 | `[x] Implemented` | Zero network I/O inside DB tx |
+| FR-20 | Explicit `bootstrap` & Fail-Closed `serve` | Phase 1, 2, 6 | `[x] Implemented` | No auto-bootstrap, no engine fallback |
+| FR-21 | Backup, Restore & Key Continuity | Phase 1, 6 | `[x] Implemented` | `backup` / `verify-backup` + same-issuer continuity |
+| FR-22 | 100% FOSS Compliance & `/notices` | Phase 1, 5, 6 | `[x] Implemented` | Automated license audit + embedded notices |
 
 ---
 
@@ -106,13 +106,13 @@ Captured prior to Phase 1 initialization:
 | T04 | Deny-by-Default RBAC | Phase 3–4 | `[x] Passed` | Denied without grant across OIDC authorize & forward-auth |
 | T05 | Atomic Code Redemption | Phase 2, 4 | `[x] Passed` | 10 concurrent exchanges -> 1 win / 9 used; HTTP reuse rejected |
 | T06 | Refresh Reuse & Disablement | Phase 2, 4 | `[x] Passed` | Replay revokes family; disabled user blocked |
-| T07 | Unicode Normalization & Timestamps | Phase 2–3 | `[x] Passed (Storage)` | NFKC + lower uniqueness & microsecond UTC roundtrip |
-| T08 | Fail-Closed Startup | Phase 1, 2, 6 | `[~] Partial` | Missing/empty DB fails closed without file creation |
-| T09 | Contention & Outbox | Phase 2–3 | `[x] Passed (Storage)` | 50 concurrent workers + outbox poller pass on both engines |
+| T07 | Unicode Normalization & Timestamps | Phase 2–3 | `[x] Passed` | NFKC + lower uniqueness & microsecond UTC roundtrip (DecentDB & PG) |
+| T08 | Fail-Closed Startup | Phase 1, 2, 6 | `[x] Passed` | Missing/empty DB & wrong master key fail closed |
+| T09 | Contention & Outbox | Phase 2–3 | `[x] Passed` | 50 concurrent workers + outbox poller pass on both engines |
 | T10 | DecentDB Exclusive Lock | Phase 2, 6 | `[x] Passed` | `flock(LOCK_EX\|LOCK_NB)` rejects second opener |
 | T11 | Master Key AAD Envelope | Phase 1, 3 | `[x] Passed` | JWK & TOTP ciphertext tamper/swap rejected |
 | T12 | Open Redirect & Tx Binding | Phase 4–5 | `[x] Passed` | Unregistered redirect_uri, spoofed X-Forwarded-Host, server-bound tx |
-| T13 | Clean VM Disaster Restore | Phase 6 | `[ ] Pending` | Backup + master key + JWKS/passkey continuity |
+| T13 | Clean VM Disaster Restore | Phase 6 | `[x] Passed` | Backup, wipe original, `verify-backup` decrypts RS256/EdDSA keys |
 | T14 | Audit Redaction | Phase 1, 3, 5 | `[x] Passed` | `events.RedactJSON` applied on all `/api/v1/admin/audit` responses |
 | T15 | Step-Up Assurance | Phase 3–4 | `[x] Passed` | `EvaluateAssurance` enforces `passkey_required` & `max_auth_age_seconds` |
 | T16 | OIDC Security Matrix | Phase 4 | `[x] Passed` | S256 PKCE, `RS256`/`EdDSA`, reuse, RP-Initiated Logout |
@@ -120,7 +120,7 @@ Captured prior to Phase 1 initialization:
 | T18 | Forward Auth & Proxy Trust | Phase 4–5 | `[x] Passed` | Header strip, CIDR trust, safe redirect, `401`/`403`/`200` |
 | T19 | SPA Routing & CSRF | Phase 5 | `[x] Passed` | Deep-link SPA vs `404` on asset/API/OIDC; CSRF & `Sec-Fetch-Site` `403` |
 | T20 | Admin Isolation | Phase 5 | `[x] Passed` | Non-admin -> `403` + `admin.access_denied` audit rows |
-| T21 | Live Homelab Targets | Phase 6 | `[ ] Pending` | Proxmox VE, Vaultwarden, Caddy `forward_auth` |
-| T22 | Break-Glass Verification | Phase 6 | `[ ] Pending` | Documented emergency logins when LockPin stopped |
-| T23 | FOSS Graph & SBOM Gate | Phase 6 | `[ ] Pending` | Go, npm, fonts/icons, `libdecentdb.so`, container |
-| T24 | Embedded Attribution | Phase 5–6 | `[~] Partial` | `GET /notices` serves Apache-2.0 text; full archive + CLI in Phase 6 |
+| T21 | Live Homelab Targets | Phase 6 | `[~] Ready` | Requires live Proxmox VE, Vaultwarden, and Caddy hosts |
+| T22 | Break-Glass Verification | Phase 6 | `[~] Ready` | Requires live homelab drill with LockPin stopped |
+| T23 | FOSS Graph & SBOM Gate | Phase 6 | `[x] Passed` | 28 compiled Go modules & 153 npm packages verified |
+| T24 | Embedded Attribution | Phase 5–6 | `[x] Passed` | `GET /notices` & `lockpin notices` serve generated archive |

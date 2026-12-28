@@ -1,0 +1,28 @@
+[Unit]
+Description=LockPin OpenID Connect Identity Provider & Portal
+Documentation=https://github.com/sphildreth/lockpin
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=lockpin
+Group=lockpin
+ExecStart=/usr/local/bin/lockpin serve --config /etc/lockpin/lockpin.yaml
+Restart=on-failure
+RestartSec=5s
+
+# Hardening
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+PrivateDevices=true
+ProtectKernelTunables=true
+ProtectKernelModules=true
+ProtectControlGroups=true
+ReadWritePaths=/var/lib/lockpin
+ReadOnlyPaths=/etc/lockpin /run/secrets
+
+[Install]
+WantedBy=multi-user.target

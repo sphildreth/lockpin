@@ -1,0 +1,39 @@
+# LockPin Example Configuration
+# Secrets must be supplied via file paths (*_file) or LOCKPIN_* environment variables.
+
+issuer: "https://auth.lab.example.com"   # Must be HTTPS (except explicit --dev-insecure-localhost)
+listen_addr: "0.0.0.0:8080"
+
+trusted_proxies:
+  - "127.0.0.1/32"
+  - "10.10.0.0/24"                       # Forwarded / X-Forwarded-* ignored outside these CIDRs
+
+security:
+  master_key_file: "/run/secrets/lockpin_master.key" # Raw 32-byte or 64-char hex key (mode 0600 or 0400)
+  session_idle_timeout: "12h"
+  session_max_lifetime: "168h"
+  personas_enabled: false                # Hard v1 kill-switch; reserved for v2 non-prod Persona Mode
+  password_min_length: 12
+  argon2_memory_kib: 65536
+  argon2_iterations: 3
+  argon2_parallelism: 2
+
+storage:
+  provider: "decentdb"                   # Required: "decentdb" or "postgres" (never auto-switches)
+  decentdb:
+    path: "/var/lib/lockpin/lockpin.ddb"
+  postgres:
+    dsn_file: "/run/secrets/lockpin_pg_dsn"
+    max_open_conns: 15
+
+logging:
+  level: "info"
+  format: "json"                         # "json" or "text" via log/slog
+
+smtp:                                    # Optional; required only for outbound invite/recovery emails
+  enabled: false
+  host: ""
+  port: 587
+  from: "LockPin <auth@lab.example.com>"
+  username: ""
+  password_file: ""

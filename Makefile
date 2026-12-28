@@ -1,9 +1,17 @@
-.PHONY: build build-postgres-only test vet clean
+.PHONY: ui-build build build-postgres-only notices verify-foss test vet clean
 
-build:
+ui-build:
+	cd ui && npm run typecheck && npm run build
+
+notices:
+	chmod +x scripts/generate-notices.sh && ./scripts/generate-notices.sh
+
+verify-foss: notices
+
+build: ui-build
 	go build -o bin/lockpin ./cmd/lockpin
 
-build-postgres-only:
+build-postgres-only: ui-build
 	CGO_ENABLED=0 go build -tags nodecentdb -o bin/lockpin-postgres ./cmd/lockpin
 
 test:
