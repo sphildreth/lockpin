@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/url"
 	"strings"
 	"sync"
 	"time"
@@ -60,6 +61,8 @@ type TxPayload struct {
 	AppDisplayName      string     `json:"app_display_name,omitempty"`
 	AppIconURL          string     `json:"app_icon_url,omitempty"`
 	PasswordAuthAt      *time.Time `json:"password_auth_at,omitempty"`
+	MFAAuthAt           *time.Time `json:"mfa_auth_at,omitempty"`
+	WebAuthnAuthAt      *time.Time `json:"webauthn_auth_at,omitempty"`
 }
 
 // TxState is the safe, non-sensitive state returned to the /login SPA.
@@ -192,7 +195,26 @@ func (s *Service) InspectTransaction(ctx context.Context, rawTxRef string, activ
 		p, err := s.dir.GetPrincipal(ctx, activeSess.SubjectPrincipalID)
 		if err == nil && p.Status == storage.PrincipalStatusActive {
 			st.Username = p.Username
-			return s.evaluateNextStep(ctx, tx, payload, p, activeSess, now)
+			next, err := s.evaluateNextStep(ctx, tx, payload, p, activeSess, now)
+			if err != nil {
+				return TxState{}, err
+			}
+			// Persist the validated session principal so subsequent step-up TOTP/recovery
+			// verification can resolve the principal from the pending transaction.
+			if next.Step == StepMFA || next.Step == StepStepUpPasskey {
+				tx.AuthenticatedPrincipalID = p.ID
+				tx.CompletedAMR = mergeAMR(tx.CompletedAMR, activeSess.AMR)
+				if activeSess.LastPasswordAt != nil {
+					payload.PasswordAuthAt = activeSess.LastPasswordAt
+				}
+				if b, mErr := json.Marshal(payload); mErr == nil {
+					tx.OIDCParamsJSON = string(b)
+				}
+				if err := s.store.UpdatePendingTx(ctx, tx); err != nil {
+					return TxState{}, err
+				}
+			}
+			return next, nil
 		}
 	}
 
@@ -271,6 +293,52 @@ func (s *Service) completionRedirect(payload TxPayload, txID string) string {
 	default:
 		return "/account"
 	}
+}
+
+// buildCompletionRedirect returns the redirect URL for a completed auth flow.
+// For cross-host Forward Auth apps, it creates a single-use, 60-second handoff token
+// bound to the application so host-only cookies remain isolated per origin.
+func (s *Service) buildCompletionRedirect(ctx context.Context, tx storage.PendingAuthTransaction, payload TxPayload, p storage.Principal, amr []string, lastPwd, lastMFA, lastWebAuthn *time.Time, now time.Time) (string, error) {
+	if payload.Kind != TxKindForwardAuth || payload.ForwardURL == "" {
+		return s.completionRedirect(payload, tx.ID), nil
+	}
+	target, err := url.Parse(payload.ForwardURL)
+	if err != nil || target.Scheme == "" || target.Host == "" {
+		return s.completionRedirect(payload, tx.ID), nil
+	}
+	if strings.EqualFold(target.Scheme+"://"+target.Host, s.cfg.IssuerOrigin()) {
+		return payload.ForwardURL, nil
+	}
+	rawHandoff, handoffHash, err := crypto.GenerateToken(32)
+	if err != nil {
+		return "", err
+	}
+	handoffPayload := TxPayload{
+		Kind:           TxKindForwardAuth,
+		ForwardURL:     payload.ForwardURL,
+		AppDisplayName: payload.AppDisplayName,
+		AppIconURL:     payload.AppIconURL,
+		PasswordAuthAt: lastPwd,
+		MFAAuthAt:      lastMFA,
+		WebAuthnAuthAt: lastWebAuthn,
+	}
+	rawParams, _ := json.Marshal(handoffPayload)
+	handoffTx := storage.PendingAuthTransaction{
+		ID:                       crypto.NewUUIDv7(),
+		TxRefSHA256:              handoffHash,
+		ApplicationID:            tx.ApplicationID,
+		OIDCParamsJSON:           string(rawParams),
+		AuthenticatedPrincipalID: p.ID,
+		CompletedAMR:             amr,
+		ExpiresAt:                now.Add(60 * time.Second),
+	}
+	if err := s.store.CreatePendingTx(ctx, handoffTx); err != nil {
+		return "", err
+	}
+	q := target.Query()
+	q.Set("__lockpin_fa", rawHandoff)
+	target.RawQuery = q.Encode()
+	return target.String(), nil
 }
 
 func (s *Service) mfaMethodsFor(ctx context.Context, principalID string) []string {
@@ -561,7 +629,14 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		if err := s.store.UpdateSessionActivity(ctx, *activeSess); err != nil {
 			return AuthResult{}, err
 		}
-		_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+		// Keep OIDC transactions pending until HandleAuthorizeResume consumes them.
+		if payload.Kind != TxKindOIDC {
+			_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+		}
+		redirectTo, err := s.buildCompletionRedirect(ctx, tx, payload, p, activeSess.AMR, activeSess.LastPasswordAt, activeSess.LastMFAAt, activeSess.LastWebAuthnAt, now)
+		if err != nil {
+			return AuthResult{}, err
+		}
 		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.webauthn_step_up",
 			ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, ApplicationID: tx.ApplicationID,
@@ -575,7 +650,7 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 				AppDisplayName: payload.AppDisplayName,
 				AppIconURL:     payload.AppIconURL,
 				Username:       p.Username,
-				RedirectTo:     s.completionRedirect(payload, tx.ID),
+				RedirectTo:     redirectTo,
 			},
 			Session:   *activeSess,
 			Principal: p,
@@ -651,7 +726,14 @@ func (s *Service) completeAuth(ctx context.Context, tx storage.PendingAuthTransa
 	if err != nil {
 		return AuthResult{}, err
 	}
-	_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+	// Keep OIDC transactions pending until HandleAuthorizeResume consumes them.
+	if payload.Kind != TxKindOIDC {
+		_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+	}
+	redirectTo, err := s.buildCompletionRedirect(ctx, tx, payload, p, amr, lastPwd, lastMFA, lastWebAuthn, now)
+	if err != nil {
+		return AuthResult{}, err
+	}
 	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.login_succeeded",
 		ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, ApplicationID: tx.ApplicationID,
@@ -665,7 +747,7 @@ func (s *Service) completeAuth(ctx context.Context, tx storage.PendingAuthTransa
 			AppDisplayName: payload.AppDisplayName,
 			AppIconURL:     payload.AppIconURL,
 			Username:       p.Username,
-			RedirectTo:     s.completionRedirect(payload, tx.ID),
+			RedirectTo:     redirectTo,
 		},
 		SessionTokenRaw: rawSess,
 		Session:         sess,

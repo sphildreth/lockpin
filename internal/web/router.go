@@ -184,6 +184,8 @@ func (s *Server) Handler() http.Handler {
 			acc.Delete("/sessions/{id}", s.handleAccountRevokeSession)
 			acc.With(credRL.middleware(s, "account_password")).Post("/password", s.handleAccountPassword)
 			acc.With(credRL.middleware(s, "account_reauth")).Post("/reauth", s.handleAccountReauth)
+			acc.With(generalRL.middleware(s, "account_reauth_webauthn")).Post("/reauth/webauthn/begin", s.handleAccountReauthWebAuthnBegin)
+			acc.With(credRL.middleware(s, "account_reauth_webauthn")).Post("/reauth/webauthn/finish", s.handleAccountReauthWebAuthnFinish)
 			acc.Post("/totp/begin", s.handleAccountTOTPBegin)
 			acc.Post("/totp/confirm", s.handleAccountTOTPConfirm)
 			acc.Post("/recovery-codes/regenerate", s.handleAccountRegenerateRecoveryCodes)

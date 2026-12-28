@@ -53,6 +53,10 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		}
 	})
 
+	t.Run("DeleteApplicationCleanupParity", func(t *testing.T) {
+		runDeleteAppParity(t, newStore)
+	})
+
 	t.Run("PrincipalUnicodeAndTimestamps_T01_T07", func(t *testing.T) {
 		ctx := context.Background()
 		s := bootstrapStore(t, newStore)
@@ -666,4 +670,64 @@ func mustCreateOIDCApp(t *testing.T, s storage.Provider, slug, clientID string, 
 		t.Fatalf("mustCreateOIDCApp(%s): %v", slug, err)
 	}
 	return created, client
+}
+
+func runDeleteAppParity(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	app, _ := mustCreateOIDCApp(t, s, "del-parity", "del-parity-client", now)
+	pid := crypto.NewUUIDv7()
+	p, err := s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+		Principal: storage.Principal{
+			ID: pid, Kind: storage.PrincipalKindHuman,
+			Username: "deluser", DisplayName: "Del User", Status: storage.PrincipalStatusActive,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		Identity: storage.PrincipalIdentity{
+			ID: crypto.NewUUIDv7(), PrincipalID: pid, Provider: "local",
+			ExternalSubject: pid, LinkedAt: now,
+		},
+		ActorID:  pid,
+		ClientIP: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertApplicationGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: app.ID, PrincipalID: p.ID, AppRoles: []string{"user"},
+	}, p.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	_, txHash, _ := crypto.GenerateToken(32)
+	if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+		ID: crypto.NewUUIDv7(), TxRefSHA256: txHash, ApplicationID: app.ID,
+		OIDCParamsJSON: "{}", ExpiresAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, codeHash, _ := crypto.GenerateToken(32)
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: codeHash, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			RedirectURI: "https://rp.example.com/callback", Scopes: []string{"openid"},
+			AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteApplication(ctx, app.ID, p.ID, "127.0.0.1"); err != nil {
+		t.Fatalf("DeleteApplication failed: %v", err)
+	}
+	if _, err := s.GetApplicationByID(ctx, app.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteApplication, got %v", err)
+	}
+	if grants, err := s.ListApplicationGrants(ctx, app.ID); err != nil || len(grants) != 0 {
+		t.Fatalf("expected grants cleaned up after DeleteApplication, got %v err=%v", grants, err)
+	}
+	if _, err := s.GetPendingTxByRefHash(ctx, txHash, now); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected pending tx cleaned up after DeleteApplication, got %v", err)
+	}
 }

@@ -1,0 +1,87 @@
+# SPDX-License-Identifier: Apache-2.0
+name: CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+
+permissions:
+  contents: read
+
+env:
+  DECENTDB_VERSION: v3.2.0
+
+jobs:
+  prechecks:
+    name: Prechecks (FOSS, vet, UI, DecentDB & PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:18-alpine
+        env:
+          POSTGRES_PASSWORD: lockpin
+          POSTGRES_DB: lockpin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Check out lockpin
+        uses: actions/checkout@v4
+        with:
+          path: lockpin
+
+      - name: Check out decentdb (sibling Go replace path)
+        uses: actions/checkout@v4
+        with:
+          repository: sphildreth/decentdb
+          ref: ${{ env.DECENTDB_VERSION }}
+          path: decentdb
+
+      - name: Download DecentDB native library (Linux x64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p decentdb/target/release /tmp/decentdb-dl
+          gh release download "${DECENTDB_VERSION}" \
+            --repo sphildreth/decentdb \
+            --pattern "decentdb-${DECENTDB_VERSION}-Linux-x64.tar.gz" \
+            --dir /tmp/decentdb-dl
+          tar -xzf "/tmp/decentdb-dl/decentdb-${DECENTDB_VERSION}-Linux-x64.tar.gz" -C /tmp/decentdb-dl
+          find /tmp/decentdb-dl -name "libdecentdb.so" -exec cp {} decentdb/target/release/libdecentdb.so \;
+          test -f decentdb/target/release/libdecentdb.so
+          rm -rf /tmp/decentdb-dl
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: lockpin/go.mod
+          cache-dependency-path: lockpin/go.sum
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: lockpin/ui/package-lock.json
+
+      - name: Install UI dependencies
+        working-directory: lockpin
+        run: npm --prefix ui ci
+
+      - name: Run full prechecks (including PostgreSQL 18 contract tests)
+        working-directory: lockpin
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/decentdb/target/release
+          LOCKPIN_TEST_POSTGRES_DSN: postgres://postgres:lockpin@127.0.0.1:5432/lockpin?sslmode=disable
+        run: ./scripts/do-prechecks.py --postgres
+
+      - name: Verify embedded SPA dist is up to date
+        working-directory: lockpin
+        run: git diff --exit-code -- internal/web/dist

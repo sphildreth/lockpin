@@ -135,16 +135,6 @@ func (s *Store) VerifyInitialized(ctx context.Context) error {
 }
 
 func (s *Store) Bootstrap(ctx context.Context, keys []storage.SigningKey, adminInvite storage.Invitation) error {
-	ver, err := s.SchemaVersion(ctx)
-	if err != nil {
-		return err
-	}
-	if ver > 0 {
-		var keyCount int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM signing_keys`).Scan(&keyCount); err == nil && keyCount > 0 {
-			return storage.ErrAlreadyInitialized
-		}
-	}
 	if err := s.Migrate(ctx); err != nil {
 		return err
 	}
@@ -154,6 +144,18 @@ func (s *Store) Bootstrap(ctx context.Context, keys []storage.SigningKey, adminI
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Serialize concurrent bootstrap attempts across replicas at the DB level.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('lockpin_bootstrap'))`); err != nil {
+		return fmt.Errorf("acquire bootstrap lock: %w", err)
+	}
+	var keyCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM signing_keys`).Scan(&keyCount); err != nil {
+		return err
+	}
+	if keyCount > 0 {
+		return storage.ErrAlreadyInitialized
+	}
 
 	for _, k := range keys {
 		created := k.CreatedAt.UTC().Truncate(time.Microsecond)
@@ -1067,63 +1069,19 @@ func (s *Store) CheckPrincipalApplicationAccess(ctx context.Context, principalID
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	if p.Status != storage.PrincipalStatusActive {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_disabled"}, nil
-	}
 	app, err := s.GetApplicationByID(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
-	}
-	if !app.Enabled {
-		return storage.AccessCheckResult{Allowed: false, Reason: "application_disabled"}, nil
-	}
-	if !containsStr(app.AllowedPrincipalKinds, p.Kind) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_kind_denied"}, nil
-	}
-	if authSource != "" && !containsStr(app.AllowedAuthSources, authSource) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "auth_source_denied"}, nil
 	}
 	groups, err := s.ListPrincipalGroups(ctx, principalID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	groupIDs := make(map[string]struct{}, len(groups))
-	groupSlugs := make([]string, 0, len(groups))
-	for _, g := range groups {
-		groupIDs[g.ID] = struct{}{}
-		groupSlugs = append(groupSlugs, g.Slug)
-	}
 	grants, err := s.ListApplicationGrants(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	allowed := false
-	roleSet := make(map[string]struct{})
-	for _, gr := range grants {
-		matched := false
-		if gr.PrincipalID != "" && gr.PrincipalID == principalID {
-			matched = true
-		}
-		if gr.GroupID != "" {
-			if _, ok := groupIDs[gr.GroupID]; ok {
-				matched = true
-			}
-		}
-		if matched {
-			allowed = true
-			for _, r := range gr.AppRoles {
-				roleSet[r] = struct{}{}
-			}
-		}
-	}
-	if !allowed {
-		return storage.AccessCheckResult{Allowed: false, Reason: "no_matching_grant", Groups: groupSlugs}, nil
-	}
-	roles := make([]string, 0, len(roleSet))
-	for r := range roleSet {
-		roles = append(roles, r)
-	}
-	return storage.AccessCheckResult{Allowed: true, AppRoles: roles, Groups: groupSlugs}, nil
+	return storage.EvaluatePrincipalAccess(p, app, authSource, groups, grants), nil
 }
 
 func (s *Store) ListAuthorizedApplications(ctx context.Context, principalID, authSource string) ([]storage.Application, error) {

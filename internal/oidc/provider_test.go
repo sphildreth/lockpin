@@ -550,3 +550,40 @@ func TestOIDCHardening_UserInfoPromptRefreshClientCredsAndSignJWT(t *testing.T) 
 		t.Fatal("expected SignJWT to error on unavailable algorithm instead of falling back")
 	}
 }
+
+func TestKeyManagerMultiReplicaRotation(t *testing.T) {
+	te := newTestEnv(t)
+	ctx := context.Background()
+
+	// Replica B shares the same underlying store and starts with pre-rotation keys.
+	kmB := NewKeyManager(te.store, te.keys.envelope, te.keys.issuer)
+	if err := kmB.VerifyStartup(ctx); err != nil {
+		t.Fatal(err)
+	}
+	// Backdate replica B's lastReload so cache-miss refresh triggers immediately.
+	kmB.mu.Lock()
+	kmB.lastReload = time.Now().UTC().Add(-10 * time.Second)
+	kmB.mu.Unlock()
+
+	// Replica A rotates RS256 and signs a token with the brand-new kid.
+	if _, err := te.keys.RotateKey(ctx, string(lockcrypto.AlgRS256), time.Hour, te.user.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	tok, err := te.keys.SignJWT(string(lockcrypto.AlgRS256), map[string]any{
+		"iss": te.keys.issuer,
+		"sub": te.user.ID,
+		"exp": time.Now().UTC().Add(time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Replica B must auto-reload on unknown kid and verify the newly signed token.
+	claims, err := kmB.VerifyJWT(tok)
+	if err != nil {
+		t.Fatalf("expected replica B to auto-reload rotated key and verify token, got err=%v", err)
+	}
+	if claims["sub"] != te.user.ID {
+		t.Fatalf("unexpected claims: %+v", claims)
+	}
+}

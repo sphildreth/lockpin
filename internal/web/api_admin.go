@@ -731,17 +731,6 @@ func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 			Outcome: clean.Outcome, ReasonCode: clean.ReasonCode, MetadataJSON: clean.MetadataJSON,
 		})
 	}
-	if search != "" {
-		if offset >= len(out) {
-			out = []dto{}
-		} else {
-			end := offset + limit
-			if end > len(out) {
-				end = len(out)
-			}
-			out = out[offset:end]
-		}
-	}
 	writeJSON(w, http.StatusOK, out)
 }
 

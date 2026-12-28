@@ -25,6 +25,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/methods"
+	"github.com/sphildreth/lockpin/internal/oidc"
 	"github.com/sphildreth/lockpin/internal/storage"
 	"github.com/sphildreth/lockpin/internal/storage/decentdb"
 )
@@ -1012,10 +1013,23 @@ func TestAdminAuditSortAndFilter(t *testing.T) {
 		t.Fatalf("unexpected filtered audit rows: %+v", denied)
 	}
 
-	// Free-text search q=bad_password matches reason_code.
+	// Free-text search q=bad_password matches reason_code and paginates accurately without double slicing.
+	_ = doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "bob", "password": "wrong password 2",
+	})
 	w = doReq(http.MethodGet, "/api/v1/admin/audit?q=bad_password", nil, adminCookie)
 	if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), "auth.password_failed") {
 		t.Fatalf("expected search match for bad_password, got %d %s", w.Code, w.Body.String())
+	}
+	wPage2 := doReq(http.MethodGet, "/api/v1/admin/audit?q=bad_password&limit=1&offset=1", nil, adminCookie)
+	var page2 []struct {
+		EventType string `json:"event_type"`
+	}
+	if err := json.Unmarshal(wPage2.Body.Bytes(), &page2); err != nil {
+		t.Fatal(err)
+	}
+	if len(page2) != 1 || page2[0].EventType != "auth.password_failed" {
+		t.Fatalf("expected 1 row on page 2 of bad_password search (no double pagination), got %d %s", len(page2), wPage2.Body.String())
 	}
 
 	// Sorting by event_type asc vs desc reverses order and invalid sort_by falls back safely.
@@ -1608,6 +1622,92 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 		t.Fatalf("expected 200 admin overview after UV=0 passkey upgrade, got %d %s", wAdmOK.Code, wAdmOK.Body.String())
 	}
 
+	// Cross-host Forward Auth handoff test (auth.lab.example.com -> dashboard.lab.example.com).
+	faApp, err := acc.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "dash", DisplayName: "Dashboard", Mode: storage.AppModeForwardAuth,
+		LaunchURL: "https://dashboard.lab.example.com/", ShowInPortal: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = acc.UpsertGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: faApp.Application.ID, PrincipalID: sess.SubjectPrincipalID,
+	}, sess.SubjectPrincipalID, "127.0.0.1")
+
+	faReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=dash", nil)
+	faReq.Header.Set("Accept", "text/html")
+	faW := httptest.NewRecorder()
+	h.ServeHTTP(faW, faReq)
+	if faW.Code != http.StatusFound || !strings.Contains(faW.Header().Get("Location"), "/login?tx=") {
+		t.Fatalf("expected redirect to /login?tx=, got %d %q", faW.Code, faW.Header().Get("Location"))
+	}
+	var faTxCookie *http.Cookie
+	for _, c := range faW.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_tx") {
+			faTxCookie = c
+		}
+	}
+	if faTxCookie == nil {
+		t.Fatal("expected tx cookie from /auth/forward")
+	}
+
+	// Complete login on auth host -> RedirectTo must carry single-use __lockpin_fa handoff token.
+	loginFA := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "alice", "password": "alice secret password",
+	}, faTxCookie)
+	if loginFA.Code != http.StatusOK {
+		t.Fatalf("forward auth password step failed: %d %s", loginFA.Code, loginFA.Body.String())
+	}
+	var faState struct {
+		Step       string `json:"step"`
+		RedirectTo string `json:"redirect_to"`
+	}
+	_ = json.Unmarshal(loginFA.Body.Bytes(), &faState)
+	if faState.Step == login.StepMFA {
+		tc, _ := totpCodeForNow(begResp.Secret)
+		totpFA := doReq(http.MethodPost, "/api/v1/auth/totp", map[string]string{"code": tc}, faTxCookie)
+		if totpFA.Code != http.StatusOK {
+			t.Fatalf("forward auth totp step failed: %d %s", totpFA.Code, totpFA.Body.String())
+		}
+		_ = json.Unmarshal(totpFA.Body.Bytes(), &faState)
+	}
+	if faState.Step != login.StepComplete || !strings.Contains(faState.RedirectTo, "__lockpin_fa=") {
+		t.Fatalf("expected cross-host __lockpin_fa handoff redirect, got %+v", faState)
+	}
+
+	// Exchange handoff token on app host -> sets host-only session cookie & redirects cleanly without token.
+	exchReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=dash", nil)
+	exchReq.Header.Set("Accept", "text/html")
+	exchReq.URL.RawQuery = "app=dash&__lockpin_fa=" + strings.SplitN(faState.RedirectTo, "__lockpin_fa=", 2)[1]
+	exchW := httptest.NewRecorder()
+	h.ServeHTTP(exchW, exchReq)
+	if exchW.Code != http.StatusFound || strings.Contains(exchW.Header().Get("Location"), "__lockpin_fa=") {
+		t.Fatalf("expected clean redirect after handoff exchange, got %d %q", exchW.Code, exchW.Header().Get("Location"))
+	}
+	var appHostSess *http.Cookie
+	for _, c := range exchW.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			appHostSess = c
+		}
+	}
+	if appHostSess == nil {
+		t.Fatal("expected host-only session cookie minted on app host")
+	}
+	// Replay of handoff token must fail closed (401).
+	replayW := httptest.NewRecorder()
+	h.ServeHTTP(replayW, exchReq)
+	if replayW.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 on replayed __lockpin_fa handoff token, got %d", replayW.Code)
+	}
+	// Subsequent request with app-host cookie returns 200 with identity headers.
+	okReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=dash", nil)
+	okReq.AddCookie(appHostSess)
+	okW := httptest.NewRecorder()
+	h.ServeHTTP(okW, okReq)
+	if okW.Code != http.StatusOK || okW.Header().Get("X-LockPin-User") != "alice" {
+		t.Fatalf("expected 200 X-LockPin-User: alice, got %d user=%q", okW.Code, okW.Header().Get("X-LockPin-User"))
+	}
+
 	// Failed /account/reauth attempts must trigger lockout (429) and audit account.reauth_failed.
 	var gotLockout bool
 	for i := 0; i < 6; i++ {
@@ -1630,4 +1730,160 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 
 func totpCodeForNow(secret string) (string, error) {
 	return totp.GenerateCode(secret, time.Now().UTC())
+}
+
+type testOIDCAdapter struct {
+	*oidc.Provider
+	keys *oidc.KeyManager
+}
+
+func (a testOIDCAdapter) RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error) {
+	return a.keys.RotateKey(ctx, alg, verifyGrace, actorID, clientIP)
+}
+
+func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "oidc_int.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	mk := make([]byte, crypto.MasterKeySize)
+	_, _ = rand.Read(mk)
+	env, _ := crypto.NewEnvelope(mk)
+	kp, _ := crypto.GenerateSigningKey(crypto.AlgRS256)
+	ct, err := env.EncryptJWK(kp.KID, string(kp.Alg), kp.PrivateKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := s.Bootstrap(ctx, []storage.SigningKey{{
+		KID: kp.KID, Alg: string(kp.Alg), Status: storage.KeyStatusActive,
+		PublicJWKJSON: kp.PublicJWKJSON, PrivateKeyCiphertext: ct, CreatedAt: now,
+	}}, storage.Invitation{}); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg := &config.Config{
+		Issuer: "https://auth.lab.example.com",
+		Security: config.SecurityConfig{
+			MasterKey:          strings.Repeat("ab", 32),
+			SessionIdleTimeout: config.Duration(12 * time.Hour),
+			SessionMaxLifetime: config.Duration(168 * time.Hour),
+			PasswordMinLength:  12,
+			Argon2MemoryKiB:    19456,
+			Argon2Iterations:   2,
+			Argon2Parallelism:  1,
+		},
+		Storage: config.StorageConfig{
+			Provider: config.ProviderDecentDB,
+			DecentDB: config.DecentDBConfig{Path: "/tmp/test.ddb"},
+		},
+		Logging: config.LoggingConfig{Level: "info", Format: "json"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	fastArgon := crypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1}
+	dir := directory.NewService(s, directory.Options{ArgonParams: fastArgon, MinPasswordLen: 12, Issuer: cfg.Issuer, Envelope: env})
+	acc := access.NewService(s, cfg.Issuer, fastArgon)
+	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
+	totpSvc := methods.NewTOTPService(s, env, "LockPin")
+	loginSvc := login.NewService(s, dir, acc, pw, totpSvc, nil, cfg)
+	km := oidc.NewKeyManager(s, env, cfg.Issuer)
+	if err := km.Reload(ctx, now); err != nil {
+		t.Fatal(err)
+	}
+	prov := oidc.NewProvider(cfg, s, acc, loginSvc, km, oidc.SessionResolver{
+		SessionCookieName: SessionCookieName(true),
+		TxCookieName:      TxCookieName(true),
+		ClientIPFunc:      func(r *http.Request) string { return ClientIP(r, cfg) },
+	})
+	h := NewServer(ServerDeps{
+		Config: cfg, Store: s, Directory: dir, Access: acc, Login: loginSvc,
+		Passwords: pw, TOTP: totpSvc, OIDC: testOIDCAdapter{Provider: prov, keys: km},
+	}).Handler()
+
+	u, err := dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "carol", DisplayName: "Carol",
+		Email: "carol@example.com", Password: "carol secret password",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := acc.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "rp", DisplayName: "RP", Mode: storage.AppModeOIDC,
+		SigningAlg: "RS256", RedirectURIs: []string{"https://rp.example.com/cb"},
+		RequirePKCE: func() *bool { b := false; return &b }(),
+		Enabled:     true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = acc.UpsertGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: app.Application.ID, PrincipalID: u.ID,
+	}, u.ID, "127.0.0.1")
+
+	// 1. Fresh unauthenticated /oidc/authorize -> 302 /login?tx=... with tx cookie.
+	authReq := httptest.NewRequest(http.MethodGet, "/oidc/authorize?client_id=rp&response_type=code&scope=openid&redirect_uri=https%3A%2F%2Frp.example.com%2Fcb&state=xyz", nil)
+	authW := httptest.NewRecorder()
+	h.ServeHTTP(authW, authReq)
+	if authW.Code != http.StatusFound || !strings.HasPrefix(authW.Header().Get("Location"), "/login?tx=") {
+		t.Fatalf("expected 302 to /login?tx=, got %d %q", authW.Code, authW.Header().Get("Location"))
+	}
+	var txCookie *http.Cookie
+	for _, c := range authW.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_tx") {
+			txCookie = c
+		}
+	}
+
+	// 2. Complete interactive password login with that tx cookie.
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+	body, _ := json.Marshal(map[string]string{"username": "carol", "password": "carol secret password"})
+	pwReq := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", bytes.NewReader(body))
+	pwReq.Header.Set("Content-Type", "application/json")
+	pwReq.Header.Set("X-LockPin-CSRF", csrfTok)
+	pwReq.AddCookie(csrfCookie)
+	pwReq.AddCookie(txCookie)
+	pwW := httptest.NewRecorder()
+	h.ServeHTTP(pwW, pwReq)
+	if pwW.Code != http.StatusOK {
+		t.Fatalf("interactive login failed: %d %s", pwW.Code, pwW.Body.String())
+	}
+	var loginState struct {
+		Step       string `json:"step"`
+		RedirectTo string `json:"redirect_to"`
+	}
+	_ = json.Unmarshal(pwW.Body.Bytes(), &loginState)
+	if loginState.Step != login.StepComplete || !strings.HasPrefix(loginState.RedirectTo, "/oidc/authorize/resume?tx=") {
+		t.Fatalf("unexpected interactive login state: %+v", loginState)
+	}
+	var sessCookie *http.Cookie
+	for _, c := range pwW.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			sessCookie = c
+		}
+	}
+
+	// 3. /oidc/authorize/resume MUST still find the unconsumed tx and redirect with ?code=...
+	resReq := httptest.NewRequest(http.MethodGet, loginState.RedirectTo, nil)
+	resReq.AddCookie(txCookie)
+	resReq.AddCookie(sessCookie)
+	resW := httptest.NewRecorder()
+	h.ServeHTTP(resW, resReq)
+	if resW.Code != http.StatusFound || !strings.Contains(resW.Header().Get("Location"), "code=") {
+		t.Fatalf("expected 302 with code= from resume, got %d %q %s", resW.Code, resW.Header().Get("Location"), resW.Body.String())
+	}
+
+	// 4. Replaying /oidc/authorize/resume MUST fail closed (400) because resume consumed the tx.
+	replayW := httptest.NewRecorder()
+	h.ServeHTTP(replayW, resReq)
+	if replayW.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on replayed /oidc/authorize/resume, got %d %s", replayW.Code, replayW.Body.String())
+	}
 }

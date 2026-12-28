@@ -276,8 +276,7 @@ func (s *Store) Backup(_ context.Context, destPath string) error {
 		}
 		_ = direct.Close()
 	} else {
-		// Fallback to direct file copy when no WAL changes remain.
-		backupErr = copyFile(s.path, destPath)
+		backupErr = fmt.Errorf("open decentdb for consistent backup: %w", err)
 	}
 
 	reopen, reopenErr := sql.Open("decentdb", s.path)
@@ -1199,8 +1198,17 @@ func (s *Store) DeleteApplication(ctx context.Context, id, actorID, clientIP str
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, _ = tx.ExecContext(ctx, `DELETE FROM oidc_clients WHERE application_id=$1`, id)
-	_, _ = tx.ExecContext(ctx, `DELETE FROM application_grants WHERE application_id=$1`, id)
+	for _, q := range []string{
+		`DELETE FROM oidc_auth_codes WHERE application_id=$1`,
+		`DELETE FROM oidc_grants WHERE application_id=$1`,
+		`DELETE FROM pending_auth_transactions WHERE application_id=$1`,
+		`DELETE FROM oidc_clients WHERE application_id=$1`,
+		`DELETE FROM application_grants WHERE application_id=$1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+			return err
+		}
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM applications WHERE id=$1`, id)
 	if err != nil {
 		return err
@@ -1315,63 +1323,19 @@ func (s *Store) checkAccessLocked(ctx context.Context, principalID, applicationI
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	if p.Status != storage.PrincipalStatusActive {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_disabled"}, nil
-	}
 	app, err := s.getApplicationByIDLocked(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
-	}
-	if !app.Enabled {
-		return storage.AccessCheckResult{Allowed: false, Reason: "application_disabled"}, nil
-	}
-	if !containsStr(app.AllowedPrincipalKinds, p.Kind) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_kind_denied"}, nil
-	}
-	if authSource != "" && !containsStr(app.AllowedAuthSources, authSource) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "auth_source_denied"}, nil
 	}
 	groups, err := s.listPrincipalGroupsLocked(ctx, principalID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	groupIDs := make(map[string]struct{}, len(groups))
-	groupSlugs := make([]string, 0, len(groups))
-	for _, g := range groups {
-		groupIDs[g.ID] = struct{}{}
-		groupSlugs = append(groupSlugs, g.Slug)
-	}
 	grants, err := s.listApplicationGrantsLocked(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	allowed := false
-	roleSet := make(map[string]struct{})
-	for _, gr := range grants {
-		matched := false
-		if gr.PrincipalID != "" && gr.PrincipalID == principalID {
-			matched = true
-		}
-		if gr.GroupID != "" {
-			if _, ok := groupIDs[gr.GroupID]; ok {
-				matched = true
-			}
-		}
-		if matched {
-			allowed = true
-			for _, r := range gr.AppRoles {
-				roleSet[r] = struct{}{}
-			}
-		}
-	}
-	if !allowed {
-		return storage.AccessCheckResult{Allowed: false, Reason: "no_matching_grant", Groups: groupSlugs}, nil
-	}
-	roles := make([]string, 0, len(roleSet))
-	for r := range roleSet {
-		roles = append(roles, r)
-	}
-	return storage.AccessCheckResult{Allowed: true, AppRoles: roles, Groups: groupSlugs}, nil
+	return storage.EvaluatePrincipalAccess(p, app, authSource, groups, grants), nil
 }
 
 func (s *Store) ListAuthorizedApplications(ctx context.Context, principalID, authSource string) ([]storage.Application, error) {

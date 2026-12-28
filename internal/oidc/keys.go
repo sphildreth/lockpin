@@ -41,10 +41,11 @@ type KeyManager struct {
 	envelope *lockcrypto.Envelope
 	issuer   string
 
-	mu     sync.RWMutex
-	active map[string]*loadedKey // alg -> active key
-	verify map[string]*loadedKey // kid -> active or verify_only key
-	pubSet []json.RawMessage
+	mu         sync.RWMutex
+	active     map[string]*loadedKey // alg -> active key
+	verify     map[string]*loadedKey // kid -> active or verify_only key
+	pubSet     []json.RawMessage
+	lastReload time.Time
 }
 
 // NewKeyManager constructs a KeyManager.
@@ -110,6 +111,7 @@ func (m *KeyManager) Reload(ctx context.Context, now time.Time) error {
 	m.active = active
 	m.verify = verify
 	m.pubSet = pubSet
+	m.lastReload = now
 	m.mu.Unlock()
 	return nil
 }
@@ -138,7 +140,14 @@ func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) 
 	}
 	m.mu.RLock()
 	lk := m.active[alg]
+	stale := m.lastReload.IsZero() || time.Since(m.lastReload) >= 30*time.Second
 	m.mu.RUnlock()
+	if lk == nil || stale {
+		_ = m.Reload(context.Background(), time.Now().UTC())
+		m.mu.RLock()
+		lk = m.active[alg]
+		m.mu.RUnlock()
+	}
 	if lk == nil || lk.signer == nil {
 		return "", fmt.Errorf("no active signing key for algorithm %q", alg)
 	}
@@ -175,7 +184,14 @@ func (m *KeyManager) VerifyJWT(tokenStr string) (map[string]any, error) {
 
 	m.mu.RLock()
 	lk := m.verify[kid]
+	canReload := m.lastReload.IsZero() || time.Since(m.lastReload) >= 2*time.Second
 	m.mu.RUnlock()
+	if lk == nil && canReload {
+		_ = m.Reload(context.Background(), time.Now().UTC())
+		m.mu.RLock()
+		lk = m.verify[kid]
+		m.mu.RUnlock()
+	}
 	if lk == nil {
 		return nil, fmt.Errorf("unknown signing key kid %q", kid)
 	}

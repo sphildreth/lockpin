@@ -198,3 +198,66 @@ func TestSessionSlidingIdleAndMaxLifetime(t *testing.T) {
 		t.Fatal("expected session to expire after session_max_lifetime")
 	}
 }
+
+func TestInspectTxStepUpPersistsPrincipalForTOTP(t *testing.T) {
+	ctx := context.Background()
+	svc, _, dir, acc, totpSvc := setupLogin(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	u, err := dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "stepup", DisplayName: "Step Up",
+		Password: "correct horse battery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	setup, err := totpSvc.BeginEnrollment("stepup")
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, _ := totp.GenerateCode(setup.Secret, now)
+	if _, err := totpSvc.ConfirmEnrollment(ctx, u.ID, setup.Secret, c, u.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	app, err := acc.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "mfa-app", DisplayName: "MFA App", Mode: storage.AppModeOIDC,
+		AssurancePolicy: storage.AssuranceMFARequired,
+		RedirectURIs:    []string{"https://mfa.example.com/cb"},
+		Enabled:         true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := acc.UpsertGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: app.Application.ID, PrincipalID: u.ID,
+	}, u.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+
+	// Password-only active session enters an OIDC tx requiring MFA.
+	_, sess, err := svc.CreateSession(ctx, u.ID, "local", []string{"pwd"}, &now, nil, nil, "127.0.0.1", "ua", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	txRef, _, err := svc.StartTransaction(ctx, app.Application.ID, TxPayload{Kind: TxKindOIDC}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.InspectTransaction(ctx, txRef, &sess, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Step != StepMFA {
+		t.Fatalf("expected StepMFA, got %+v", st)
+	}
+
+	// VerifyTOTP must succeed using the principal persisted by InspectTransaction.
+	code, _ := totp.GenerateCode(setup.Secret, now)
+	res, err := svc.VerifyTOTP(ctx, txRef, code, "127.0.0.1", "ua", now)
+	if err != nil {
+		t.Fatalf("expected step-up VerifyTOTP to succeed, got %v", err)
+	}
+	if res.State.Step != StepComplete {
+		t.Fatalf("expected StepComplete after step-up TOTP, got %+v", res.State)
+	}
+}

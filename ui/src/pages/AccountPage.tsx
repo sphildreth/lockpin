@@ -120,6 +120,56 @@ export function AccountPage() {
   const [reauthTOTP, setReauthTOTP] = useState('');
   const [reauthError, setReauthError] = useState('');
 
+  async function onPasskeyReauth() {
+    setReauthError('');
+    try {
+      const begin = await apiRequest<{ publicKey: Record<string, unknown> }>(
+        '/api/v1/account/reauth/webauthn/begin',
+        { method: 'POST' },
+      );
+      const pk = begin.publicKey as unknown as {
+        challenge: string;
+        allowCredentials?: Array<{ id: string; type: PublicKeyCredentialType }>;
+      };
+      const assertion = (await navigator.credentials.get({
+        publicKey: {
+          ...pk,
+          challenge: base64urlToBytes(pk.challenge),
+          allowCredentials: pk.allowCredentials?.map((c) => ({
+            ...c,
+            id: base64urlToBytes(c.id),
+          })),
+        },
+      })) as PublicKeyCredential | null;
+      if (!assertion) return;
+      const resp = assertion.response as AuthenticatorAssertionResponse;
+      await apiRequest('/api/v1/account/reauth/webauthn/finish', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: assertion.id,
+          rawId: bytesToBase64url(assertion.rawId),
+          type: assertion.type,
+          authenticatorAttachment: assertion.authenticatorAttachment || undefined,
+          clientExtensionResults:
+            typeof assertion.getClientExtensionResults === 'function'
+              ? assertion.getClientExtensionResults()
+              : {},
+          response: {
+            authenticatorData: bytesToBase64url(resp.authenticatorData),
+            clientDataJSON: bytesToBase64url(resp.clientDataJSON),
+            signature: bytesToBase64url(resp.signature),
+            userHandle: resp.userHandle ? bytesToBase64url(resp.userHandle) : undefined,
+          },
+        }),
+      });
+      setReauthOpen(false);
+      setError('');
+      setMessage('Re-authenticated with passkey. You may now retry your security action.');
+    } catch (err) {
+      setReauthError(err instanceof Error ? err.message : 'Passkey verification failed');
+    }
+  }
+
   async function onSubmitReauth(e: React.FormEvent) {
     e.preventDefault();
     setReauthError('');
@@ -357,7 +407,14 @@ export function AccountPage() {
                       onChange={(e) => setReauthTOTP(e.currentTarget.value)}
                     />
                   )}
-                  <Button type="submit">Verify</Button>
+                  <Group justify="space-between">
+                    {creds && creds.webauthn.length > 0 ? (
+                      <Button variant="light" onClick={() => void onPasskeyReauth()}>
+                        Verify with Passkey
+                      </Button>
+                    ) : <span />}
+                    <Button type="submit">Verify</Button>
+                  </Group>
                 </Stack>
               </form>
             </Modal>

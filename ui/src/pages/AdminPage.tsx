@@ -40,7 +40,7 @@ import {
   IconUsers,
 } from '@tabler/icons-react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ApiError, apiRequest, ensureCSRF, fetchSession } from '../api';
+import { ApiError, apiRequest, base64urlToBytes, bytesToBase64url, ensureCSRF, fetchSession } from '../api';
 import { LockPinLogo } from '../components/LockPinLogo';
 
 interface Principal {
@@ -115,6 +115,8 @@ interface PresetRow {
   id: string;
   name: string;
   mode: string;
+  description?: string;
+  setup_notes?: string[];
 }
 
 interface OverviewData {
@@ -202,6 +204,14 @@ export function AdminPage() {
   const [reauthError, setReauthError] = useState('');
   const [reauthLoading, setReauthLoading] = useState(false);
 
+  // Create Principal form state
+  const [newKind, setNewKind] = useState<'human' | 'service'>('human');
+  const [newUsername, setNewUsername] = useState('');
+  const [newDisplayName, setNewDisplayName] = useState('');
+  const [newEmail, setNewEmail] = useState('');
+  const [newPassword, setNewPassword] = useState('');
+  const [newIsAdmin, setNewIsAdmin] = useState(false);
+
   // Create form states
   const [groupSlug, setGroupSlug] = useState('');
   const [groupName, setGroupName] = useState('');
@@ -284,6 +294,89 @@ export function AdminPage() {
       setPresets(pr || []);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load admin console');
+    }
+  }
+
+  async function onCreatePrincipal(e: React.FormEvent) {
+    e.preventDefault();
+    setError('');
+    setNotice('');
+    try {
+      await apiRequest('/api/v1/admin/principals', {
+        method: 'POST',
+        body: JSON.stringify({
+          kind: newKind,
+          username: newUsername.trim(),
+          display_name: newDisplayName.trim(),
+          email: newEmail.trim(),
+          password: newKind === 'service' ? '' : newPassword,
+          is_system_admin: newKind === 'human' ? newIsAdmin : false,
+        }),
+      });
+      setNewUsername('');
+      setNewDisplayName('');
+      setNewEmail('');
+      setNewPassword('');
+      setNewIsAdmin(false);
+      setNotice(`Created ${newKind} principal.`);
+      await loadAll();
+    } catch (err) {
+      setError(err instanceof ApiError ? err.message : 'Failed to create principal');
+    }
+  }
+
+  async function onPasskeyReauth() {
+    setReauthError('');
+    setReauthLoading(true);
+    try {
+      const begin = await apiRequest<{ publicKey: Record<string, unknown> }>(
+        '/api/v1/account/reauth/webauthn/begin',
+        { method: 'POST' },
+      );
+      const pk = begin.publicKey as unknown as {
+        challenge: string;
+        allowCredentials?: Array<{ id: string; type: PublicKeyCredentialType }>;
+        rpId?: string;
+        userVerification?: UserVerificationRequirement;
+      };
+      const assertion = (await navigator.credentials.get({
+        publicKey: {
+          ...pk,
+          challenge: base64urlToBytes(pk.challenge),
+          allowCredentials: pk.allowCredentials?.map((c) => ({
+            ...c,
+            id: base64urlToBytes(c.id),
+          })),
+        },
+      })) as PublicKeyCredential | null;
+      if (!assertion) return;
+      const resp = assertion.response as AuthenticatorAssertionResponse;
+      await apiRequest('/api/v1/account/reauth/webauthn/finish', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: assertion.id,
+          rawId: bytesToBase64url(assertion.rawId),
+          type: assertion.type,
+          authenticatorAttachment: assertion.authenticatorAttachment || undefined,
+          clientExtensionResults:
+            typeof assertion.getClientExtensionResults === 'function'
+              ? assertion.getClientExtensionResults()
+              : {},
+          response: {
+            authenticatorData: bytesToBase64url(resp.authenticatorData),
+            clientDataJSON: bytesToBase64url(resp.clientDataJSON),
+            signature: bytesToBase64url(resp.signature),
+            userHandle: resp.userHandle ? bytesToBase64url(resp.userHandle) : undefined,
+          },
+        }),
+      });
+      setReauthOpen(false);
+      setError('');
+      await loadAll();
+    } catch (err) {
+      setReauthError(err instanceof Error ? err.message : 'Passkey verification failed');
+    } finally {
+      setReauthLoading(false);
     }
   }
 
@@ -800,9 +893,14 @@ export function AdminPage() {
                     value={reauthTOTP}
                     onChange={(e) => setReauthTOTP(e.currentTarget.value)}
                   />
-                  <Group justify="flex-end">
-                    <Button variant="default" onClick={() => setReauthOpen(false)}>Cancel</Button>
-                    <Button type="submit" loading={reauthLoading}>Verify &amp; continue</Button>
+                  <Group justify="space-between">
+                    <Button variant="light" loading={reauthLoading} onClick={() => void onPasskeyReauth()}>
+                      Verify with Passkey
+                    </Button>
+                    <Group>
+                      <Button variant="default" onClick={() => setReauthOpen(false)}>Cancel</Button>
+                      <Button type="submit" loading={reauthLoading}>Verify &amp; continue</Button>
+                    </Group>
                   </Group>
                 </Stack>
               </form>
@@ -1050,7 +1148,63 @@ export function AdminPage() {
               </Tabs.Panel>
 
               <Tabs.Panel value="principals" pt="md">
-                <Card withBorder p="lg">
+                <Stack gap="md">
+                  <Card withBorder p="lg">
+                    <form onSubmit={(e) => void onCreatePrincipal(e)}>
+                      <Stack gap="sm">
+                        <Title order={5}>Create Principal</Title>
+                        <Group grow>
+                          <Select
+                            label="Kind"
+                            data={[
+                              { value: 'human', label: 'Human user' },
+                              { value: 'service', label: 'Service account (client_credentials)' },
+                            ]}
+                            value={newKind}
+                            onChange={(v) => setNewKind((v as 'human' | 'service') || 'human')}
+                          />
+                          <TextInput
+                            label="Username / Client ID"
+                            placeholder={newKind === 'service' ? 'svc-my-app' : 'jdoe'}
+                            value={newUsername}
+                            onChange={(e) => setNewUsername(e.currentTarget.value)}
+                            required
+                          />
+                          <TextInput
+                            label="Display Name"
+                            value={newDisplayName}
+                            onChange={(e) => setNewDisplayName(e.currentTarget.value)}
+                            required
+                          />
+                        </Group>
+                        <Group grow>
+                          <TextInput
+                            label="Email"
+                            value={newEmail}
+                            onChange={(e) => setNewEmail(e.currentTarget.value)}
+                          />
+                          {newKind === 'human' && (
+                            <PasswordInput
+                              label="Initial Password (optional)"
+                              value={newPassword}
+                              onChange={(e) => setNewPassword(e.currentTarget.value)}
+                            />
+                          )}
+                        </Group>
+                        {newKind === 'human' && (
+                          <Switch
+                            label="System Administrator"
+                            checked={newIsAdmin}
+                            onChange={(e) => setNewIsAdmin(e.currentTarget.checked)}
+                          />
+                        )}
+                        <Button type="submit" w="fit-content">
+                          Create principal
+                        </Button>
+                      </Stack>
+                    </form>
+                  </Card>
+                  <Card withBorder p="lg">
                   <Stack gap="sm">
                     <Group justify="space-between">
                       <Title order={5}>Principals</Title>
@@ -1120,6 +1274,7 @@ export function AdminPage() {
                     </Table>
                   </Stack>
                 </Card>
+                </Stack>
               </Tabs.Panel>
 
               <Tabs.Panel value="groups" pt="md">
@@ -1225,6 +1380,24 @@ export function AdminPage() {
                             onChange={(v) => setAppPreset(v || 'custom')}
                           />
                         </Group>
+                        {(() => {
+                          const selected = presets.find((p) => p.id === appPreset);
+                          if (!selected || (!selected.description && (!selected.setup_notes || selected.setup_notes.length === 0))) {
+                            return null;
+                          }
+                          return (
+                            <Alert color="blue" variant="light" title={selected.name} icon={<IconInfoCircle size={16} />}>
+                              <Stack gap={4}>
+                                {selected.description && <Text size="xs">{selected.description}</Text>}
+                                {selected.setup_notes?.map((note) => (
+                                  <Text key={note} size="xs" c="dimmed">
+                                    • {note}
+                                  </Text>
+                                ))}
+                              </Stack>
+                            </Alert>
+                          );
+                        })()}
                         <Group grow>
                           <TextInput
                             label="Launch URL"

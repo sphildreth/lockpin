@@ -599,6 +599,95 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
 
+func (s *Server) handleAccountReauthWebAuthnBegin(w http.ResponseWriter, r *http.Request) {
+	if s.webauthn == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "passkey support is not configured")
+		return
+	}
+	ctx := r.Context()
+	_, p, _ := s.currentSession(r)
+	assertion, sessJSON, err := s.webauthn.BeginLogin(ctx, p)
+	if err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	now := time.Now().UTC()
+	rawTx, err := s.ensureTxCookie(w, r, now)
+	if err != nil || rawTx == "" {
+		writeAPIError(w, http.StatusInternalServerError, "failed to initialize re-auth transaction")
+		return
+	}
+	tx, err := s.store.GetPendingTxByRefHash(ctx, hashToken(rawTx), now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load re-auth transaction")
+		return
+	}
+	tx.AuthenticatedPrincipalID = p.ID
+	tx.WebAuthnSessionJSON = sessJSON
+	if err := s.store.UpdatePendingTx(ctx, tx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to save re-auth transaction")
+		return
+	}
+	writeJSON(w, http.StatusOK, assertion)
+}
+
+func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *http.Request) {
+	if s.webauthn == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "passkey support is not configured")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	ctx := r.Context()
+	sess, p, _ := s.currentSession(r)
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+
+	rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS()))
+	if rawTx == "" {
+		writeAPIError(w, http.StatusBadRequest, "missing re-auth transaction")
+		return
+	}
+	tx, err := s.store.GetPendingTxByRefHash(ctx, hashToken(rawTx), now)
+	if err != nil || tx.WebAuthnSessionJSON == "" || tx.AuthenticatedPrincipalID != p.ID {
+		writeAPIError(w, http.StatusBadRequest, "re-auth transaction expired")
+		return
+	}
+	_, userVerified, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r)
+	if err != nil {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "account.reauth_failed",
+			ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: ip,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "webauthn_failed",
+		})
+		writeAPIError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+	ClearTxCookie(w, s.cfg.IsHTTPS())
+
+	if !sessionContainsAMR(sess.AMR, "hwk") {
+		sess.AMR = append(sess.AMR, "hwk")
+	}
+	if userVerified && !sessionContainsAMR(sess.AMR, "user") {
+		sess.AMR = append(sess.AMR, "user")
+	}
+	sess.LastWebAuthnAt = &now
+	if userVerified || sessionContainsAMR(sess.AMR, "pwd") {
+		sess.LastMFAAt = &now
+	}
+	sess.LastSeenAt = now
+	if err := s.store.UpdateSessionActivity(ctx, sess); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update session")
+		return
+	}
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "account.reauth",
+		ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: ip,
+		Outcome: storage.AuditOutcomeSuccess, ReasonCode: "webauthn",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user_verified": userVerified})
+}
+
 func (s *Server) handleAccountTOTPBegin(w http.ResponseWriter, r *http.Request) {
 	sess, p, _ := s.currentSession(r)
 	if !s.requireFreshAccountAuth(w, r, sess, p, time.Now().UTC()) {

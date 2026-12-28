@@ -84,6 +84,39 @@ date or duration estimates.
 
 ### Fixed
 
+- Extracted shared `storage.EvaluatePrincipalAccess` policy helper used by
+  both DecentDB and PostgreSQL storage adapters.
+- Added passkey re-authentication endpoints
+  (`POST /api/v1/account/reauth/webauthn/begin` and `/finish`) and **Verify
+  with Passkey** buttons in both Account and Admin re-auth modals.
+- Completed Admin **Create Principal** form (supporting both `human` and
+  `service` accounts for `client_credentials`), interactive recovery-code
+  sign-in on `/recover`, and transaction-aware approval on `/consent`.
+- Added end-to-end regression tests for interactive OIDC login -> resume ->
+  token, cross-host Forward Auth handoff, multi-replica key rotation, MFA
+  step-up principal persistence, multi-page audit search, and
+  `DeleteApplication` cascade parity.
+- Fixed interactive OIDC login by deferring `ConsumePendingTx` until
+  `HandleAuthorizeResume` instead of consuming the transaction during
+  `completeAuth` / WebAuthn step-up.
+- Fixed cross-host Forward Auth by issuing a single-use, 60-second, app-bound
+  `__lockpin_fa` handoff token that sets a host-only session cookie on the
+  protected app host and narrowed `ForwardAuthHandler` to a consumer-owned
+  `ForwardAuthStore` interface.
+- Fixed multi-replica signing-key rotation by reloading `KeyManager` keys on
+  unknown `kid` (throttled `2s`) and stale signing caches (`30s`).
+- Fixed MFA step-up from existing sessions by persisting
+  `tx.AuthenticatedPrincipalID` and `CompletedAMR` before returning `mfa` /
+  `step_up_passkey`.
+- Serialized PostgreSQL `Bootstrap` with `pg_advisory_xact_lock` inside the
+  initialization transaction.
+- Removed the silent file-copy fallback from DecentDB `Backup()` so backups
+  fail closed if checkpointing cannot run, and brought DecentDB
+  `DeleteApplication` into cascade parity with PostgreSQL (covered by
+  `contracttest`).
+- Removed duplicate in-memory pagination on audit free-text search (`q`),
+  surfaced preset `description` / `setup_notes` in the Admin UI, and added
+  `.github/workflows/ci.yml` running full prechecks on PRs and `main`.
 - Fixed `POST /api/v1/account/reauth` to enforce account lockout and
   `account.reauth_failed` audit logging, and prevented password-only re-auth
   from bypassing TOTP on `hwk` sessions when TOTP is enrolled.
