@@ -8,7 +8,7 @@ RUN npm ci --no-audit --no-fund
 COPY ui/ ./
 RUN npm run typecheck && npm run build
 
-FROM golang:1.24-bookworm AS go-build
+FROM golang:1.27-bookworm AS go-build
 WORKDIR /src
 ARG TARGETARCH
 COPY go.mod go.sum ./
