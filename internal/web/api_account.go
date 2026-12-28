@@ -3,8 +3,10 @@
 package web
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -23,16 +25,39 @@ func (s *Server) handleAccountOverview(w http.ResponseWriter, r *http.Request) {
 	currentSess, p, _ := s.currentSession(r)
 	currentIP := ClientIP(r, s.cfg)
 
-	apps, _ := s.access.ListPortalApplications(ctx, p.ID, currentSess.AuthSource)
-	sessions, _ := s.store.ListPrincipalSessions(ctx, p.ID, now)
-	passkeys, _ := s.store.ListWebAuthnCredentials(ctx, p.ID)
-	recoveryRemaining, _ := s.store.CountUnusedRecoveryCodes(ctx, p.ID)
+	apps, err := s.access.ListPortalApplications(ctx, p.ID, currentSess.AuthSource)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load applications")
+		return
+	}
+	sessions, err := s.store.ListPrincipalSessions(ctx, p.ID, now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load sessions")
+		return
+	}
+	passkeys, err := s.store.ListWebAuthnCredentials(ctx, p.ID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load passkeys")
+		return
+	}
+	recoveryRemaining, err := s.store.CountUnusedRecoveryCodes(ctx, p.ID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load recovery codes")
+		return
+	}
 	totpEnabled := false
 	if totp, err := s.store.GetTOTPCredential(ctx, p.ID); err == nil && totp.VerifiedAt != nil {
 		totpEnabled = true
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load TOTP state")
+		return
 	}
 
-	auditRows, _ := s.store.ListAuditEvents(ctx, storage.AuditFilter{SubjectID: p.ID, Limit: 50})
+	auditRows, err := s.store.ListAuditEvents(ctx, storage.AuditFilter{SubjectID: p.ID, Limit: 50})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load recent activity")
+		return
+	}
 	type activityDTO struct {
 		ID         string    `json:"id"`
 		OccurredAt time.Time `json:"occurred_at"`
@@ -350,19 +375,49 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 		if s.lockouts != nil {
 			s.lockouts.Reset(pwLockKey)
 		}
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to verify password state")
+		return
 	}
-	if err := s.passwords.Set(ctx, p.ID, req.NewPassword, p.ID, ClientIP(r, s.cfg)); err != nil {
+	// If the account has MFA enrolled, also require a fresh MFA session before changing the password.
+	hasMFA, err := s.principalHasMFA(ctx, p.ID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to verify MFA state")
+		return
+	}
+	if hasMFA {
+		if !s.requireFreshAccountAuth(w, r, currentSess, p, now) {
+			return
+		}
+	}
+	ip := ClientIP(r, s.cfg)
+	if err := s.passwords.Set(ctx, p.ID, req.NewPassword, p.ID, ip); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if sessions, err := s.store.ListPrincipalSessions(ctx, p.ID, now); err == nil {
-		for _, sess := range sessions {
-			if sess.ID != currentSess.ID {
-				_ = s.store.RevokeSession(ctx, sess.ID, now)
-			}
-		}
-	}
+	s.revokeOtherSessions(r, p.ID, currentSess.ID, now)
+	s.alerts.Notify(ctx, events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "credential.changed",
+		Target:     p.Username,
+		IPAddr:     ip,
+		Detail:     "Account password changed; other sessions revoked.",
+		OccurredAt: now,
+	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) principalHasMFA(ctx context.Context, principalID string) (bool, error) {
+	if totp, err := s.store.GetTOTPCredential(ctx, principalID); err == nil && totp.VerifiedAt != nil {
+		return true, nil
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return false, err
+	}
+	pks, err := s.store.ListWebAuthnCredentials(ctx, principalID)
+	if err != nil {
+		return false, err
+	}
+	return len(pks) > 0, nil
 }
 
 func (s *Server) revokeOtherSessions(r *http.Request, principalID, keepSessionID string, now time.Time) {
@@ -434,13 +489,41 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	reauthLockKey := "reauth:" + p.ID
+	if s.lockouts != nil {
+		if locked, retryAfter := s.lockouts.Check(reauthLockKey, now); locked {
+			writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+			return
+		}
+	}
+	recordReauthFailure := func(reason string, status int, msg string) {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID:                 crypto.NewUUIDv7(),
+			OccurredAt:         now,
+			EventType:          "account.reauth_failed",
+			ActorPrincipalID:   p.ID,
+			SubjectPrincipalID: p.ID,
+			IPAddr:             ip,
+			Outcome:            storage.AuditOutcomeDenied,
+			ReasonCode:         reason,
+		})
+		if s.lockouts != nil {
+			if lockedNow, retryAfter := s.lockouts.RecordFailure(reauthLockKey, now); lockedNow {
+				s.recordLockoutAudit(r, now, p.ID, "reauth", retryAfter)
+				writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+				return
+			}
+		}
+		writeAPIError(w, status, msg)
+	}
+
 	verifiedPwd := false
 	verifiedMFA := false
 
 	if req.Password != "" {
 		ok, err := s.passwords.Verify(ctx, p.ID, req.Password)
 		if err != nil || !ok {
-			writeAPIError(w, http.StatusUnauthorized, "invalid credentials")
+			recordReauthFailure("bad_password", http.StatusUnauthorized, "invalid credentials")
 			return
 		}
 		verifiedPwd = true
@@ -453,6 +536,9 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	hasTOTP := false
 	if totp, err := s.store.GetTOTPCredential(ctx, p.ID); err == nil && totp.VerifiedAt != nil {
 		hasTOTP = true
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load TOTP state")
+		return
 	}
 	if req.TOTPCode != "" {
 		if !hasTOTP {
@@ -461,7 +547,7 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 		}
 		ok, err := s.totp.VerifyCode(ctx, p.ID, req.TOTPCode)
 		if err != nil || !ok {
-			writeAPIError(w, http.StatusUnauthorized, "invalid TOTP code")
+			recordReauthFailure("bad_totp", http.StatusUnauthorized, "invalid TOTP code")
 			return
 		}
 		verifiedMFA = true
@@ -472,13 +558,14 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hasHWK := sessionContainsAMR(sess.AMR, "hwk")
-	if verifiedPwd && hasHWK {
-		// Passkey (possession) + password (knowledge) satisfies MFA.
+	// Only allow password-only upgrade from a non-UV passkey session when TOTP is not enrolled
+	// and MFA has not previously been established on this session.
+	if verifiedPwd && hasHWK && !hasTOTP && sess.LastMFAAt == nil {
 		sess.LastMFAAt = &now
 		verifiedMFA = true
 	}
 
-	// If TOTP is enrolled and only password was sent (without a passkey factor), require TOTP as well to refresh MFA.
+	// If TOTP is enrolled and only password was sent, require TOTP as well to refresh MFA.
 	if hasTOTP && !verifiedMFA && verifiedPwd {
 		writeJSON(w, http.StatusUnauthorized, map[string]string{
 			"error": "TOTP code is required to complete re-authentication",
@@ -490,6 +577,9 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	if verifiedMFA && !verifiedPwd && !hasHWK && !sessionContainsAMR(sess.AMR, "pwd") && sess.LastPasswordAt == nil {
 		writeAPIError(w, http.StatusUnauthorized, "password is required alongside TOTP")
 		return
+	}
+	if s.lockouts != nil {
+		s.lockouts.Reset(reauthLockKey)
 	}
 
 	sess.LastSeenAt = now

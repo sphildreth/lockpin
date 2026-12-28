@@ -189,8 +189,8 @@ Copy [`lockpin.example.yaml`](lockpin.example.yaml) to `lockpin.yaml` and supply
 | `security.admin_sensitive_mfa_max_age` | `LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE` | `15m` | Tighter MFA age for key rotation, online backup, admin/user edits, and app/grant mutations. |
 | `security.account_reauth_window` | `LOCKPIN_ACCOUNT_REAUTH_WINDOW` | `10m` | Required fresh auth window before modifying TOTP, passkeys, or recovery codes (`POST /api/v1/account/reauth`). |
 | `security.personas_enabled` | `LOCKPIN_PERSONAS_ENABLED` | `false` | Hard v1 kill-switch keeping `synthetic` principals disabled. |
-| `security.rate_limit.general_requests_per_window` | `LOCKPIN_RATE_LIMIT_GENERAL_REQUESTS` | `60` | Per-IP limit for `/oidc/token`, `/api/v1/auth/tx`, and `/api/v1/auth/webauthn/*`. |
-| `security.rate_limit.credential_requests_per_window` | `LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS` | `10` | Per-IP limit for `/password`, `/totp`, `/recovery`, `/enroll`, and `/account/password`. |
+| `security.rate_limit.general_requests_per_window` | `LOCKPIN_RATE_LIMIT_GENERAL_REQUESTS` | `60` | Process-local per-IP limit for `/oidc/token`, `/api/v1/auth/tx`, and `/api/v1/auth/webauthn/*`. |
+| `security.rate_limit.credential_requests_per_window` | `LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS` | `10` | Process-local per-IP limit for `/password`, `/totp`, `/recovery`, `/enroll`, `/account/password`, and `/account/reauth`. |
 | `security.rate_limit.window` | `LOCKPIN_RATE_LIMIT_WINDOW` | `1m` | Window length for per-IP rate limiters. |
 | `security.rate_limit.max_tracked_keys` | `LOCKPIN_RATE_LIMIT_MAX_TRACKED_KEYS` | `4096` | Bound on in-memory IP and account lockout entries. |
 | `security.rate_limit.account_lockout_threshold` | `LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD` | `5` | Consecutive failures per account/factor before exponential lockout. |
@@ -209,7 +209,7 @@ Copy [`lockpin.example.yaml`](lockpin.example.yaml) to `lockpin.yaml` and supply
 | `notifications.telegram.api_base_url` | `LOCKPIN_TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Telegram Bot API base URL (HTTPS required except localhost dev). |
 | `notifications.telegram.timeout` | `LOCKPIN_TELEGRAM_TIMEOUT` | `10s` | Per-request HTTP timeout for Telegram delivery. |
 | `notifications.telegram.dedup_window` | `LOCKPIN_TELEGRAM_DEDUP_WINDOW` | `5m` | Cooldown per `(event_type, target, ip)` to suppress alert storms. |
-| `notifications.telegram.events` | `LOCKPIN_TELEGRAM_EVENTS` | *(security defaults)* | Comma-separated allowlist of event types (`auth.rate_limited`, `oidc.refresh_reuse_detected`, `admin.access_denied`, `credential.webauthn_failed`, `auth.webauthn_failed`, `admin.sessions.revoke_all`, `signing_key.rotated`). |
+| `notifications.telegram.events` | `LOCKPIN_TELEGRAM_EVENTS` | *(security defaults)* | Comma-separated allowlist of event types (`auth.rate_limited`, `oidc.refresh_reuse_detected`, `admin.access_denied`, `credential.webauthn_failed`, `auth.webauthn_failed`, `credential.changed`, `admin.sessions.revoke_all`, `signing_key.rotated`). |
 
 ## Architecture
 

@@ -134,12 +134,13 @@ func (r *TopicRouterDispatcher) Dispatch(ctx context.Context, msg storage.Outbox
 
 // OutboxWorker polls outbox_messages and dispatches outside database transactions.
 type OutboxWorker struct {
-	store      OutboxStore
-	dispatcher Dispatcher
-	logger     *slog.Logger
-	interval   time.Duration
-	batchSize  int
-	lockTTL    time.Duration
+	store       OutboxStore
+	dispatcher  Dispatcher
+	logger      *slog.Logger
+	interval    time.Duration
+	batchSize   int
+	lockTTL     time.Duration
+	maxAttempts int
 }
 
 // NewOutboxWorker constructs an OutboxWorker with safe defaults.
@@ -148,12 +149,13 @@ func NewOutboxWorker(store OutboxStore, dispatcher Dispatcher, logger *slog.Logg
 		logger = slog.Default()
 	}
 	return &OutboxWorker{
-		store:      store,
-		dispatcher: dispatcher,
-		logger:     logger,
-		interval:   2 * time.Second,
-		batchSize:  20,
-		lockTTL:    30 * time.Second,
+		store:       store,
+		dispatcher:  dispatcher,
+		logger:      logger,
+		interval:    2 * time.Second,
+		batchSize:   20,
+		lockTTL:     30 * time.Second,
+		maxAttempts: 10,
 	}
 }
 
@@ -183,6 +185,12 @@ func (w *OutboxWorker) ProcessOnce(ctx context.Context, now time.Time) (int, err
 	for _, m := range msgs {
 		if err := w.dispatcher.Dispatch(ctx, m); err != nil {
 			attempts := m.Attempts + 1
+			if w.maxAttempts > 0 && attempts >= w.maxAttempts {
+				_ = w.store.MarkOutboxFailed(ctx, m.ID, attempts, now, err.Error())
+				_ = w.store.MarkOutboxDelivered(ctx, m.ID, now)
+				w.logger.Error("outbox dead-lettered after max attempts", "id", m.ID, "topic", m.Topic, "attempts", attempts, "err", err)
+				continue
+			}
 			backoff := time.Duration(1<<min(attempts, 10)) * 5 * time.Second
 			if backoff > time.Hour {
 				backoff = time.Hour

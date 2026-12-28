@@ -692,23 +692,18 @@ func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 	if offset < 0 {
 		offset = 0
 	}
-	search := strings.ToLower(strings.TrimSpace(q.Get("q")))
-	fetchLimit := limit
-	fetchOffset := offset
-	if search != "" {
-		fetchLimit = 500
-		fetchOffset = 0
-	}
+	search := strings.TrimSpace(q.Get("q"))
 	rows, err := s.store.ListAuditEvents(r.Context(), storage.AuditFilter{
 		EventType:     strings.TrimSpace(q.Get("event_type")),
 		ActorID:       strings.TrimSpace(q.Get("actor_id")),
 		SubjectID:     strings.TrimSpace(q.Get("subject_id")),
 		ApplicationID: strings.TrimSpace(q.Get("application_id")),
 		Outcome:       strings.TrimSpace(q.Get("outcome")),
+		Query:         search,
 		SortBy:        strings.TrimSpace(q.Get("sort_by")),
 		SortDir:       strings.TrimSpace(q.Get("sort_dir")),
-		Limit:         fetchLimit,
-		Offset:        fetchOffset,
+		Limit:         limit,
+		Offset:        offset,
 	})
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to load audit events")
@@ -729,19 +724,6 @@ func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 	out := make([]dto, 0, len(rows))
 	for _, ev := range rows {
 		clean := events.SanitizeAuditEvent(ev)
-		if search != "" {
-			haystack := strings.ToLower(strings.Join([]string{
-				clean.EventType,
-				clean.ReasonCode,
-				clean.IPAddr,
-				clean.ActorPrincipalID,
-				clean.SubjectPrincipalID,
-				clean.MetadataJSON,
-			}, " "))
-			if !strings.Contains(haystack, search) {
-				continue
-			}
-		}
 		out = append(out, dto{
 			ID: clean.ID, OccurredAt: clean.OccurredAt, EventType: clean.EventType,
 			ActorPrincipalID: clean.ActorPrincipalID, SubjectPrincipalID: clean.SubjectPrincipalID,
@@ -1185,16 +1167,26 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 		hasTOTP := false
 		if totp, tErr := s.store.GetTOTPCredential(ctx, p.ID); tErr == nil && totp.VerifiedAt != nil {
 			hasTOTP = true
+		} else if tErr != nil && !errors.Is(tErr, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load principal MFA state")
+			return
 		}
-		passkeys, _ := s.store.ListWebAuthnCredentials(ctx, p.ID)
+		passkeys, pkErr := s.store.ListWebAuthnCredentials(ctx, p.ID)
+		if pkErr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load principal passkeys")
+			return
+		}
 		if hasTOTP || len(passkeys) > 0 {
 			mfaEnrolledUsers++
 		} else if p.IsSystemAdmin && p.Status == storage.PrincipalStatusActive {
 			adminsWithoutMFA = append(adminsWithoutMFA, p.Username)
 		}
-		if sessions, sErr := s.store.ListPrincipalSessions(ctx, p.ID, now); sErr == nil {
-			activeSessionsTotal += len(sessions)
+		sessions, sErr := s.store.ListPrincipalSessions(ctx, p.ID, now)
+		if sErr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load principal sessions")
+			return
 		}
+		activeSessionsTotal += len(sessions)
 	}
 
 	var enabledApps, appsWithoutGrants int
@@ -1208,7 +1200,12 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			hasForwardAuthApps = true
 		}
 		if app.Mode == storage.AppModeOIDC || app.Mode == storage.AppModeForwardAuth {
-			if grants, gErr := s.store.ListApplicationGrants(ctx, app.ID); gErr == nil && len(grants) == 0 {
+			grants, gErr := s.store.ListApplicationGrants(ctx, app.ID)
+			if gErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to load application grants")
+				return
+			}
+			if len(grants) == 0 {
 				appsWithoutGrants++
 			}
 		}
@@ -1286,7 +1283,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			Severity: "info",
 			Code:     "no_trusted_proxies",
 			Title:    "No trusted proxies configured",
-			Detail:   "X-Forwarded-* headers are ignored and /auth/forward requests are rejected (403) until your reverse proxy IP/CIDR is added to trusted_proxies.",
+			Detail:   "X-Forwarded-* headers are ignored and /auth/forward allows direct connections until trusted_proxies is configured with your reverse proxy IP/CIDR.",
 		})
 	}
 	if len(adminsWithoutMFA) > 0 {
@@ -1294,7 +1291,7 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			Severity: "warning",
 			Code:     "admins_without_mfa",
 			Title:    strconv.Itoa(len(adminsWithoutMFA)) + " active admin account(s) without MFA",
-			Detail:   "Enroll TOTP or a passkey for: " + joinStrings(adminsWithoutMFA, ", ") + ".",
+			Detail:   "Enroll TOTP or a passkey for: " + strings.Join(adminsWithoutMFA, ", ") + ".",
 		})
 	}
 	if appsWithoutGrants > 0 {
@@ -1362,17 +1359,6 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 	})
 }
 
-func joinStrings(items []string, sep string) string {
-	out := ""
-	for i, s := range items {
-		if i > 0 {
-			out += sep
-		}
-		out += s
-	}
-	return out
-}
-
 func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	_, actor, _ := s.currentSession(r)
@@ -1380,6 +1366,8 @@ func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "online backup endpoint is only supported for decentdb; use pg_dump for postgres")
 		return
 	}
+	// Extend write deadline beyond the global HTTP WriteTimeout so large snapshots stream cleanly.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
 
 	now := time.Now().UTC()
 	tmpPath := filepath.Join(os.TempDir(), "lockpin-backup-"+crypto.NewUUIDv7()+".ddb")

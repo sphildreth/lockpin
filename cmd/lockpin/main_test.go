@@ -335,3 +335,27 @@ func TestLoadEnvelopeRejectsInsecureKeyFilePermissions(t *testing.T) {
 		t.Fatalf("expected ErrInsecureKeyFile for 0644 key file, got %v", err)
 	}
 }
+
+func TestLoadTelegramBotTokenEnforcesPermissions(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "tg.token")
+	if err := os.WriteFile(tokPath, []byte("123:secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgDisabled := &config.Config{
+		Notifications: config.NotificationsConfig{
+			Telegram: config.TelegramConfig{Enabled: false, BotTokenFile: tokPath},
+		},
+	}
+	if tok, err := loadTelegramBotToken(cfgDisabled); err != nil || tok != "" {
+		t.Fatalf("expected disabled telegram to skip token read, got tok=%q err=%v", tok, err)
+	}
+	cfgEnabled := &config.Config{
+		Notifications: config.NotificationsConfig{
+			Telegram: config.TelegramConfig{Enabled: true, BotTokenFile: tokPath},
+		},
+	}
+	if _, err := loadTelegramBotToken(cfgEnabled); !errors.Is(err, crypto.ErrInsecureKeyFile) {
+		t.Fatalf("expected ErrInsecureKeyFile for 0644 telegram token file, got %v", err)
+	}
+}

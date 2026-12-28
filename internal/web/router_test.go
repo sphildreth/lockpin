@@ -1540,6 +1540,14 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 		t.Fatalf("expected 403 reauth_required for stale account credential action, got %d %s", wRegen.Code, wRegen.Body.String())
 	}
 
+	// Group creation must also enforce the sensitive MFA window (route-level middleware).
+	wGrpStale := doReq(http.MethodPost, "/api/v1/admin/groups", map[string]string{
+		"slug": "ops", "display_name": "Ops",
+	}, adminCookie)
+	if wGrpStale.Code != http.StatusForbidden || !strings.Contains(wGrpStale.Body.String(), "admin_mfa_step_up_required") {
+		t.Fatalf("expected 403 admin_mfa_step_up_required on stale group creation, got %d %s", wGrpStale.Code, wGrpStale.Body.String())
+	}
+
 	// Re-auth with password + TOTP refreshes LastMFAAt and restores sensitive actions.
 	reauthCode, err := totpCodeForNow(begResp.Secret)
 	if err != nil {
@@ -1578,15 +1586,45 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	if wUV0.Code != http.StatusForbidden || !strings.Contains(wUV0.Body.String(), "admin_mfa_step_up_required") {
 		t.Fatalf("expected 403 admin_mfa_step_up_required for UV=0 passkey session, got %d %s", wUV0.Code, wUV0.Body.String())
 	}
-	// Confirming password upgrades hwk -> MFA (even when TOTP is enrolled).
-	wUp := doReq(http.MethodPost, "/api/v1/account/reauth", map[string]string{
+	// Because TOTP is enrolled, password-only re-auth MUST be rejected with totp_required.
+	wUpPwdOnly := doReq(http.MethodPost, "/api/v1/account/reauth", map[string]string{
 		"password": "alice secret password",
 	}, uv0Cookie)
+	if wUpPwdOnly.Code != http.StatusUnauthorized || !strings.Contains(wUpPwdOnly.Body.String(), "totp_required") {
+		t.Fatalf("expected 401 totp_required for password-only reauth when TOTP enrolled, got %d %s", wUpPwdOnly.Code, wUpPwdOnly.Body.String())
+	}
+	// Providing TOTP code upgrades the hwk session to MFA.
+	upCode, err := totpCodeForNow(begResp.Secret)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wUp := doReq(http.MethodPost, "/api/v1/account/reauth", map[string]string{
+		"totp_code": upCode,
+	}, uv0Cookie)
 	if wUp.Code != http.StatusOK {
-		t.Fatalf("expected 200 upgrading UV=0 passkey session with password, got %d %s", wUp.Code, wUp.Body.String())
+		t.Fatalf("expected 200 upgrading UV=0 passkey session with TOTP, got %d %s", wUp.Code, wUp.Body.String())
 	}
 	if wAdmOK := doReq(http.MethodGet, "/api/v1/admin/overview", nil, uv0Cookie); wAdmOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 admin overview after UV=0 passkey upgrade, got %d %s", wAdmOK.Code, wAdmOK.Body.String())
+	}
+
+	// Failed /account/reauth attempts must trigger lockout (429) and audit account.reauth_failed.
+	var gotLockout bool
+	for i := 0; i < 6; i++ {
+		wf := doReq(http.MethodPost, "/api/v1/account/reauth", map[string]string{
+			"password": "definitely wrong password",
+		}, uv0Cookie)
+		if wf.Code == http.StatusTooManyRequests {
+			gotLockout = true
+			break
+		}
+	}
+	if !gotLockout {
+		t.Fatal("expected repeated failed /account/reauth attempts to trigger 429 lockout")
+	}
+	evs, err := s.ListAuditEvents(ctx, storage.AuditFilter{EventType: "account.reauth_failed", Limit: 10})
+	if err != nil || len(evs) == 0 {
+		t.Fatalf("expected account.reauth_failed audit events, got len=%d err=%v", len(evs), err)
 	}
 }
 

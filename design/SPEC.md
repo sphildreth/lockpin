@@ -151,6 +151,7 @@ notifications:
       - "admin.access_denied"
       - "credential.webauthn_failed"
       - "auth.webauthn_failed"
+      - "credential.changed"
       - "admin.sessions.revoke_all"
       - "signing_key.rotated"
 ```
@@ -313,9 +314,9 @@ type CodeRedeemer interface {
 | `GET /.well-known/openid-configuration` | Public OIDC discovery | Native `404` JSON |
 | `/oidc/*` (`authorize`, `token`, `userinfo`, `jwks`, `end_session`) | OIDC protocol rules; tiered per-IP rate limiting on `POST /oidc/token` | Native `404` / OIDC JSON error |
 | `GET /auth/forward` | Browser session cookie -> group policy evaluation | Native `401` / `302` / `403` |
-| `/api/v1/auth/*` | Transaction cookie + tiered per-IP rate limiter + cross-IP per-account exponential lockout + CSRF check | Native `404` JSON |
-| `/api/v1/account/*` | Valid session cookie + CSRF check on mutating methods + credential rate limit on `POST /account/password` & `POST /account/reauth` + fresh re-auth window on credential mutations | Native `404` JSON |
-| `/api/v1/admin/*` | Valid session + `is_system_admin` + fresh MFA policy (`admin_require_mfa`, `admin_mfa_max_age`, `admin_sensitive_mfa_max_age`) + CSRF check + credential rate limit on `POST /notifications/test` | Native `404` JSON |
+| `/api/v1/auth/*` | Transaction cookie + process-local tiered per-IP rate limiter + cross-IP per-account exponential lockout + CSRF check | Native `404` JSON |
+| `/api/v1/account/*` | Valid session cookie + CSRF check on mutating methods + credential rate limit/lockout on `POST /account/password` & `POST /account/reauth` + fresh re-auth window on credential mutations | Native `404` JSON |
+| `/api/v1/admin/*` | Valid session + `is_system_admin` + fresh MFA policy (`admin_require_mfa`, `admin_mfa_max_age`, route-level `admin_sensitive_mfa_max_age` on all mutating routes) + CSRF check + credential rate limit on `POST /notifications/test` | Native `404` JSON |
 | `/assets/*`, `/favicon.ico`, `/notices` | Embedded static files (`Cache-Control: immutable` on hashed assets) | **Native `404` text/plain** (never SPA HTML!) |
 | `/`, `/login`, `/enroll`, `/consent`, `/recover`, `/account/*`, `/admin/*` | Declared SPA routes only | Serve embedded `index.html` with strict CSP |
 

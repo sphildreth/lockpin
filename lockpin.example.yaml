@@ -66,5 +66,6 @@ notifications:
       - "admin.access_denied"
       - "credential.webauthn_failed"
       - "auth.webauthn_failed"
+      - "credential.changed"
       - "admin.sessions.revoke_all"
       - "signing_key.rotated"

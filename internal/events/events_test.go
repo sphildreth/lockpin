@@ -101,3 +101,21 @@ func TestSMTPDispatcherEncryptedOutboxRequiresEnvelope(t *testing.T) {
 		t.Fatalf("expected decryption error with wrong msgID, got %v", err)
 	}
 }
+
+func TestOutboxWorkerDeadLettersAfterMaxAttempts(t *testing.T) {
+	store := &fakeOutboxStore{
+		msgs: []storage.OutboxMessage{
+			{ID: "m-dead", Topic: "alert.security", PayloadJSON: `{"event":"test"}`, Attempts: 9},
+		},
+	}
+	w := NewOutboxWorker(store, fakeDispatcher{failID: "m-dead"}, nil)
+	if _, err := w.ProcessOnce(context.Background(), time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	if len(store.failed) != 1 || store.failed[0] != "m-dead" {
+		t.Fatalf("expected final failure recorded, got %v", store.failed)
+	}
+	if len(store.delivered) != 1 || store.delivered[0] != "m-dead" {
+		t.Fatalf("expected payload scrub via MarkOutboxDelivered after maxAttempts, got %v", store.delivered)
+	}
+}

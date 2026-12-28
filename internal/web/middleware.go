@@ -160,14 +160,36 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 				return
 			}
 			maxAge := s.cfg.Security.AdminMFAMaxAge.Std()
-			if isSensitiveAdminAction(r.Method, r.URL.Path) && s.cfg.Security.AdminSensitiveMFAMaxAge.Std() > 0 {
-				maxAge = s.cfg.Security.AdminSensitiveMFAMaxAge.Std()
-			}
 			if maxAge > 0 && now.Sub(*latest) > maxAge {
 				s.denyAdminAccess(w, r, sess, p, "mfa_step_up_required", http.StatusForbidden,
 					"Recent MFA verification is required for this admin action",
 					"admin_mfa_step_up_required")
 				return
+			}
+		}
+		next.ServeHTTP(w, r)
+	})
+}
+
+// requireSensitiveAdminMFA enforces the tighter admin_sensitive_mfa_max_age window
+// on mutating admin routes (applied directly at route registration so it cannot drift).
+func (s *Server) requireSensitiveAdminMFA(next http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if s.cfg.Security.AdminMFARequired() {
+			sess, p, ok := s.currentSession(r)
+			if !ok {
+				writeAPIError(w, http.StatusUnauthorized, "authentication required")
+				return
+			}
+			maxAge := s.cfg.Security.AdminSensitiveMFAMaxAge.Std()
+			if maxAge > 0 {
+				latest := sessionMFATime(sess)
+				if latest == nil || time.Now().UTC().Sub(*latest) > maxAge {
+					s.denyAdminAccess(w, r, sess, p, "mfa_step_up_required", http.StatusForbidden,
+						"Recent MFA verification is required for this admin action",
+						"admin_mfa_step_up_required")
+					return
+				}
 			}
 		}
 		next.ServeHTTP(w, r)
@@ -226,26 +248,6 @@ func sessionMFATime(sess storage.BrowserSession) *time.Time {
 		}
 	}
 	return latest
-}
-
-func isSensitiveAdminAction(method, path string) bool {
-	if method == http.MethodGet || method == http.MethodHead {
-		return false
-	}
-	switch {
-	case path == "/api/v1/admin/keys/rotate":
-		return true
-	case path == "/api/v1/admin/backup":
-		return true
-	case path == "/api/v1/admin/principals":
-		return true
-	case strings.HasPrefix(path, "/api/v1/admin/principals/") && (method == http.MethodPatch || strings.HasSuffix(path, "/disable")):
-		return true
-	case strings.HasPrefix(path, "/api/v1/admin/applications"):
-		return true
-	default:
-		return false
-	}
 }
 
 // simpleRateLimiter provides lightweight, bounded per-IP fixed-window limiting.

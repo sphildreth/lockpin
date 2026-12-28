@@ -117,6 +117,18 @@ func loadEnvelope(cfg *config.Config) (*crypto.Envelope, error) {
 	return crypto.NewEnvelope(mk)
 }
 
+func loadTelegramBotToken(cfg *config.Config) (string, error) {
+	if !cfg.Notifications.Telegram.Enabled {
+		return "", nil
+	}
+	if cfg.Notifications.Telegram.BotTokenFile != "" && cfg.Notifications.Telegram.BotToken == "" {
+		if err := crypto.CheckKeyFilePermissions(cfg.Notifications.Telegram.BotTokenFile); err != nil {
+			return "", fmt.Errorf("telegram bot_token_file permissions: %w", err)
+		}
+	}
+	return cfg.ResolveTelegramBotToken()
+}
+
 func specByName(name string) commandSpec {
 	spec, _ := findCommand(buildCommands(), name)
 	return spec
@@ -356,7 +368,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	tgToken, err := cfg.ResolveTelegramBotToken()
+	tgToken, err := loadTelegramBotToken(cfg)
 	if err != nil {
 		return err
 	}

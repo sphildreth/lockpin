@@ -1806,6 +1806,11 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter storage.AuditFilter)
 	add("subject_principal_id", filter.SubjectID)
 	add("application_id", filter.ApplicationID)
 	add("outcome", filter.Outcome)
+	if qStr := strings.ToLower(strings.TrimSpace(filter.Query)); qStr != "" {
+		args = append(args, "%"+escapeLike(qStr)+"%")
+		p := len(args)
+		clauses = append(clauses, fmt.Sprintf("(LOWER(event_type) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(reason_code, '')) LIKE $%d ESCAPE '\\' OR LOWER(outcome) LIKE $%d ESCAPE '\\' OR LOWER(ip_addr) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(actor_principal_id::text, '')) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(subject_principal_id::text, '')) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(application_id::text, '')) LIKE $%d ESCAPE '\\')", p, p, p, p, p, p, p))
+	}
 
 	q := `SELECT id, occurred_at, event_type, actor_principal_id, subject_principal_id, application_id, ip_addr, outcome, reason_code, metadata_json FROM audit_events`
 	if len(clauses) > 0 {
@@ -2049,4 +2054,11 @@ func containsStr(slice []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
 }

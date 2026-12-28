@@ -344,9 +344,10 @@ export function AccountPage() {
                   )}
                   <PasswordInput
                     label="Current password"
+                    placeholder={creds?.totp_enrolled ? 'Optional if verifying with TOTP after passkey' : undefined}
                     value={reauthPassword}
                     onChange={(e) => setReauthPassword(e.currentTarget.value)}
-                    required
+                    required={!creds?.totp_enrolled}
                   />
                   {creds?.totp_enrolled && (
                     <TextInput
@@ -354,7 +355,6 @@ export function AccountPage() {
                       placeholder="123456"
                       value={reauthTOTP}
                       onChange={(e) => setReauthTOTP(e.currentTarget.value)}
-                      required
                     />
                   )}
                   <Button type="submit">Verify</Button>

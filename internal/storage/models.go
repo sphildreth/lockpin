@@ -383,6 +383,7 @@ type AuditFilter struct {
 	SubjectID     string
 	ApplicationID string
 	Outcome       string
+	Query         string
 	SortBy        string
 	SortDir       string
 	Limit         int

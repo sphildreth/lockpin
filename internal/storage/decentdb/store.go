@@ -2082,6 +2082,11 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter storage.AuditFilter)
 	add("subject_principal_id", filter.SubjectID)
 	add("application_id", filter.ApplicationID)
 	add("outcome", filter.Outcome)
+	if qStr := strings.ToLower(strings.TrimSpace(filter.Query)); qStr != "" {
+		args = append(args, "%"+qStr+"%")
+		p := len(args)
+		clauses = append(clauses, fmt.Sprintf("(LOWER(event_type) LIKE $%d OR LOWER(COALESCE(reason_code, '')) LIKE $%d OR LOWER(outcome) LIKE $%d OR LOWER(ip_addr) LIKE $%d OR LOWER(COALESCE(actor_principal_id, '')) LIKE $%d OR LOWER(COALESCE(subject_principal_id, '')) LIKE $%d OR LOWER(COALESCE(application_id, '')) LIKE $%d)", p, p, p, p, p, p, p))
+	}
 
 	q := `SELECT id, occurred_at, event_type, actor_principal_id, subject_principal_id, application_id, ip_addr, outcome, reason_code, metadata_json FROM audit_events`
 	if len(clauses) > 0 {

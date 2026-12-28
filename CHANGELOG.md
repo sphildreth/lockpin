@@ -84,6 +84,32 @@ date or duration estimates.
 
 ### Fixed
 
+- Fixed `POST /api/v1/account/reauth` to enforce account lockout and
+  `account.reauth_failed` audit logging, and prevented password-only re-auth
+  from bypassing TOTP on `hwk` sessions when TOTP is enrolled.
+- Fixed `POST /api/v1/account/password` to fail closed on non-`ErrNotFound`
+  storage errors, enforce fresh MFA re-auth when MFA is enrolled, and emit
+  `credential.changed` alerts.
+- Fixed `POST /api/v1/admin/backup` streaming truncation by extending the
+  response write deadline beyond the global 30-second `WriteTimeout`.
+- Enforced `0600`/`0400` permissions on `notifications.telegram.bot_token_file`
+  at `lockpin serve` startup (and skipped reading it when Telegram is disabled).
+- Replaced hardcoded `isSensitiveAdminAction` path checks with route-level
+  `requireSensitiveAdminMFA` middleware across all mutating admin routes.
+- Pushed audit free-text search (`q`) into parameterized SQL `LIKE` queries in
+  both DecentDB and PostgreSQL (removing the 500-row in-memory cap) and
+  returned explicit `500` errors on critical overview query failures.
+- Added a `maxAttempts` (`10`) dead-letter cap to `OutboxWorker` so permanent
+  delivery failures scrub `payload_json` and stop retrying indefinitely.
+- Fixed `go-webauthn` ceremony `UV` detection by reading
+  `parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified()` instead
+  of the latched registration-time `cred.Flags.UserVerified` field, and added
+  an inline **Verify now** step-up modal on `/admin`.
+- Aligned `AccountPage.tsx` re-auth modal with `AdminPage.tsx`, suppressed
+  the `no_trusted_proxies` info banner in `--dev-insecure-localhost` mode
+  unless Forward Auth apps exist, and synced `credential.changed` in default
+  Telegram event docs.
+
 - Improved `lockpin backup` error messaging when a DecentDB volume is locked by
   `lockpin serve`, directing operators to stop `lockpin serve` or use the new
   online `POST /api/v1/admin/backup` endpoint, and corrected CLI/README wording.
