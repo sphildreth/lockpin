@@ -1,0 +1,297 @@
+# SPDX-License-Identifier: Apache-2.0
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Optional version label for manual build verification (does not publish a release)"
+        required: false
+        default: "v0.0.0-dev"
+
+permissions:
+  contents: read
+
+env:
+  DECENTDB_VERSION: v3.2.0
+
+jobs:
+  verify:
+    name: Verify (FOSS, vet, race tests, DecentDB & PostgreSQL)
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_PASSWORD: lockpin
+          POSTGRES_DB: lockpin
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U postgres"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+
+    steps:
+      - name: Check out lockpin
+        uses: actions/checkout@v4
+        with:
+          path: lockpin
+
+      - name: Check out decentdb (sibling Go replace path)
+        uses: actions/checkout@v4
+        with:
+          repository: sphildreth/decentdb
+          ref: ${{ env.DECENTDB_VERSION }}
+          path: decentdb
+
+      - name: Download DecentDB native library (Linux x64)
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p decentdb/target/release /tmp/decentdb-dl
+          gh release download "${DECENTDB_VERSION}" \
+            --repo sphildreth/decentdb \
+            --pattern "decentdb-${DECENTDB_VERSION}-Linux-x64.tar.gz" \
+            --dir /tmp/decentdb-dl
+          tar -xzf "/tmp/decentdb-dl/decentdb-${DECENTDB_VERSION}-Linux-x64.tar.gz" -C /tmp/decentdb-dl
+          find /tmp/decentdb-dl -name "libdecentdb.so" -exec cp {} decentdb/target/release/libdecentdb.so \;
+          test -f decentdb/target/release/libdecentdb.so
+          rm -rf /tmp/decentdb-dl
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: lockpin/ui/package-lock.json
+
+      - name: Typecheck and build embedded SPA
+        working-directory: lockpin/ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run typecheck
+          npm run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: lockpin/go.mod
+          cache-dependency-path: lockpin/go.sum
+
+      - name: Run FOSS license audit & generate notices
+        working-directory: lockpin
+        run: ./scripts/generate-notices.sh
+
+      - name: Vet and run race-enabled tests (DecentDB + PostgreSQL)
+        working-directory: lockpin
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/decentdb/target/release
+          LOCKPIN_TEST_POSTGRES_DSN: postgres://postgres:lockpin@127.0.0.1:5432/lockpin?sslmode=disable
+        run: |
+          go vet ./...
+          go test -race -count=1 ./...
+          CGO_ENABLED=0 go vet -tags nodecentdb ./...
+
+  build:
+    name: Build (${{ matrix.goarch }})
+    needs: verify
+    runs-on: ${{ matrix.runner }}
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - runner: ubuntu-latest
+            goarch: amd64
+            decentdb_arch: x64
+          - runner: ubuntu-24.04-arm
+            goarch: arm64
+            decentdb_arch: arm64
+
+    steps:
+      - name: Check out lockpin
+        uses: actions/checkout@v4
+        with:
+          path: lockpin
+
+      - name: Check out decentdb (sibling Go replace path)
+        uses: actions/checkout@v4
+        with:
+          repository: sphildreth/decentdb
+          ref: ${{ env.DECENTDB_VERSION }}
+          path: decentdb
+
+      - name: Download DecentDB native library (Linux ${{ matrix.decentdb_arch }})
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p decentdb/target/release /tmp/decentdb-dl
+          gh release download "${DECENTDB_VERSION}" \
+            --repo sphildreth/decentdb \
+            --pattern "decentdb-${DECENTDB_VERSION}-Linux-${{ matrix.decentdb_arch }}.tar.gz" \
+            --dir /tmp/decentdb-dl
+          tar -xzf "/tmp/decentdb-dl/decentdb-${DECENTDB_VERSION}-Linux-${{ matrix.decentdb_arch }}.tar.gz" -C /tmp/decentdb-dl
+          find /tmp/decentdb-dl -name "libdecentdb.so" -exec cp {} decentdb/target/release/libdecentdb.so \;
+          test -f decentdb/target/release/libdecentdb.so
+          rm -rf /tmp/decentdb-dl
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "24"
+          cache: npm
+          cache-dependency-path: lockpin/ui/package-lock.json
+
+      - name: Build embedded SPA
+        working-directory: lockpin/ui
+        run: |
+          npm ci --no-audit --no-fund
+          npm run build
+
+      - name: Set up Go
+        uses: actions/setup-go@v5
+        with:
+          go-version-file: lockpin/go.mod
+          cache-dependency-path: lockpin/go.sum
+
+      - name: Generate THIRD_PARTY_NOTICES
+        working-directory: lockpin
+        run: ./scripts/generate-notices.sh
+
+      - name: Build and package binaries
+        working-directory: lockpin
+        env:
+          GOARCH: ${{ matrix.goarch }}
+          DECENTDB_LIB_DIR: ${{ github.workspace }}/decentdb/target/release
+        run: |
+          if [[ "${GITHUB_REF}" == refs/tags/v* ]]; then
+            VERSION="${GITHUB_REF_NAME}"
+          else
+            VERSION="${{ github.event.inputs.tag || 'v0.0.0-dev' }}"
+          fi
+          mkdir -p out/dual/bin out/dual/lib out/pgonly/bin artifacts
+
+          # Dual-engine binary (DecentDB + PostgreSQL) with $ORIGIN/../lib rpath
+          CGO_ENABLED=1 \
+          CGO_LDFLAGS="-L${DECENTDB_LIB_DIR} -ldecentdb -Wl,-rpath,\$ORIGIN/../lib" \
+          go build -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o out/dual/bin/lockpin ./cmd/lockpin
+          cp "${DECENTDB_LIB_DIR}/libdecentdb.so" out/dual/lib/libdecentdb.so
+          cp lockpin.example.yaml lockpin.service LICENSE THIRD_PARTY_NOTICES out/dual/
+          tar -czf "artifacts/lockpin_${VERSION}_linux_${GOARCH}.tar.gz" -C out/dual .
+
+          # Pure-Go PostgreSQL-only static binary (no CGO / no libdecentdb.so)
+          CGO_ENABLED=0 \
+          go build -tags nodecentdb -trimpath -ldflags="-s -w -X main.version=${VERSION}" -o out/pgonly/bin/lockpin ./cmd/lockpin
+          cp lockpin.example.yaml lockpin.service LICENSE THIRD_PARTY_NOTICES out/pgonly/
+          tar -czf "artifacts/lockpin_${VERSION}_linux_${GOARCH}_postgres-only.tar.gz" -C out/pgonly .
+
+          ls -lh artifacts/
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: lockpin-linux-${{ matrix.goarch }}
+          path: lockpin/artifacts/*.tar.gz
+          if-no-files-found: error
+
+  docker:
+    name: Build & Push Multi-Arch GHCR Image
+    needs: [verify, build]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Check out lockpin
+        uses: actions/checkout@v4
+        with:
+          path: lockpin
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Prepare multi-arch Docker context
+        run: |
+          mkdir -p docker-ctx/linux/amd64 docker-ctx/linux/arm64
+          AMD64_TGZ=$(find artifacts -maxdepth 1 -name 'lockpin_*_linux_amd64.tar.gz' ! -name '*postgres-only*' | head -n 1)
+          ARM64_TGZ=$(find artifacts -maxdepth 1 -name 'lockpin_*_linux_arm64.tar.gz' ! -name '*postgres-only*' | head -n 1)
+          test -n "${AMD64_TGZ}" && test -n "${ARM64_TGZ}"
+          tar -xzf "${AMD64_TGZ}" -C docker-ctx/linux/amd64
+          tar -xzf "${ARM64_TGZ}" -C docker-ctx/linux/arm64
+          ls -la docker-ctx/linux/amd64/bin docker-ctx/linux/amd64/lib
+          ls -la docker-ctx/linux/arm64/bin docker-ctx/linux/arm64/lib
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@v3
+
+      - name: Log in to GitHub Container Registry (GHCR)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: docker/login-action@v3
+        with:
+          registry: ghcr.io
+          username: ${{ github.actor }}
+          password: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Extract Docker metadata (tags & labels)
+        id: meta
+        uses: docker/metadata-action@v5
+        with:
+          images: ghcr.io/${{ github.repository }}
+          tags: |
+            type=semver,pattern={{version}}
+            type=semver,pattern={{major}}.{{minor}}
+            type=semver,pattern={{major}}
+            type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') && !contains(github.ref_name, '-') }}
+
+      - name: Build and push multi-arch image
+        uses: docker/build-push-action@v6
+        with:
+          context: docker-ctx
+          file: lockpin/Dockerfile.release
+          platforms: linux/amd64,linux/arm64
+          push: ${{ startsWith(github.ref, 'refs/tags/v') }}
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}
+
+  release:
+    name: Publish GitHub Release
+    needs: [verify, build, docker]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+
+    steps:
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS
+        working-directory: dist
+        run: |
+          sha256sum *.tar.gz > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          PRERELEASE_FLAG=""
+          if [[ "${GITHUB_REF_NAME}" == *-* ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "${GITHUB_REF_NAME}" \
+            dist/*.tar.gz dist/SHA256SUMS \
+            --title "LockPin ${GITHUB_REF_NAME}" \
+            --generate-notes \
+            ${PRERELEASE_FLAG}

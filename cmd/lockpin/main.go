@@ -29,7 +29,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/web"
 )
 
-const version = "1.0.0-dev"
+var version = "1.0.0-dev"
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {

@@ -1,0 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
+# Multi-arch release container image packaging prebuilt dual-engine LockPin binaries
+# (DecentDB + PostgreSQL) and libdecentdb.so on distroless glibc.
+
+FROM gcr.io/distroless/cc-debian13:nonroot
+ARG TARGETARCH
+COPY linux/${TARGETARCH}/bin/lockpin /usr/local/bin/lockpin
+COPY linux/${TARGETARCH}/lib/libdecentdb.so /usr/lib/libdecentdb.so
+COPY linux/${TARGETARCH}/THIRD_PARTY_NOTICES /usr/share/doc/lockpin/THIRD_PARTY_NOTICES
+COPY linux/${TARGETARCH}/LICENSE /usr/share/doc/lockpin/LICENSE
+USER nonroot:nonroot
+EXPOSE 8080
+ENTRYPOINT ["/usr/local/bin/lockpin", "serve"]
