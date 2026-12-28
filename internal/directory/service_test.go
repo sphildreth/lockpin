@@ -18,6 +18,9 @@ func newTestStore(t *testing.T) storage.Provider {
 	t.Helper()
 	ctx := context.Background()
 	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "test.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

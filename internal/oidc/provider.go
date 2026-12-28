@@ -170,7 +170,7 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 				ApplicationID: app.ID, IPAddr: clientIP, Outcome: storage.AuditOutcomeDenied,
 				ReasonCode: check.Reason, MetadataJSON: "{}",
 			})
-			writeOIDCError(w, http.StatusForbidden, "access_denied", "user is not authorized for this application")
+			redirectError(w, r, redirectURI, state, "access_denied", "user is not authorized for this application")
 			return
 		}
 		assur := access.EvaluateAssurance(app, sess, now)
@@ -178,6 +178,18 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 			p.issueCodeRedirect(w, r, app, client, sess, principal, redirectURI, state, nonce, scopes, codeChallenge, codeChallengeMeth, now, clientIP)
 			return
 		}
+		if prompt == "none" {
+			redirectError(w, r, redirectURI, state, "interaction_required", "additional authentication required")
+			return
+		}
+	}
+	if prompt == "none" {
+		if sessErr != nil {
+			redirectError(w, r, redirectURI, state, "login_required", "user authentication is required")
+		} else {
+			redirectError(w, r, redirectURI, state, "interaction_required", "user interaction is required")
+		}
+		return
 	}
 
 	// Start server-side pending transaction and redirect browser to /login?tx=<id>.
@@ -242,7 +254,7 @@ func (p *Provider) HandleAuthorizeResume(w http.ResponseWriter, r *http.Request)
 	}
 	check, err := p.access.CheckAccess(ctx, principal.ID, app.ID, sess.AuthSource)
 	if err != nil || !check.Allowed {
-		writeOIDCError(w, http.StatusForbidden, "access_denied", "user is not authorized for this application")
+		redirectError(w, r, payload.RedirectURI, payload.State, "access_denied", "user is not authorized for this application")
 		return
 	}
 	if assur := access.EvaluateAssurance(app, sess, now); !assur.Satisfied {
@@ -355,6 +367,10 @@ func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
 }
 
 func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, app storage.Application, client storage.OIDCClient, now time.Time, clientIP string) {
+	if !exactMatch(client.GrantTypes, "authorization_code") {
+		writeOIDCError(w, http.StatusBadRequest, "unauthorized_client", "authorization_code grant not enabled")
+		return
+	}
 	ctx := r.Context()
 	rawCode := strings.TrimSpace(r.Form.Get("code"))
 	redirectURI := strings.TrimSpace(r.Form.Get("redirect_uri"))
@@ -409,6 +425,10 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 }
 
 func (p *Provider) handleRefreshGrant(w http.ResponseWriter, r *http.Request, app storage.Application, client storage.OIDCClient, now time.Time, clientIP string) {
+	if !exactMatch(client.GrantTypes, "refresh_token") {
+		writeOIDCError(w, http.StatusBadRequest, "unauthorized_client", "refresh_token grant not enabled")
+		return
+	}
 	ctx := r.Context()
 	rawPresented := strings.TrimSpace(r.Form.Get("refresh_token"))
 	if rawPresented == "" {
@@ -426,26 +446,28 @@ func (p *Provider) handleRefreshGrant(w http.ResponseWriter, r *http.Request, ap
 	}
 
 	rotated, err := p.store.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
-		PresentedTokenSHA256: lockcrypto.HashTokenSHA256(rawPresented),
-		NewTokenSHA256:       newHash,
-		NewExpiresAt:         now.Add(refreshTTL),
-		Now:                  now,
-		ClientIP:             clientIP,
+		PresentedTokenSHA256:  lockcrypto.HashTokenSHA256(rawPresented),
+		NewTokenSHA256:        newHash,
+		NewExpiresAt:          now.Add(refreshTTL),
+		Now:                   now,
+		ClientIP:              clientIP,
+		ExpectedApplicationID: app.ID,
 	})
 	if err != nil {
 		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 		return
 	}
-	if rotated.ApplicationID != app.ID {
-		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "refresh token does not belong to this client")
-		return
-	}
 	p.issueTokenResponse(w, ctx, app, client, rotated.SubjectPrincipalID, rotated.ActorPrincipalID, rotated.AuthSource, rotated.Scopes, rotated.AMR, rotated.AuthTime, "", newRaw, now)
 }
 
-func (p *Provider) handleClientCredentialsGrant(w http.ResponseWriter, _ *http.Request, app storage.Application, client storage.OIDCClient, now time.Time) {
+func (p *Provider) handleClientCredentialsGrant(w http.ResponseWriter, r *http.Request, app storage.Application, client storage.OIDCClient, now time.Time) {
 	if client.ClientType != "confidential" || !exactMatch(client.GrantTypes, "client_credentials") {
 		writeOIDCError(w, http.StatusBadRequest, "unauthorized_client", "client_credentials grant not enabled")
+		return
+	}
+	principal, err := p.store.GetPrincipalByUsername(r.Context(), client.ClientID)
+	if err != nil || principal.Kind != storage.PrincipalKindService || principal.Status != storage.PrincipalStatusActive {
+		writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "no active service principal for client")
 		return
 	}
 	ttl := time.Duration(client.AccessTokenTTLSeconds) * time.Second
@@ -453,12 +475,13 @@ func (p *Provider) handleClientCredentialsGrant(w http.ResponseWriter, _ *http.R
 		ttl = 15 * time.Minute
 	}
 	claims := map[string]any{
-		"iss": p.cfg.Issuer,
-		"sub": client.ClientID,
-		"aud": client.ClientID,
-		"iat": now.Unix(),
-		"exp": now.Add(ttl).Unix(),
-		"jti": lockcrypto.NewUUIDv7(),
+		"iss":       p.cfg.Issuer,
+		"sub":       principal.ID,
+		"aud":       client.ClientID,
+		"token_use": "access",
+		"iat":       now.Unix(),
+		"exp":       now.Add(ttl).Unix(),
+		"jti":       lockcrypto.NewUUIDv7(),
 	}
 	at, err := p.keys.SignJWT(client.SigningAlg, claims)
 	if err != nil {
@@ -508,12 +531,13 @@ func (p *Provider) issueTokenResponse(
 	})
 
 	idClaims := map[string]any{
-		"iss": p.cfg.Issuer,
-		"sub": principal.ID,
-		"aud": client.ClientID,
-		"iat": now.Unix(),
-		"exp": now.Add(atTTL).Unix(),
-		"jti": lockcrypto.NewUUIDv7(),
+		"iss":       p.cfg.Issuer,
+		"sub":       principal.ID,
+		"aud":       client.ClientID,
+		"token_use": "id",
+		"iat":       now.Unix(),
+		"exp":       now.Add(atTTL).Unix(),
+		"jti":       lockcrypto.NewUUIDv7(),
 	}
 	if nonce != "" {
 		idClaims["nonce"] = nonce
@@ -523,13 +547,14 @@ func (p *Provider) issueTokenResponse(
 	}
 
 	atClaims := map[string]any{
-		"iss":   p.cfg.Issuer,
-		"sub":   principal.ID,
-		"aud":   client.ClientID,
-		"iat":   now.Unix(),
-		"exp":   now.Add(atTTL).Unix(),
-		"jti":   lockcrypto.NewUUIDv7(),
-		"scope": strings.Join(scopes, " "),
+		"iss":       p.cfg.Issuer,
+		"sub":       principal.ID,
+		"aud":       client.ClientID,
+		"token_use": "access",
+		"iat":       now.Unix(),
+		"exp":       now.Add(atTTL).Unix(),
+		"jti":       lockcrypto.NewUUIDv7(),
+		"scope":     strings.Join(scopes, " "),
 	}
 	for k, v := range shaped {
 		atClaims[k] = v
@@ -573,6 +598,22 @@ func (p *Provider) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "invalid or expired token")
 		return
 	}
+	if use, _ := claims["token_use"].(string); use != "access" {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "access token required")
+		return
+	}
+	aud, _ := claims["aud"].(string)
+	if aud == "" {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "missing token audience")
+		return
+	}
+	if app, _, err := p.access.GetApplicationByClientID(r.Context(), aud); err != nil || !app.Enabled || app.Mode != storage.AppModeOIDC {
+		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
+		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "unknown or disabled client")
+		return
+	}
 	sub, _ := claims["sub"].(string)
 	principal, err := p.store.GetPrincipalByID(r.Context(), sub)
 	if err != nil || principal.Status != storage.PrincipalStatusActive {
@@ -580,20 +621,26 @@ func (p *Provider) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_token", "principal disabled or not found")
 		return
 	}
-	groups, _ := p.store.ListPrincipalGroups(r.Context(), principal.ID)
-	slugs := make([]string, len(groups))
-	for i, g := range groups {
-		slugs[i] = g.Slug
-	}
+	scopeStr, _ := claims["scope"].(string)
+	scopes := strings.Fields(scopeStr)
 	out := map[string]any{
-		"sub":                principal.ID,
-		"preferred_username": principal.Username,
-		"name":               principal.DisplayName,
-		"groups":             slugs,
+		"sub": principal.ID,
 	}
-	if principal.Email != "" {
+	if exactMatch(scopes, "profile") {
+		out["preferred_username"] = principal.Username
+		out["name"] = principal.DisplayName
+	}
+	if exactMatch(scopes, "email") && principal.Email != "" {
 		out["email"] = principal.Email
 		out["email_verified"] = principal.EmailVerified
+	}
+	if exactMatch(scopes, "groups") {
+		groups, _ := p.store.ListPrincipalGroups(r.Context(), principal.ID)
+		slugs := make([]string, len(groups))
+		for i, g := range groups {
+			slugs[i] = g.Slug
+		}
+		out["groups"] = slugs
 	}
 	writeJSON(w, http.StatusOK, out)
 }

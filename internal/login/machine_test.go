@@ -25,6 +25,9 @@ func setupLogin(t *testing.T) (*Service, storage.Provider, *directory.Service, *
 	t.Helper()
 	ctx := context.Background()
 	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "login.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -152,5 +155,46 @@ func TestInspectTransactionIncludesAppIconURL(t *testing.T) {
 	}
 	if st.AppDisplayName != "Grafana" || st.AppIconURL != "https://cdn.example.com/grafana.png" {
 		t.Fatalf("expected Grafana branding metadata, got %+v", st)
+	}
+}
+
+func TestSessionSlidingIdleAndMaxLifetime(t *testing.T) {
+	ctx := context.Background()
+	svc, _, dir, _, _ := setupLogin(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	u, err := dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "slider", DisplayName: "Slider",
+		Password: "correct horse battery",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	raw, sess, err := svc.CreateSession(ctx, u.ID, "local", []string{"pwd"}, &now, nil, nil, "127.0.0.1", "ua", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !sess.ExpiresAt.Equal(now.Add(168 * time.Hour)) {
+		t.Fatalf("expected ExpiresAt capped at session_max_lifetime (168h), got %v", sess.ExpiresAt.Sub(now))
+	}
+
+	// Active use at +2h slides LastSeenAt forward.
+	later := now.Add(2 * time.Hour)
+	updated, _, err := svc.ValidateSession(ctx, raw, later)
+	if err != nil {
+		t.Fatalf("expected session valid at +2h, got %v", err)
+	}
+	if !updated.LastSeenAt.Equal(later) {
+		t.Fatalf("expected LastSeenAt to slide to +2h, got %v", updated.LastSeenAt)
+	}
+
+	// Idle past 12h (from +2h -> +15h) must fail even though max lifetime is 168h.
+	if _, _, err := svc.ValidateSession(ctx, raw, later.Add(13*time.Hour)); err == nil {
+		t.Fatal("expected idle session to expire after session_idle_timeout")
+	}
+
+	// Absolute cap at 168h must expire even if active 1m before.
+	if _, _, err := svc.ValidateSession(ctx, raw, now.Add(168*time.Hour+time.Second)); err == nil {
+		t.Fatal("expected session to expire after session_max_lifetime")
 	}
 }

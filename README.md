@@ -233,6 +233,15 @@ flowchart TD
 ## Development
 
 ```sh
+# Run the full fail-fast quality gate before committing/pushing
+make prechecks
+
+# Fast static checks only (toolchain, hygiene, SPDX, gofmt, go vet, UI typecheck)
+make prechecks-quick
+
+# Install as a git pre-commit hook (optional)
+./scripts/do-prechecks.py --install-hook
+
 # Rebuild embedded React + Mantine SPA into internal/web/dist/
 make ui-build
 

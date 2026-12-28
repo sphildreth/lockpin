@@ -90,7 +90,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		Username string `json:"username"`
 		Password string `json:"password"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -113,7 +113,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.SessionTokenRaw != "" {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionIdleTimeout.Std().Seconds()))
+		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	}
 	if res.State.Step == login.StepComplete && res.State.Kind != login.TxKindOIDC {
 		ClearTxCookie(w, s.cfg.IsHTTPS())
@@ -125,7 +125,7 @@ func (s *Server) handleAuthTOTP(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Code string `json:"code"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -140,7 +140,7 @@ func (s *Server) handleAuthTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.SessionTokenRaw != "" {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionIdleTimeout.Std().Seconds()))
+		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	}
 	if res.State.Step == login.StepComplete && res.State.Kind != login.TxKindOIDC {
 		ClearTxCookie(w, s.cfg.IsHTTPS())
@@ -152,7 +152,7 @@ func (s *Server) handleAuthRecovery(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Code string `json:"code"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -163,7 +163,7 @@ func (s *Server) handleAuthRecovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if res.SessionTokenRaw != "" {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionIdleTimeout.Std().Seconds()))
+		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	}
 	if res.State.Step == login.StepComplete && res.State.Kind != login.TxKindOIDC {
 		ClearTxCookie(w, s.cfg.IsHTTPS())
@@ -202,7 +202,7 @@ func (s *Server) handleAuthWebAuthnFinish(w http.ResponseWriter, r *http.Request
 		return
 	}
 	if res.SessionTokenRaw != "" {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionIdleTimeout.Std().Seconds()))
+		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	}
 	if res.State.Step == login.StepComplete && res.State.Kind != login.TxKindOIDC {
 		ClearTxCookie(w, s.cfg.IsHTTPS())
@@ -218,7 +218,7 @@ func (s *Server) handleAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		Email       string `json:"email"`
 		Password    string `json:"password"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -226,14 +226,11 @@ func (s *Server) handleAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invitation token is required")
 		return
 	}
-	// First active user enrolled via bootstrap invitation becomes system admin if no admins exist yet.
-	makeAdmin := false
-	if principals, err := s.dir.ListPrincipals(r.Context()); err == nil && len(principals) == 0 {
-		makeAdmin = true
-	}
+	// Bootstrap invitations (created_by IS NULL) atomically grant system admin inside
+	// ConsumeInvitation when no principals exist yet; normal invites never self-promote.
 	res, err := s.login.EnrollWithInvitation(
 		r.Context(), req.Token, req.Username, req.DisplayName, req.Email, req.Password,
-		ClientIP(r, s.cfg), r.UserAgent(), makeAdmin, time.Now().UTC(),
+		ClientIP(r, s.cfg), r.UserAgent(), false, time.Now().UTC(),
 	)
 	if err != nil {
 		switch {
@@ -246,6 +243,6 @@ func (s *Server) handleAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		}
 		return
 	}
-	SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionIdleTimeout.Std().Seconds()))
+	SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	writeJSON(w, http.StatusOK, res.State)
 }

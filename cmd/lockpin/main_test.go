@@ -26,6 +26,9 @@ func writeKeyFile(t *testing.T, dir string) (string, string) {
 }
 
 func TestCLIFailClosedStartup_T08(t *testing.T) {
+	if strings.Contains(compiledProviders, "nodecentdb") {
+		t.Skip("decentdb disabled in this build")
+	}
 	dir := t.TempDir()
 	keyPath, _ := writeKeyFile(t, dir)
 	missingDB := filepath.Join(dir, "missing.ddb")
@@ -57,6 +60,9 @@ func TestCLIFailClosedStartup_T08(t *testing.T) {
 }
 
 func TestCLIBootstrapDoctorBackupVerifyAndNotices_T13_T24(t *testing.T) {
+	if strings.Contains(compiledProviders, "nodecentdb") {
+		t.Skip("decentdb disabled in this build")
+	}
 	dir := t.TempDir()
 	keyPath, _ := writeKeyFile(t, dir)
 	dbPath := filepath.Join(dir, "lockpin.ddb")
@@ -219,6 +225,9 @@ func TestCLIKeygenPermissionsAndNoOverwrite(t *testing.T) {
 }
 
 func TestCLIMigrateIdempotentAndVersion(t *testing.T) {
+	if strings.Contains(compiledProviders, "nodecentdb") {
+		t.Skip("decentdb disabled in this build")
+	}
 	dir := t.TempDir()
 	keyPath, _ := writeKeyFile(t, dir)
 	dbPath := filepath.Join(dir, "lockpin.ddb")

@@ -1,0 +1,14 @@
+.git
+.github
+bin/
+data/
+*.key
+*.ddb
+*.ddb-wal
+*.ddb.lock
+*.log
+.env
+.env.*
+ui/node_modules/
+ui/dist/
+coverage.out

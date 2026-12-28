@@ -77,6 +77,10 @@ jobs:
           npm run typecheck
           npm run build
 
+      - name: Verify committed SPA dist is up to date
+        working-directory: lockpin
+        run: git diff --exit-code -- internal/web/dist
+
       - name: Set up Go
         uses: actions/setup-go@v5
         with:
@@ -96,6 +100,7 @@ jobs:
           go vet ./...
           go test -race -count=1 ./...
           CGO_ENABLED=0 go vet -tags nodecentdb ./...
+          CGO_ENABLED=0 go test -tags nodecentdb -count=1 ./...
 
   build:
     name: Build (${{ matrix.goarch }})

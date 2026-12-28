@@ -1399,6 +1399,9 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
 		&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
 	if err == nil {
+		if params.ExpectedApplicationID != "" && replayApp != params.ExpectedApplicationID {
+			return storage.RotatedRefreshToken{}, storage.ErrClientMismatch
+		}
 		if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1 WHERE family_id=$2 AND revoked_at IS NULL`, now, replayFamily); err != nil {
 			return storage.RotatedRefreshToken{}, err
 		}
@@ -1429,6 +1432,9 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	}
 	if err != nil {
 		return storage.RotatedRefreshToken{}, err
+	}
+	if params.ExpectedApplicationID != "" && g.ApplicationID != params.ExpectedApplicationID {
+		return storage.RotatedRefreshToken{}, storage.ErrClientMismatch
 	}
 	if principalStatus != storage.PrincipalStatusActive {
 		return storage.RotatedRefreshToken{}, storage.ErrPrincipalDisabled
@@ -1670,11 +1676,11 @@ func (s *Store) ConsumeInvitation(ctx context.Context, params storage.ConsumeInv
 	defer func() { _ = tx.Rollback() }()
 
 	var inv storage.Invitation
-	var pid sql.NullString
+	var pid, createdBy sql.NullString
 	var pgJSON string
 	var consumed sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT id, principal_id, preset_groups_json, expires_at, consumed_at FROM invitations WHERE token_sha256=$1 FOR UPDATE`, params.TokenSHA256).Scan(
-		&inv.ID, &pid, &pgJSON, &inv.ExpiresAt, &consumed)
+	err = tx.QueryRowContext(ctx, `SELECT id, principal_id, preset_groups_json, created_by, expires_at, consumed_at FROM invitations WHERE token_sha256=$1 FOR UPDATE`, params.TokenSHA256).Scan(
+		&inv.ID, &pid, &pgJSON, &createdBy, &inv.ExpiresAt, &consumed)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.ConsumeInvitationResult{}, storage.ErrNotFound
 	}
@@ -1713,8 +1719,15 @@ func (s *Store) ConsumeInvitation(ctx context.Context, params storage.ConsumeInv
 		}
 		p.UsernameNorm = storage.NormalizeUsername(p.Username)
 		p.Status = storage.PrincipalStatusActive
-		if params.MakeSystemAdmin {
-			p.IsSystemAdmin = true
+		p.IsSystemAdmin = false
+		if params.MakeSystemAdmin || !createdBy.Valid || createdBy.String == "" {
+			var principalCount int
+			if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM principals`).Scan(&principalCount); err != nil {
+				return storage.ConsumeInvitationResult{}, err
+			}
+			if params.MakeSystemAdmin || principalCount == 0 {
+				p.IsSystemAdmin = true
+			}
 		}
 		p.CreatedAt = now
 		p.UpdatedAt = now

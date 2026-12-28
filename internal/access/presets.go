@@ -10,20 +10,20 @@ import (
 
 // PresetTemplate describes a validated application configuration preset.
 type PresetTemplate struct {
-	ID                     string   `json:"id"`
-	Name                   string   `json:"name"`
-	Description            string   `json:"description"`
-	Mode                   string   `json:"mode"`
-	AssurancePolicy        string   `json:"assurance_policy"`
-	MaxAuthAgeSeconds      *int     `json:"max_auth_age_seconds,omitempty"`
-	ClientType             string   `json:"client_type,omitempty"`
-	RequirePKCE            bool     `json:"require_pkce"`
-	SigningAlg             string   `json:"signing_alg,omitempty"`
-	GrantTypes             []string `json:"grant_types,omitempty"`
-	AccessTokenTTLSeconds  int      `json:"access_token_ttl_seconds,omitempty"`
-	RefreshTokenTTLSeconds int      `json:"refresh_token_ttl_seconds,omitempty"`
+	ID                     string        `json:"id"`
+	Name                   string        `json:"name"`
+	Description            string        `json:"description"`
+	Mode                   string        `json:"mode"`
+	AssurancePolicy        string        `json:"assurance_policy"`
+	MaxAuthAgeSeconds      *int          `json:"max_auth_age_seconds,omitempty"`
+	ClientType             string        `json:"client_type,omitempty"`
+	RequirePKCE            bool          `json:"require_pkce"`
+	SigningAlg             string        `json:"signing_alg,omitempty"`
+	GrantTypes             []string      `json:"grant_types,omitempty"`
+	AccessTokenTTLSeconds  int           `json:"access_token_ttl_seconds,omitempty"`
+	RefreshTokenTTLSeconds int           `json:"refresh_token_ttl_seconds,omitempty"`
 	ClaimsMapping          ClaimsMapping `json:"claims_mapping"`
-	SetupNotes             []string `json:"setup_notes"`
+	SetupNotes             []string      `json:"setup_notes"`
 }
 
 func intPtr(v int) *int { return &v }

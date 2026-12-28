@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -24,6 +25,9 @@ import (
 func TestForwardAuthAndProxyTrust_T18(t *testing.T) {
 	ctx := context.Background()
 	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "fw.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}

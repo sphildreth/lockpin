@@ -114,17 +114,38 @@ func (s *Server) handleAccountRevokeSession(w http.ResponseWriter, r *http.Reque
 }
 
 func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
-	_, p, _ := s.currentSession(r)
+	ctx := r.Context()
+	currentSess, p, _ := s.currentSession(r)
 	var req struct {
-		NewPassword string `json:"new_password"`
+		CurrentPassword string `json:"current_password"`
+		NewPassword     string `json:"new_password"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	if err := s.passwords.Set(r.Context(), p.ID, req.NewPassword, p.ID, ClientIP(r, s.cfg)); err != nil {
+	if _, err := s.store.GetPasswordCredential(ctx, p.ID); err == nil {
+		if req.CurrentPassword == "" {
+			writeAPIError(w, http.StatusBadRequest, "current password is required")
+			return
+		}
+		ok, err := s.passwords.Verify(ctx, p.ID, req.CurrentPassword)
+		if err != nil || !ok {
+			writeAPIError(w, http.StatusUnauthorized, "current password is incorrect")
+			return
+		}
+	}
+	if err := s.passwords.Set(ctx, p.ID, req.NewPassword, p.ID, ClientIP(r, s.cfg)); err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
+	}
+	now := time.Now().UTC()
+	if sessions, err := s.store.ListPrincipalSessions(ctx, p.ID, now); err == nil {
+		for _, sess := range sessions {
+			if sess.ID != currentSess.ID {
+				_ = s.store.RevokeSession(ctx, sess.ID, now)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
 }
@@ -149,7 +170,7 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 		Secret string `json:"secret"`
 		Code   string `json:"code"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}

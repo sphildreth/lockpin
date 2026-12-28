@@ -75,6 +75,7 @@ export function AccountPage() {
   const [error, setError] = useState('');
 
   const [passkeyName, setPasskeyName] = useState('');
+  const [currentPassword, setCurrentPassword] = useState('');
   const [newPassword, setNewPassword] = useState('');
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qr_png_base64: string } | null>(null);
   const [totpCode, setTotpCode] = useState('');
@@ -121,10 +122,15 @@ export function AccountPage() {
     try {
       await apiRequest('/api/v1/account/password', {
         method: 'POST',
-        body: JSON.stringify({ new_password: newPassword }),
+        body: JSON.stringify({
+          current_password: currentPassword,
+          new_password: newPassword,
+        }),
       });
+      setCurrentPassword('');
       setNewPassword('');
-      setMessage('Password updated.');
+      setMessage('Password updated. Other active sessions have been signed out.');
+      await loadAll();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update password');
     }
@@ -449,6 +455,13 @@ export function AccountPage() {
                     <form onSubmit={onChangePassword}>
                       <Stack gap="sm">
                         <Title order={5}>Change Password</Title>
+                        <PasswordInput
+                          label="Current password"
+                          autoComplete="current-password"
+                          required
+                          value={currentPassword}
+                          onChange={(e) => setCurrentPassword(e.currentTarget.value)}
+                        />
                         <PasswordInput
                           label="New password (minimum 12 characters)"
                           autoComplete="new-password"

@@ -293,13 +293,13 @@ type CreatePrincipalParams struct {
 
 // ConsumeInvitationParams specifies an atomic invitation consumption request.
 type ConsumeInvitationParams struct {
-	TokenSHA256        []byte
-	Now                time.Time
-	Principal          *Principal // Used when invitation has no pre-bound PrincipalID.
-	PasswordHash       string
-	MakeSystemAdmin    bool
-	ClientIP           string
-	AuditMetadataJSON  string
+	TokenSHA256       []byte
+	Now               time.Time
+	Principal         *Principal // Used when invitation has no pre-bound PrincipalID.
+	PasswordHash      string
+	MakeSystemAdmin   bool
+	ClientIP          string
+	AuditMetadataJSON string
 }
 
 // ConsumeInvitationResult is returned on successful invitation redemption.
@@ -346,11 +346,12 @@ type RedeemedGrant struct {
 
 // RotateRefreshTokenParams rotates a refresh token atomically within its family.
 type RotateRefreshTokenParams struct {
-	PresentedTokenSHA256 []byte
-	NewTokenSHA256       []byte
-	NewExpiresAt         time.Time
-	Now                  time.Time
-	ClientIP             string
+	PresentedTokenSHA256  []byte
+	NewTokenSHA256        []byte
+	NewExpiresAt          time.Time
+	Now                   time.Time
+	ClientIP              string
+	ExpectedApplicationID string
 }
 
 // RotatedRefreshToken contains the updated grant metadata after rotation.

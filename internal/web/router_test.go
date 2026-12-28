@@ -7,6 +7,7 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"path/filepath"
@@ -28,6 +29,9 @@ func newTestServer(t *testing.T) (http.Handler, storage.Provider, string) {
 	t.Helper()
 	ctx := context.Background()
 	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "web.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -521,7 +525,7 @@ func TestAdminPrincipalDetailAndSessionRevocation(t *testing.T) {
 
 	w = doJSON(http.MethodPost, "/api/v1/admin/applications", map[string]any{
 		"slug": "narravo", "display_name": "Narravo", "mode": "oidc", "preset": "custom",
-		"redirect_uris": []string{"https://narravo.example.com/api/auth/callback/lockpin"},
+		"redirect_uris":  []string{"https://narravo.example.com/api/auth/callback/lockpin"},
 		"show_in_portal": true, "enabled": true,
 	}, adminCookie)
 	var app struct{ ID string }
@@ -639,5 +643,91 @@ func TestAdminPrincipalDetailAndSessionRevocation(t *testing.T) {
 	auditW := doJSON(http.MethodGet, "/api/v1/admin/audit?event_type=admin.sessions.revoke_all", nil, adminCookie)
 	if auditW.Code != http.StatusOK || !strings.Contains(auditW.Body.String(), bob.ID) {
 		t.Fatalf("expected revoke_all audit event for bob, got %d %s", auditW.Code, auditW.Body.String())
+	}
+}
+
+func TestPasswordChangeRequiresCurrentAndRevokesOtherSessions(t *testing.T) {
+	h, _, rawInv := newTestServer(t)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	doJSON := func(method, path string, body any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Verify CSP omits trailing '*' on form-action.
+	w := doJSON(http.MethodGet, "/healthz", nil)
+	if csp := w.Header().Get("Content-Security-Policy"); strings.Contains(csp, "form-action 'self' *") || !strings.Contains(csp, "form-action 'self'") {
+		t.Fatalf("expected strict form-action 'self' in CSP, got %q", csp)
+	}
+
+	// Enroll admin via bootstrap invitation (created_by IS NULL -> atomic system admin).
+	w = doJSON(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice",
+		"email": "alice@example.com", "password": "old secret password",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("enroll failed: %d %s", w.Code, w.Body.String())
+	}
+	var sess1 *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			sess1 = c
+		}
+	}
+	// Second concurrent/separate session for Alice.
+	w = doJSON(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "alice", "password": "old secret password",
+	})
+	var sess2 *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			sess2 = c
+		}
+	}
+
+	// Missing current password -> 400.
+	if w := doJSON(http.MethodPost, "/api/v1/account/password", map[string]string{
+		"new_password": "new secret password 123",
+	}, sess1); w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 without current_password, got %d %s", w.Code, w.Body.String())
+	}
+	// Wrong current password -> 401.
+	if w := doJSON(http.MethodPost, "/api/v1/account/password", map[string]string{
+		"current_password": "wrong password", "new_password": "new secret password 123",
+	}, sess1); w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 with wrong current_password, got %d %s", w.Code, w.Body.String())
+	}
+	// Valid change -> 200, sess1 remains valid, sess2 is revoked.
+	if w := doJSON(http.MethodPost, "/api/v1/account/password", map[string]string{
+		"current_password": "old secret password", "new_password": "new secret password 123",
+	}, sess1); w.Code != http.StatusOK {
+		t.Fatalf("expected 200 on password change, got %d %s", w.Code, w.Body.String())
+	}
+	var s1, s2 struct{ Authenticated bool }
+	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/v1/session", nil, sess1).Body.Bytes(), &s1)
+	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/v1/session", nil, sess2).Body.Bytes(), &s2)
+	if !s1.Authenticated {
+		t.Fatal("expected current session to remain authenticated")
+	}
+	if s2.Authenticated {
+		t.Fatal("expected other session to be revoked after password change")
 	}
 }

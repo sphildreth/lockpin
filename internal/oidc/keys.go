@@ -131,12 +131,13 @@ func (m *KeyManager) VerifyStartup(ctx context.Context) error {
 }
 
 // SignJWT signs claims as a compact JWS using the active key for alg (RS256 or EdDSA).
+// Refuses to silently fall back to a different algorithm when alg has no active key.
 func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) {
+	if alg == "" {
+		alg = string(lockcrypto.AlgRS256)
+	}
 	m.mu.RLock()
 	lk := m.active[alg]
-	if lk == nil {
-		lk = m.active[string(lockcrypto.AlgRS256)]
-	}
 	m.mu.RUnlock()
 	if lk == nil || lk.signer == nil {
 		return "", fmt.Errorf("no active signing key for algorithm %q", alg)

@@ -46,18 +46,19 @@ var (
 // TxPayload stores validated server-side request metadata inside pending_auth_transactions.
 // Never accept arbitrary redirect URLs from the browser client.
 type TxPayload struct {
-	Kind                string   `json:"kind"`
-	ClientID            string   `json:"client_id,omitempty"`
-	RedirectURI         string   `json:"redirect_uri,omitempty"`
-	State               string   `json:"state,omitempty"`
-	Nonce               string   `json:"nonce,omitempty"`
-	Scopes              []string `json:"scopes,omitempty"`
-	CodeChallenge       string   `json:"code_challenge,omitempty"`
-	CodeChallengeMethod string   `json:"code_challenge_method,omitempty"`
-	Prompt              string   `json:"prompt,omitempty"`
-	ForwardURL          string   `json:"forward_url,omitempty"`
-	AppDisplayName      string   `json:"app_display_name,omitempty"`
-	AppIconURL          string   `json:"app_icon_url,omitempty"`
+	Kind                string     `json:"kind"`
+	ClientID            string     `json:"client_id,omitempty"`
+	RedirectURI         string     `json:"redirect_uri,omitempty"`
+	State               string     `json:"state,omitempty"`
+	Nonce               string     `json:"nonce,omitempty"`
+	Scopes              []string   `json:"scopes,omitempty"`
+	CodeChallenge       string     `json:"code_challenge,omitempty"`
+	CodeChallengeMethod string     `json:"code_challenge_method,omitempty"`
+	Prompt              string     `json:"prompt,omitempty"`
+	ForwardURL          string     `json:"forward_url,omitempty"`
+	AppDisplayName      string     `json:"app_display_name,omitempty"`
+	AppIconURL          string     `json:"app_icon_url,omitempty"`
+	PasswordAuthAt      *time.Time `json:"password_auth_at,omitempty"`
 }
 
 // TxState is the safe, non-sensitive state returned to the /login SPA.
@@ -84,13 +85,13 @@ type AuthResult struct {
 
 // Service drives LockPin's login, enrollment, step-up MFA, and session state machine.
 type Service struct {
-	store    storage.Provider
-	dir      *directory.Service
-	access   *access.Service
+	store     storage.Provider
+	dir       *directory.Service
+	access    *access.Service
 	passwords *methods.PasswordVerifier
-	totp     *methods.TOTPService
-	webauthn *methods.WebAuthnService
-	cfg      *config.Config
+	totp      *methods.TOTPService
+	webauthn  *methods.WebAuthnService
+	cfg       *config.Config
 }
 
 // NewService constructs a login Service.
@@ -324,6 +325,11 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 	mfaMethods := s.mfaMethodsFor(ctx, p.ID)
 	tx.AuthenticatedPrincipalID = p.ID
 	tx.CompletedAMR = appendUnique(tx.CompletedAMR, "pwd")
+	pwdAt := now
+	payload.PasswordAuthAt = &pwdAt
+	if b, mErr := json.Marshal(payload); mErr == nil {
+		tx.OIDCParamsJSON = string(b)
+	}
 	if err := s.store.UpdatePendingTx(ctx, tx); err != nil {
 		return AuthResult{}, err
 	}
@@ -401,7 +407,12 @@ func (s *Service) VerifyTOTP(ctx context.Context, rawTxRef, code, clientIP, user
 	amr := appendUnique(tx.CompletedAMR, "otp")
 	var lastPwd *time.Time
 	if contains(amr, "pwd") {
-		lastPwd = &now
+		if payload.PasswordAuthAt != nil {
+			t := *payload.PasswordAuthAt
+			lastPwd = &t
+		} else {
+			lastPwd = &now
+		}
 	}
 	return s.completeAuth(ctx, tx, payload, p, amr, lastPwd, &now, nil, clientIP, userAgent, now)
 }
@@ -429,7 +440,12 @@ func (s *Service) VerifyRecoveryCode(ctx context.Context, rawTxRef, code, client
 	amr := appendUnique(tx.CompletedAMR, "recovery")
 	var lastPwd *time.Time
 	if contains(amr, "pwd") {
-		lastPwd = &now
+		if payload.PasswordAuthAt != nil {
+			t := *payload.PasswordAuthAt
+			lastPwd = &t
+		} else {
+			lastPwd = &now
+		}
 	}
 	return s.completeAuth(ctx, tx, payload, p, amr, lastPwd, &now, nil, clientIP, userAgent, now)
 }
@@ -644,7 +660,7 @@ func (s *Service) CreateSession(ctx context.Context, principalID, authSource str
 		LastMFAAt:          lastMFA,
 		LastWebAuthnAt:     lastWebAuthn,
 		LastSeenAt:         now,
-		ExpiresAt:          now.Add(s.cfg.Security.SessionIdleTimeout.Std()),
+		ExpiresAt:          now.Add(s.cfg.Security.SessionMaxLifetime.Std()),
 		IPAddr:             clientIP,
 		UserAgent:          userAgent,
 	}
@@ -669,6 +685,14 @@ func (s *Service) ValidateSession(ctx context.Context, rawToken string, now time
 	}
 	if p.Status != storage.PrincipalStatusActive {
 		return storage.BrowserSession{}, storage.Principal{}, storage.ErrPrincipalDisabled
+	}
+	if idle := s.cfg.Security.SessionIdleTimeout.Std(); idle > 0 && now.Sub(sess.LastSeenAt) > idle {
+		return storage.BrowserSession{}, storage.Principal{}, storage.ErrNotFound
+	}
+	// Slide LastSeenAt on active use (throttled to avoid writing on every request).
+	if now.Sub(sess.LastSeenAt) >= time.Minute {
+		sess.LastSeenAt = now
+		_ = s.store.UpdateSessionActivity(ctx, sess)
 	}
 	return sess, p, nil
 }

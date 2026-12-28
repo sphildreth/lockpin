@@ -21,6 +21,8 @@ var (
 	ErrCodeExpired = errors.New("authorization code expired")
 	// ErrCodeMismatch indicates client_id or redirect_uri did not match the issued code.
 	ErrCodeMismatch = errors.New("authorization code client or redirect_uri mismatch")
+	// ErrClientMismatch indicates a refresh token was presented by a different client.
+	ErrClientMismatch = errors.New("token does not belong to client")
 	// ErrInvitationConsumed indicates an invitation token has already been used.
 	ErrInvitationConsumed = errors.New("invitation already consumed")
 	// ErrInvitationExpired indicates an invitation token has expired.

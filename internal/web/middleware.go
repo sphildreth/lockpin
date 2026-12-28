@@ -25,7 +25,7 @@ func SecurityHeaders(cfg *config.Config) func(http.Handler) http.Handler {
 	if !cfg.IsHTTPS() {
 		imgSrc = "img-src 'self' data: https: http:;"
 	}
-	csp := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " + imgSrc + " font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' *"
+	csp := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " + imgSrc + " font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
@@ -52,7 +52,11 @@ func (s *Server) issueCSRFToken(w http.ResponseWriter, r *http.Request) string {
 	if existing := ReadCookie(r, s.csrfCookieName()); existing != "" && s.verifyCSRFCookie(existing) {
 		return existing
 	}
-	raw, _, _ := crypto.GenerateToken(24)
+	raw, _, err := crypto.GenerateToken(24)
+	if err != nil {
+		s.logger.Error("failed to generate CSRF token", "error", err)
+		return ""
+	}
 	tok := raw + "." + s.signCSRF(raw)
 	http.SetCookie(w, &http.Cookie{
 		Name:     s.csrfCookieName(),
@@ -181,10 +185,25 @@ func (rl *simpleRateLimiter) allow(ip string) bool {
 	now := time.Now()
 	rl.mu.Lock()
 	defer rl.mu.Unlock()
-	if len(rl.entries) > 4096 {
+	if len(rl.entries) >= 4096 {
 		for k, v := range rl.entries {
 			if now.After(v.resetAt) {
 				delete(rl.entries, k)
+			}
+		}
+		if len(rl.entries) >= 4096 {
+			var oldestKey string
+			var oldestTime time.Time
+			first := true
+			for k, v := range rl.entries {
+				if first || v.resetAt.Before(oldestTime) {
+					oldestKey = k
+					oldestTime = v.resetAt
+					first = false
+				}
+			}
+			if !first {
+				delete(rl.entries, oldestKey)
 			}
 		}
 	}
@@ -223,8 +242,8 @@ func writeAPIError(w http.ResponseWriter, status int, msg string) {
 	writeJSON(w, status, map[string]string{"error": msg})
 }
 
-func decodeJSON(r *http.Request, dst any) error {
-	dec := json.NewDecoder(http.MaxBytesReader(nil, r.Body, 1<<20))
+func decodeJSON(w http.ResponseWriter, r *http.Request, dst any) error {
+	dec := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<20))
 	dec.DisallowUnknownFields()
 	return dec.Decode(dst)
 }

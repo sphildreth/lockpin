@@ -1,4 +1,4 @@
-.PHONY: ui-build build build-postgres-only notices verify-foss test vet clean
+.PHONY: ui-build build build-postgres-only notices verify-foss test vet prechecks prechecks-quick clean
 
 ui-build:
 	cd ui && npm run typecheck && npm run build
@@ -19,6 +19,12 @@ test:
 
 vet:
 	go vet ./...
+
+prechecks:
+	python3 scripts/do-prechecks.py
+
+prechecks-quick:
+	python3 scripts/do-prechecks.py --quick
 
 clean:
 	rm -rf bin/ ui/dist/

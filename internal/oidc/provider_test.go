@@ -8,6 +8,7 @@ import (
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"net/url"
@@ -43,6 +44,9 @@ func newTestEnv(t *testing.T) *testEnv {
 	t.Helper()
 	ctx := context.Background()
 	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "oidc.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -164,13 +168,13 @@ func TestOIDCFullLifecycleSecurityAndEntra_T04_T05_T06_T12_T16_T17(t *testing.T)
 		"&redirect_uri=" + url.QueryEscape("https://app.lab.example.com/signin-oidc") +
 		"&state=xyz&nonce=n1&code_challenge=" + challenge + "&code_challenge_method=S256"
 
-	// T04: Deny-by-default before explicit group grant.
+	// T04: Deny-by-default before explicit group grant (RFC 6749 §4.1.2.1 redirect with error=access_denied).
 	req := httptest.NewRequest(http.MethodGet, authURL, nil)
 	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
 	w = httptest.NewRecorder()
 	te.mux.ServeHTTP(w, req)
-	if w.Code != http.StatusForbidden {
-		t.Fatalf("expected 403 deny-by-default, got %d", w.Code)
+	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "error=access_denied") {
+		t.Fatalf("expected 302 error=access_denied deny-by-default, got %d %q", w.Code, w.Header().Get("Location"))
 	}
 
 	// Grant access with app role "Approver".
@@ -381,4 +385,168 @@ func TestExtractClientAuth_BasicAuthUnescaping(t *testing.T) {
 			t.Fatalf("unexpected fallback credentials: id=%q secret=%q", id, secret)
 		}
 	})
+}
+
+func TestOIDCHardening_UserInfoPromptRefreshClientCredsAndSignJWT(t *testing.T) {
+	te := newTestEnv(t)
+	ctx := context.Background()
+
+	appA, err := te.access.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "app-a", DisplayName: "App A", Mode: storage.AppModeOIDC, Preset: "custom",
+		SigningAlg:   "RS256",
+		RedirectURIs: []string{"https://appa.example.com/cb"},
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	appB, err := te.access.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "app-b", DisplayName: "App B", Mode: storage.AppModeOIDC, Preset: "custom",
+		SigningAlg:   "RS256",
+		RedirectURIs: []string{"https://appb.example.com/cb"},
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = te.access.UpsertGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: appA.Application.ID, GroupID: te.group.ID, AppRoles: []string{"user"},
+	}, te.user.ID, "127.0.0.1")
+
+	// prompt=none without session redirects with login_required instead of /login.
+	noneURL := "/oidc/authorize?client_id=app-a&response_type=code&prompt=none&redirect_uri=" +
+		url.QueryEscape("https://appa.example.com/cb") + "&state=s1&code_challenge=" + pkcePair("long-verifier-12345678901234567890") + "&code_challenge_method=S256"
+	req := httptest.NewRequest(http.MethodGet, noneURL, nil)
+	w := httptest.NewRecorder()
+	te.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "error=login_required") {
+		t.Fatalf("expected prompt=none login_required redirect, got %d %q", w.Code, w.Header().Get("Location"))
+	}
+
+	// Authorize app-a with ONLY "openid" scope (no email/profile/groups).
+	verifier := "a-very-long-pkce-code-verifier-string-0987654321"
+	authURL := "/oidc/authorize?client_id=app-a&response_type=code&scope=openid&redirect_uri=" +
+		url.QueryEscape("https://appa.example.com/cb") + "&state=s2&code_challenge=" + pkcePair(verifier) + "&code_challenge_method=S256"
+	req = httptest.NewRequest(http.MethodGet, authURL, nil)
+	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, req)
+	if w.Code != http.StatusFound {
+		t.Fatalf("authorize app-a failed: %d %s", w.Code, w.Body.String())
+	}
+	loc, _ := url.Parse(w.Header().Get("Location"))
+	form := url.Values{
+		"grant_type":    {"authorization_code"},
+		"code":          {loc.Query().Get("code")},
+		"redirect_uri":  {"https://appa.example.com/cb"},
+		"code_verifier": {verifier},
+	}
+	tokReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.SetBasicAuth("app-a", appA.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, tokReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("token exchange failed: %d %s", w.Code, w.Body.String())
+	}
+	var tokResp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &tokResp)
+	idTok := tokResp["id_token"].(string)
+	accessTok := tokResp["access_token"].(string)
+	refreshTok := tokResp["refresh_token"].(string)
+
+	// UserInfo MUST reject ID tokens.
+	uiReq := httptest.NewRequest(http.MethodGet, "/oidc/userinfo", nil)
+	uiReq.Header.Set("Authorization", "Bearer "+idTok)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, uiReq)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 when ID token used at userinfo, got %d %s", w.Code, w.Body.String())
+	}
+
+	// UserInfo MUST gate email/profile/groups by granted scope (only openid was granted).
+	uiReq = httptest.NewRequest(http.MethodGet, "/oidc/userinfo", nil)
+	uiReq.Header.Set("Authorization", "Bearer "+accessTok)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, uiReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 userinfo with access token, got %d %s", w.Code, w.Body.String())
+	}
+	var uiBody map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &uiBody)
+	if uiBody["sub"] != te.user.ID {
+		t.Fatalf("expected sub=%s, got %+v", te.user.ID, uiBody)
+	}
+	if _, ok := uiBody["email"]; ok {
+		t.Fatalf("email claim leaked without email scope: %+v", uiBody)
+	}
+	if _, ok := uiBody["groups"]; ok {
+		t.Fatalf("groups claim leaked without groups scope: %+v", uiBody)
+	}
+
+	// Presenting app-a's refresh token to app-b MUST fail without burning app-a's token.
+	badRefresh := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {refreshTok}}
+	rReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(badRefresh.Encode()))
+	rReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	rReq.SetBasicAuth("app-b", appB.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, rReq)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when wrong client presents refresh token, got %d %s", w.Code, w.Body.String())
+	}
+	// app-a can still rotate its own refresh token cleanly.
+	goodReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(badRefresh.Encode()))
+	goodReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	goodReq.SetBasicAuth("app-a", appA.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, goodReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected app-a refresh token to remain usable after wrong-client attempt, got %d %s", w.Code, w.Body.String())
+	}
+
+	// client_credentials requires an active service principal matching client_id.
+	ccApp, err := te.access.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "svc-app", DisplayName: "Service App", Mode: storage.AppModeOIDC, Preset: "custom",
+		SigningAlg:   "RS256",
+		GrantTypes:   []string{"client_credentials"},
+		RedirectURIs: []string{"https://svc.example.com/cb"},
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccForm := url.Values{"grant_type": {"client_credentials"}}
+	ccReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(ccForm.Encode()))
+	ccReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ccReq.SetBasicAuth("svc-app", ccApp.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, ccReq)
+	if w.Code != http.StatusUnauthorized {
+		t.Fatalf("expected 401 without service principal, got %d %s", w.Code, w.Body.String())
+	}
+	svcPrincipal, err := te.dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindService, Username: "svc-app", DisplayName: "Service Account",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ccReq = httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(ccForm.Encode()))
+	ccReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	ccReq.SetBasicAuth("svc-app", ccApp.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, ccReq)
+	if w.Code != http.StatusOK {
+		t.Fatalf("expected 200 with active service principal, got %d %s", w.Code, w.Body.String())
+	}
+	var ccResp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &ccResp)
+	ccClaims, err := te.keys.VerifyJWT(ccResp["access_token"].(string))
+	if err != nil || ccClaims["sub"] != svcPrincipal.ID || ccClaims["token_use"] != "access" {
+		t.Fatalf("unexpected client_credentials claims: err=%v claims=%+v", err, ccClaims)
+	}
+
+	// SignJWT MUST NOT silently fall back when an unknown/unavailable alg is requested.
+	if _, err := te.keys.SignJWT("ES256", map[string]any{"sub": "x"}); err == nil {
+		t.Fatal("expected SignJWT to error on unavailable algorithm instead of falling back")
+	}
 }

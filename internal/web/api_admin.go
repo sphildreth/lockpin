@@ -63,7 +63,7 @@ func (s *Server) handleAdminUpdatePrincipal(w http.ResponseWriter, r *http.Reque
 		EmailVerified *bool   `json:"email_verified"`
 		IsSystemAdmin *bool   `json:"is_system_admin"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -115,7 +115,7 @@ func (s *Server) handleAdminCreatePrincipal(w http.ResponseWriter, r *http.Reque
 		IsSystemAdmin bool   `json:"is_system_admin"`
 		Password      string `json:"password"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -168,7 +168,7 @@ func (s *Server) handleAdminCreateInvitation(w http.ResponseWriter, r *http.Requ
 		EmailTo      string   `json:"email_to"`
 		TTLHours     int      `json:"ttl_hours"`
 	}
-	_ = decodeJSON(r, &req)
+	_ = decodeJSON(w, r, &req)
 	ttl := 24 * time.Hour
 	if req.TTLHours > 0 && req.TTLHours <= 168 {
 		ttl = time.Duration(req.TTLHours) * time.Hour
@@ -217,7 +217,7 @@ func (s *Server) handleAdminCreateGroup(w http.ResponseWriter, r *http.Request) 
 		DisplayName string `json:"display_name"`
 		Description string `json:"description"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -276,7 +276,7 @@ func (s *Server) handleAdminAddGroupMember(w http.ResponseWriter, r *http.Reques
 	var req struct {
 		PrincipalID string `json:"principal_id"`
 	}
-	if err := decodeJSON(r, &req); err != nil || req.PrincipalID == "" {
+	if err := decodeJSON(w, r, &req); err != nil || req.PrincipalID == "" {
 		writeAPIError(w, http.StatusBadRequest, "principal_id is required")
 		return
 	}
@@ -394,7 +394,7 @@ func (s *Server) handleAdminUpdateApplication(w http.ResponseWriter, r *http.Req
 		RequirePKCE       *bool    `json:"require_pkce"`
 		SigningAlg        *string  `json:"signing_alg"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -527,7 +527,7 @@ func (s *Server) handleAdminCreateApplication(w http.ResponseWriter, r *http.Req
 		RequirePKCE       *bool    `json:"require_pkce"`
 		SigningAlg        string   `json:"signing_alg"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -598,7 +598,7 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 		PrincipalID string   `json:"principal_id"`
 		AppRoles    []string `json:"app_roles"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
@@ -656,7 +656,7 @@ func (s *Server) handleAdminRotateKey(w http.ResponseWriter, r *http.Request) {
 	var req struct {
 		Alg string `json:"alg"`
 	}
-	if err := decodeJSON(r, &req); err != nil {
+	if err := decodeJSON(w, r, &req); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}

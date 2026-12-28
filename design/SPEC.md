@@ -1,6 +1,6 @@
 # LockPin — Technical Architecture & Implementation Specification
 
-28 December 2026 · Version 1.0 · Companion to [PRD.md](PRD.md)
+28 December 2026 · Version 1.0 · Companion to [PROD.md](PROD.md)
 
 ---
 
@@ -50,7 +50,7 @@ lockpin/
 │   ├── access/              # Applications, bookmarks, presets, group bindings, claim builders, assurance policy evaluation
 │   ├── login/               # Stateful login/enrollment/recovery transaction state machine
 │   ├── methods/             # Auth factor verifiers: password, webauthn (go-webauthn), totp (pquerna/otp), recovery codes
-│   ├── oidc/                # Anti-corruption wrapper around zitadel/oidc/v3/pkg/op; JWK rotation & token issuance
+│   ├── oidc/                # Anti-corruption adapter using zitadel/oidc/v3/pkg/oidc types; JWK rotation & token issuance
 │   ├── events/              # Structured audit definitions & background transactional outbox dispatcher (SMTP/webhooks)
 │   ├── web/                 # HTTP mux (go-chi), embedded SPA handler, CSRF, cookies, /api/v1/*, /auth/forward, /notices
 │   └── storage/             # Shared domain errors, Tx unit-of-work contract, provider registry
@@ -62,7 +62,7 @@ lockpin/
 
 ### Strict Dependency Rules
 1. **No Driver Leakage:** Only `internal/storage/decentdb` and `internal/storage/postgres` may import `database/sql` or database drivers. Business packages never touch SQL strings, `sql.Rows`, or driver error codes.
-2. **OIDC Anti-Corruption Layer:** `zitadel/oidc` expects a broad `op.Storage` implementation. `internal/oidc` implements `op.Storage` privately and translates calls into narrow domain outcome interfaces (`CodeRedeemer`, `RefreshRotator`, `SigningKeyReader`, `AccessEvaluator`). No `zitadel/oidc` struct or interface may appear outside `internal/oidc`.
+2. **OIDC Anti-Corruption Layer:** `internal/oidc` uses `github.com/zitadel/oidc/v3/pkg/oidc` protocol types (e.g., discovery and token responses) with direct HTTP handlers wired to narrow domain interfaces (`CodeRedeemer`, `RefreshRotator`, `SigningKeyReader`, `AccessEvaluator`). No `zitadel/oidc` struct or interface may appear outside `internal/oidc`. RP-Initiated Logout accepts both `GET` and `POST` on `/oidc/end_session` per OIDC RP-Initiated Logout 1.0 (forced-logout CSRF risk is low; `post_logout_redirect_uri` is exact-match validated).
 3. **Consumer-Owned Interfaces:** Narrow interfaces live in (or immediately adjacent to) the consuming domain package, not in a monolithic per-table `IRepository` layer.
 
 ---
@@ -284,7 +284,7 @@ type CodeRedeemer interface {
 
 ### 7.3 Security Headers & Trusted Proxies
 * Default response headers:
-  * `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' *` *(Note: `style-src 'unsafe-inline'` or Mantine CSS-modules build configured appropriately; OIDC redirects use HTTP `302`/`303`, not HTML forms, unless `form_post` response mode is enabled).*
+  * `Content-Security-Policy: default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: https:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'` *(Note: `http:` is added to `img-src` only in non-HTTPS local dev mode; OIDC redirects use HTTP `302`/`303`, not HTML forms).*
   * `Strict-Transport-Security: max-age=63072000; includeSubDomains`
   * `X-Content-Type-Options: nosniff`
   * `Referrer-Policy: no-referrer`
@@ -406,8 +406,9 @@ LockPin requires 100% OSI-approved Free and Open-Source licensing across every c
 
 | Layer | Component | Version Baseline | License |
 | :--- | :--- | :--- | :--- |
-| **Core Language** | Go Standard Library & Toolchain | Go 1.24+ (pinned in CI) | BSD-3-Clause |
-| **OIDC Engine** | `github.com/zitadel/oidc/v3` | `v3.57.1` | Apache-2.0 |
+| **Core Language** | Go Standard Library & Toolchain | Go 1.27.2+ (pinned in CI via `go.mod`) | BSD-3-Clause |
+| **OIDC Types** | `github.com/zitadel/oidc/v3` (`pkg/oidc` types only) | `v3.57.1` | Apache-2.0 |
+| **JOSE / JWT** | `github.com/go-jose/go-jose/v4` | `v4.1.9` | Apache-2.0 |
 | **WebAuthn / Passkeys** | `github.com/go-webauthn/webauthn` | `v0.18.2` | BSD-3-Clause |
 | **TOTP** | `github.com/pquerna/otp` | `v1.5.0` | Apache-2.0 |
 | **PostgreSQL Driver** | `github.com/jackc/pgx/v5` | `v5.11.0` | MIT |
