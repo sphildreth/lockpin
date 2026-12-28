@@ -1,1 +1,255 @@
-# lockpin
+<p align="center">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="assets/svg/logo-horizontal-dark.svg" />
+    <source media="(prefers-color-scheme: light)" srcset="assets/svg/logo-horizontal-light.svg" />
+    <img src="assets/svg/logo-horizontal-light.svg" alt="LockPin logo" width="420" />
+  </picture>
+</p>
+
+<h1 align="center">LockPin</h1>
+
+<p align="center">
+  Self-hosted, Apache-2.0 OpenID Connect (OIDC) Identity Provider, application portal, and forward-auth service shipped as a single Go binary with an embedded React + Mantine SPA.
+</p>
+
+<p align="center">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1E5AA8.svg" alt="License: Apache-2.0" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.24%2B-00ADD8.svg" alt="Go 1.24+" /></a>
+  <a href="ui/package.json"><img src="https://img.shields.io/badge/UI-React%2018%20%C2%B7%20Mantine%207-339AF0.svg" alt="UI: React 18 and Mantine 7" /></a>
+  <a href="internal/storage/provider.go"><img src="https://img.shields.io/badge/storage-DecentDB%20%C2%B7%20PostgreSQL-2E7D32.svg" alt="Storage: DecentDB and PostgreSQL" /></a>
+  <a href="design/SPEC.md"><img src="https://img.shields.io/badge/protocol-OpenID%20Connect%201.0-E09F24.svg" alt="Protocol: OpenID Connect 1.0" /></a>
+</p>
+
+<p align="center">
+  <a href="#features">Features</a> ·
+  <a href="#quick-start">Quick Start</a> ·
+  <a href="#forward-auth">Forward Auth</a> ·
+  <a href="#configuration">Configuration</a> ·
+  <a href="#architecture">Architecture</a> ·
+  <a href="#development">Development</a>
+</p>
+
+---
+
+LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML auth middleware with **one deployable Go binary** embedding **one React + TypeScript + Mantine single-page application** backed by your explicit choice of **DecentDB** (embedded single-node) or **PostgreSQL** (shared/external).
+
+- No Redis, no Docker socket access, and no runtime Node.js server.
+- Explicit day-0 initialization (`lockpin bootstrap`) and fail-closed startup (`lockpin serve`).
+- 100% OSI-approved FOSS dependency graph verified by [`scripts/generate-notices.sh`](scripts/generate-notices.sh) and served directly from `GET /notices` and `lockpin notices`.
+
+<p align="center">
+  <img src="docs/assets/readme/login.png" alt="LockPin sign-in screen showing the cobalt brand theme and password authentication form" width="48%" />
+  <img src="docs/assets/readme/enroll.png" alt="LockPin single-use invitation enrollment screen" width="48%" />
+</p>
+<p align="center"><sub>Authentic screenshots captured locally from the embedded SPA (<code>/login</code> and <code>/enroll</code>).</sub></p>
+
+## Features
+
+### Implemented in v1
+
+- **Identity & Directory (`internal/directory`):** Immutable UUIDv7 principals (`human` and `service`, plus schema-ready `synthetic` gated behind `security.personas_enabled=false`), separated `principal_identities` (no implicit email linking), Unicode NFKC + lowercase unique usernames, flat groups, and single-use expiring invitations.
+- **Authentication Factors (`internal/methods`, `internal/login`):**
+  - Argon2id password hashing (`m=65536, t=3, p=2` default; RFC 9106 floor enforced) with configurable minimum length (>= 12).
+  - WebAuthn / FIDO2 passkeys and hardware security keys (`go-webauthn/webauthn`) with strict `RPID`/`Origin` alignment and `sign_count` clone detection.
+  - RFC 6238 TOTP (`pquerna/otp`) with locally rendered PNG QR codes (no external QR API calls) and single-use hashed recovery codes.
+  - Server-bound transaction state machine driving password, passkey, TOTP, recovery code, and step-up MFA flows.
+- **OpenID Connect 1.0 Provider (`internal/oidc`):** Discovery (`/.well-known/openid-configuration`), JWKS (`/oidc/jwks`), Authorization Code flow with mandatory `S256` PKCE by default (per-client opt-out for legacy apps), `RS256` and `EdDSA` signing with key rotation, Refresh Token rotation with family replay revocation, Client Credentials grant, UserInfo, and RP-Initiated Logout.
+- **Application Presets & Access Control (`internal/access`):** Deny-by-default group/principal grants, per-application assurance tiers (`standard`, `mfa_required`, `passkey_required`) with `max_auth_age_seconds` step-up windows, and built-in presets for **Proxmox VE/PBS**, **Vaultwarden**, **Jellyfin**, **Grafana**, **pgAdmin**, and **`entra_compat`** (`oid`, `tid`, `roles`, `scp`, UPN `preferred_username`).
+- **Reverse-Proxy Forward Auth (`GET /auth/forward`):** Built-in subrequest endpoint for Caddy, Traefik, and Nginx enforcing group and assurance policies, stripping spoofed `X-LockPin-*` headers, restricting redirects to registered app hosts, and honoring `X-Forwarded-*` only from `trusted_proxies` CIDRs.
+- **Unified Portal & Lazy-Loaded Admin SPA (`ui/`):** Application launcher (`/account`), self-service credential and session management (`/account/security`), and lazy-loaded administration console (`/admin/*`) for principals, invitations, groups, applications, signing key rotation, and redacted audit logs.
+- **Security & Operations:** HKDF-SHA256 + AES-256-GCM envelope encryption with row-bound AAD for stored JWK private keys and TOTP secrets; `__Host-` `HttpOnly` `SameSite=Lax` cookies; CSRF (`Sec-Fetch-Site` + `X-LockPin-CSRF`); transactional audit + outbox worker (`internal/events`) with zero network I/O inside DB transactions; exclusive `flock` volume locking for DecentDB.
+
+### Planned for v2 (Not Yet Implemented)
+
+- Upstream OIDC federation (`zitadel/oidc/v3/pkg/client/rp`), including Microsoft Entra ID brokering.
+- Interactive Persona Mode UI and bulk synthetic persona provisioning (schema columns and `actor_principal_id` / RFC 8693 `act` claim hook are already present in v1).
+- Pure-Go SQLite storage adapter.
+
+> **Out of scope:** SAML 2.0, LDAP/RADIUS servers, visual flow/scripting engines, automatic email-based account linking, and silent runtime database fallback or auto-bootstrap.
+
+## Installation
+
+### Prerequisites
+
+- **Go 1.24+** (source builds)
+- **Node.js 24+** and `npm` (only when rebuilding the embedded frontend in `ui/`)
+- **C toolchain + `libdecentdb.so`** for the default dual-engine build (`decentdb` + `postgres`) — or build with `-tags nodecentdb` (`CGO_ENABLED=0`) for a pure-Go PostgreSQL-only binary.
+- **Note on local `decentdb-go` path:** [`go.mod`](go.mod) currently uses a local `replace` directive pointing at `../decentdb/bindings/go/decentdb-go`. Use `-tags nodecentdb` if building without that sibling checkout.
+
+### Build from Source
+
+```sh
+# Dual-engine build (DecentDB + PostgreSQL + embedded SPA)
+make build
+
+# Pure-Go PostgreSQL-only static build (no CGO or libdecentdb.so required)
+make build-postgres-only
+```
+
+### Container Build
+
+The [`Dockerfile`](Dockerfile) builds a multi-stage non-root image on `gcr.io/distroless/base-debian12:nonroot`:
+
+```sh
+docker build -t lockpin:local .
+```
+
+*(The default `Dockerfile` build args use `BUILD_TAGS=nodecentdb` and `CGO_ENABLED=0` for a self-contained PostgreSQL-only image; mount or copy `libdecentdb.so` into `/usr/lib` when building DecentDB release images.)*
+
+## Quick Start
+
+Start a local single-node instance using embedded DecentDB. Use `localhost` (not a raw IP like `127.0.0.1`) for `LOCKPIN_ISSUER` so WebAuthn `RPID` validation passes.
+
+```sh
+# 1. Create a 32-byte hex master key with restricted permissions
+mkdir -p ./data
+openssl rand -hex 32 > ./data/master.key
+chmod 600 ./data/master.key
+
+# 2. Configure local development environment
+export LOCKPIN_ISSUER="http://localhost:8080"
+export LOCKPIN_LISTEN_ADDR="127.0.0.1:8080"
+export LOCKPIN_STORAGE_PROVIDER="decentdb"
+export LOCKPIN_DECENTDB_PATH="./data/lockpin.ddb"
+export LOCKPIN_MASTER_KEY_FILE="./data/master.key"
+
+# 3. Explicitly initialize the database and print the one-time admin enrollment link
+./bin/lockpin bootstrap --dev-insecure-localhost
+
+# 4. Run startup diagnostics
+./bin/lockpin doctor --dev-insecure-localhost
+
+# 5. Start the server
+./bin/lockpin serve --dev-insecure-localhost
+```
+
+Open the printed `/enroll?token=...` URL in your browser to create the first system administrator account, then sign in at `http://localhost:8080/login`. In production, terminate TLS in front of LockPin and use an `https://` issuer without `--dev-insecure-localhost`.
+
+## Forward Auth
+
+Protect non-OIDC web UIs with Caddy's `forward_auth` directive pointing to `/auth/forward?app=<slug>`:
+
+```caddyfile
+dashboard.lab.example.com {
+    forward_auth auth.lab.example.com {
+        uri /auth/forward?app=ai-dashboard
+        copy_headers X-LockPin-Sub X-LockPin-User X-LockPin-Email X-LockPin-Groups
+    }
+    reverse_proxy 10.10.0.50:3000
+}
+```
+
+Ensure your reverse proxy peer IP/CIDR is listed in `trusted_proxies`; requests from untrusted peers are rejected with `403 Forbidden`, and spoofed client `X-LockPin-*` headers are always stripped.
+
+## CLI Reference
+
+| Command | Purpose |
+| :--- | :--- |
+| `lockpin bootstrap [--config lockpin.yaml]` | Initializes an empty database, generates encrypted `RS256` & `EdDSA` signing keys, prints a single-use 15-minute admin enrollment URL, and exits. Fails if already initialized. |
+| `lockpin serve [--config lockpin.yaml]` | Verifies the database is initialized and active signing keys decrypt with the master key, starts the outbox worker, and serves HTTP with graceful shutdown. **Fails closed** on missing, empty, locked, or mismatched storage. |
+| `lockpin backup [--config lockpin.yaml] --out <path>` | Produces an online consistent backup for `decentdb` (`Checkpoint` + `SaveAs`). For `postgres`, checks `pg_dump` readiness and prints the exact command. |
+| `lockpin verify-backup [--config lockpin.yaml] --file <path>` | Opens the backup and confirms active `RS256` and `EdDSA` signing keys decrypt cleanly under the configured master key. |
+| `lockpin doctor [--config lockpin.yaml]` | Validates config, HTTPS issuer alignment, `master_key_file` permissions (`0600`/`0400`), database initialization, and signing key decryption. |
+| `lockpin notices` | Prints the embedded third-party license attribution archive (also served at `GET /notices`). |
+| `lockpin version` | Prints the binary version string. |
+
+All config-loading commands also accept `--dev-insecure-localhost` for `http://localhost` development only.
+
+## Configuration
+
+Copy [`lockpin.example.yaml`](lockpin.example.yaml) to `lockpin.yaml` and supply secrets via file paths (`*_file`) or `LOCKPIN_*` environment variables (never through the Admin UI). See [`lockpin.service`](lockpin.service) for a hardened systemd unit.
+
+| YAML Key | Environment Variable | Default | Notes |
+| :--- | :--- | :--- | :--- |
+| `issuer` | `LOCKPIN_ISSUER` | *(required)* | Exact `https://` origin without trailing slash (used for OIDC discovery & WebAuthn `RPID`/`Origin`). |
+| `listen_addr` | `LOCKPIN_LISTEN_ADDR` | `0.0.0.0:8080` | HTTP bind address. |
+| `trusted_proxies` | `LOCKPIN_TRUSTED_PROXIES` | `[]` | Comma-separated CIDRs/IPs allowed to supply `X-Forwarded-*` headers. |
+| `security.master_key_file` | `LOCKPIN_MASTER_KEY_FILE` / `LOCKPIN_MASTER_KEY` | *(required)* | Raw 32-byte or 64-char hex key (`0600` or `0400` permissions). |
+| `security.session_idle_timeout` | `LOCKPIN_SESSION_IDLE_TIMEOUT` | `12h` | Idle expiration for browser sessions. |
+| `security.session_max_lifetime` | `LOCKPIN_SESSION_MAX_LIFETIME` | `168h` | Must be `>= session_idle_timeout`. |
+| `security.personas_enabled` | `LOCKPIN_PERSONAS_ENABLED` | `false` | Hard v1 kill-switch keeping `synthetic` principals disabled. |
+| `storage.provider` | `LOCKPIN_STORAGE_PROVIDER` | *(required)* | Explicitly `decentdb` or `postgres`; never auto-switches. |
+| `storage.decentdb.path` | `LOCKPIN_DECENTDB_PATH` | *(required for decentdb)* | Path to `.ddb` file (uses `<path>.lock` exclusive `flock`). |
+| `storage.postgres.dsn_file` | `LOCKPIN_POSTGRES_DSN_FILE` / `LOCKPIN_POSTGRES_DSN` | *(required for postgres)* | PostgreSQL connection string. |
+| `logging.level` / `format` | `LOCKPIN_LOG_LEVEL` / `LOCKPIN_LOG_FORMAT` | `info` / `json` | `log/slog` level (`debug`–`error`) and format (`json` or `text`). |
+| `smtp.enabled` | `LOCKPIN_SMTP_ENABLED` | `false` | Optional SMTP delivery for transactional outbox emails (`email.invite`, `email.recovery`). |
+
+## Architecture
+
+```mermaid
+flowchart TD
+    RP["OIDC Relying Parties"] -->|"/.well-known/*, /oidc/*"| Web["internal/web (chi + embedded SPA)"]
+    Browser["User / Admin Browser"] -->|"UI, /api/v1/*"| Web
+    Proxy["Caddy / Traefik / Nginx"] -->|"/auth/forward"| Web
+
+    Web --> OIDC["internal/oidc (zitadel/oidc adapter)"]
+    Web --> Login["internal/login & internal/methods"]
+    Web --> Access["internal/access"]
+    Web --> Dir["internal/directory"]
+
+    OIDC --> Crypto["internal/crypto (AES-256-GCM + Argon2id)"]
+    Login --> Crypto
+
+    OIDC --> Store["internal/storage (outcome interfaces)"]
+    Login --> Store
+    Access --> Store
+    Dir --> Store
+    Events["internal/events (audit + outbox worker)"] --> Store
+
+    Store --> DDB["internal/storage/decentdb (flock + LockOSThread)"]
+    Store --> PG["internal/storage/postgres (pgx/v5/stdlib)"]
+```
+
+### Tech Stack
+
+| Layer | Technology | License |
+| :--- | :--- | :--- |
+| Language & Runtime | Go 1.24+ | BSD-3-Clause |
+| HTTP Router | `github.com/go-chi/chi/v5` | MIT |
+| OIDC Types & JWT | `github.com/zitadel/oidc/v3`, `github.com/go-jose/go-jose/v4` | Apache-2.0 |
+| WebAuthn / Passkeys | `github.com/go-webauthn/webauthn` | BSD-3-Clause |
+| TOTP | `github.com/pquerna/otp` | Apache-2.0 |
+| Cryptography | `golang.org/x/crypto` (Argon2id) + Go stdlib (HKDF, AES-256-GCM, RSA, Ed25519) | BSD-3-Clause |
+| Storage | DecentDB (`decentdb-go`), PostgreSQL (`github.com/jackc/pgx/v5`) | Apache-2.0 / MIT |
+| Frontend | React 18, TypeScript, Vite 6, Mantine 7, Tabler Icons | MIT / Apache-2.0 |
+
+## Development
+
+```sh
+# Rebuild embedded React + Mantine SPA into internal/web/dist/
+make ui-build
+
+# Run static checks and race-enabled tests (includes DecentDB contract tests)
+make vet
+make test
+
+# Run the shared storage contract suite against PostgreSQL
+LOCKPIN_TEST_POSTGRES_DSN="postgres://postgres:password@127.0.0.1:5432/lockpin?sslmode=disable" \
+  go test -race -v ./internal/storage/postgres/...
+
+# Audit Go & npm licenses and regenerate THIRD_PARTY_NOTICES + internal/web/notices.txt
+make verify-foss
+```
+
+Key repository paths:
+
+- `cmd/lockpin/` — CLI entrypoint and explicit dependency wiring
+- `internal/config/` — YAML & `LOCKPIN_*` env loader and strict validation
+- `internal/crypto/` — Master key envelope encryption, Argon2id, tokens, JWKs, UUIDv7
+- `internal/storage/` — Provider contracts, `decentdb`, `postgres`, and shared `contracttest`
+- `internal/directory/`, `internal/access/`, `internal/events/`, `internal/methods/`, `internal/login/` — Core domain packages
+- `internal/oidc/` — Anti-corruption adapter keeping third-party OIDC types isolated
+- `internal/web/` — HTTP router, CSRF/security middleware, Forward Auth, embedded `dist/`
+- `ui/` — Vite + React + TypeScript + Mantine source and brand assets (`ui/public/`, `ui/src/theme.ts`)
+
+## Documentation & Status
+
+- [`design/PROD.md`](design/PROD.md) — Product Requirements Document (`FR-01`–`FR-22`)
+- [`design/SPEC.md`](design/SPEC.md) — Technical Architecture, 16-table schema, and test matrix (`T01`–`T24`)
+- [`PROGRESS.md`](PROGRESS.md) — Completed phases, requirements traceability, and verification results (live homelab drills `T21`/`T22` pending external hosts)
+- [`assets/README.md`](assets/README.md) — Brand kit, SVGs, favicons, and design tokens
+- [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES) — Generated license attribution for compiled Go modules and npm packages
+
+## License
+
+Licensed under the [Apache License, Version 2.0](LICENSE).
