@@ -44,11 +44,11 @@ Captured prior to Phase 1 initialization:
 - [x] Phase 2 verification against both DecentDB and PostgreSQL (`go test -race ./...` + `-tags nodecentdb` check) & clean git commit
 
 ### Phase 3: Core Domain Packages (`directory`, `access`, `events`, `methods`, `login`)
-- [ ] Implement `internal/directory` (principals: `human`, `service`, dormant `synthetic`; `principal_identities` with `local`; NFKC+lowercase username normalization; groups/memberships; single-use expiring invitations) — *Maps to: FR-01, FR-02, FR-03, FR-04, FR-05, FR-06; Verifies: T01, T02, T07*
-- [ ] Implement `internal/access` (unified `applications` for `oidc`, `forward_auth`, `bookmark`; deny-by-default `application_grants`; claim mapping; assurance policies & step-up freshness; presets: `proxmox`, `vaultwarden`, `jellyfin`, `grafana`, `pgadmin`, `entra_compat`) — *Maps to: FR-04, FR-10, FR-13; Verifies: T04, T15, T17*
-- [ ] Implement `internal/events` (secret-redacted structured audit events + background transactional outbox dispatcher for SMTP/webhooks with zero network I/O inside DB transactions) — *Maps to: FR-06, FR-19; Verifies: T09, T14*
-- [ ] Implement `internal/methods` & `internal/login` (Argon2id password verification, WebAuthn/Passkeys via `go-webauthn/webauthn` with strict RPID/Origin & `sign_count` clone detection, TOTP via `pquerna/otp` + local QR generation, single-use recovery codes, server-side login/enrollment/recovery state machine) — *Maps to: FR-05, FR-07, FR-08, FR-09, FR-10; Verifies: T02, T03, T11, T15*
-- [ ] Phase 3 verification (`go test -race ./...`) & clean git commit
+- [x] Implement `internal/directory` (principals: `human`, `service`, dormant `synthetic`; `principal_identities` with `local`; NFKC+lowercase username normalization; groups/memberships; single-use expiring invitations) — *Maps to: FR-01, FR-02, FR-03, FR-04, FR-05, FR-06; Verifies: T01, T02, T07*
+- [x] Implement `internal/access` (unified `applications` for `oidc`, `forward_auth`, `bookmark`; deny-by-default `application_grants`; claim mapping; assurance policies & step-up freshness; presets: `proxmox`, `vaultwarden`, `jellyfin`, `grafana`, `pgadmin`, `entra_compat`) — *Maps to: FR-04, FR-10, FR-13; Verifies: T04, T15, T17*
+- [x] Implement `internal/events` (secret-redacted structured audit events + background transactional outbox dispatcher for SMTP/webhooks with zero network I/O inside DB transactions) — *Maps to: FR-06, FR-19; Verifies: T09, T14*
+- [x] Implement `internal/methods` & `internal/login` (Argon2id password verification, WebAuthn/Passkeys via `go-webauthn/webauthn` with strict RPID/Origin & `sign_count` clone detection, TOTP via `pquerna/otp` + local QR generation, single-use recovery codes, server-side login/enrollment/recovery state machine) — *Maps to: FR-05, FR-07, FR-08, FR-09, FR-10; Verifies: T02, T03, T11, T15*
+- [x] Phase 3 verification (`go test -race ./...`) & clean git commit
 
 ### Phase 4: OIDC Provider Adapter & Forward Auth
 - [ ] Implement `internal/oidc` anti-corruption adapter over `zitadel/oidc/v3/pkg/op` (Discovery, JWKS, Authorization Code + S256 PKCE with per-client opt-out toggle, `RS256`/`EdDSA` signing, Refresh Token rotation + theft revocation, Client Credentials for `service` principals, UserInfo, RP-Initiated Logout) — *Maps to: FR-11, FR-12, FR-13; Verifies: T04, T05, T06, T12, T15, T16, T17*
@@ -100,9 +100,9 @@ Captured prior to Phase 1 initialization:
 
 | ID | Scope | Phase | Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| T01 | Schema & v2 Hooks | Phase 2–3 | `[~] Partial` | Storage contract passed on DecentDB & Postgres |
-| T02 | Invitation Race | Phase 2–3 | `[x] Passed (Storage)` | 10 concurrent consumers -> 1 win / 9 consumed / 1 audit |
-| T03 | Auth Factors | Phase 1, 3 | `[~] Partial` | Argon2id + single-use recovery code race passed |
+| T01 | Schema & v2 Hooks | Phase 2–3 | `[x] Passed` | `synthetic` blocked when `personas_enabled=false` |
+| T02 | Invitation Race | Phase 2–3 | `[x] Passed` | 10 concurrent consumers -> 1 win / 9 consumed / 1 audit |
+| T03 | Auth Factors | Phase 1, 3 | `[x] Passed` | Argon2id, TOTP + local PNG QR, recovery codes, WebAuthn config |
 | T04 | Deny-by-Default RBAC | Phase 3–4 | `[~] Partial` | Storage access check passed (admin denied without grant) |
 | T05 | Atomic Code Redemption | Phase 2, 4 | `[x] Passed (Storage)` | 10 concurrent exchanges -> 1 win / 9 used; mismatch rejected |
 | T06 | Refresh Reuse & Disablement | Phase 2, 4 | `[x] Passed (Storage)` | Replay revokes family; disabled user blocked |
@@ -110,13 +110,13 @@ Captured prior to Phase 1 initialization:
 | T08 | Fail-Closed Startup | Phase 1, 2, 6 | `[~] Partial` | Missing/empty DB fails closed without file creation |
 | T09 | Contention & Outbox | Phase 2–3 | `[x] Passed (Storage)` | 50 concurrent workers + outbox poller pass on both engines |
 | T10 | DecentDB Exclusive Lock | Phase 2, 6 | `[x] Passed` | `flock(LOCK_EX\|LOCK_NB)` rejects second opener |
-| T11 | Master Key AAD Envelope | Phase 1, 3 | `[~] Partial` | `internal/crypto` unit tests pass (tamper & swap) |
+| T11 | Master Key AAD Envelope | Phase 1, 3 | `[x] Passed` | JWK & TOTP ciphertext tamper/swap rejected |
 | T12 | Open Redirect & Tx Binding | Phase 4–5 | `[ ] Pending` | Strict redirect URI + opaque tx ref |
 | T13 | Clean VM Disaster Restore | Phase 6 | `[ ] Pending` | Backup + master key + JWKS/passkey continuity |
-| T14 | Audit Redaction | Phase 1, 3, 5 | `[ ] Pending` | Zero secrets in audit, errors, or logs |
-| T15 | Step-Up Assurance | Phase 3–4 | `[ ] Pending` | `max_auth_age_seconds` + `passkey_required` |
+| T14 | Audit Redaction | Phase 1, 3, 5 | `[~] Partial` | `events.RedactJSON` scrubs secrets/tokens/passwords |
+| T15 | Step-Up Assurance | Phase 3–4 | `[~] Partial` | `EvaluateAssurance` enforces `passkey_required` & `max_auth_age_seconds` |
 | T16 | OIDC Security Matrix | Phase 4 | `[ ] Pending` | S256 PKCE, cross-client, expiry, `RS256`/`EdDSA`, logout |
-| T17 | Presets & Entra Compat | Phase 3–4 | `[ ] Pending` | Proxmox & `entra_compat` claims |
+| T17 | Presets & Entra Compat | Phase 3–4 | `[~] Partial` | `proxmox` & `entra_compat` (`oid`, `tid`, `roles`, `scp`, `act`) verified |
 | T18 | Forward Auth & Proxy Trust | Phase 4–5 | `[ ] Pending` | Safe redirect, header stripping, CIDR trust |
 | T19 | SPA Routing & CSRF | Phase 5 | `[ ] Pending` | Deep-link SPA vs `404` on asset/API/OIDC; CSRF `403` |
 | T20 | Admin Isolation | Phase 5 | `[ ] Pending` | Non-admin -> `403` + `'denied'` audit event |

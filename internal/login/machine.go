@@ -1,0 +1,712 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package login
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"strings"
+	"time"
+
+	"github.com/sphildreth/lockpin/internal/access"
+	"github.com/sphildreth/lockpin/internal/config"
+	"github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/directory"
+	"github.com/sphildreth/lockpin/internal/methods"
+	"github.com/sphildreth/lockpin/internal/storage"
+)
+
+const (
+	TxKindPortal      = "portal"
+	TxKindOIDC        = "oidc"
+	TxKindForwardAuth = "forward_auth"
+
+	StepIdentify      = "identify"
+	StepAuthenticate  = "authenticate"
+	StepMFA           = "mfa"
+	StepStepUpPasskey = "step_up_passkey"
+	StepConsent       = "consent"
+	StepComplete      = "complete"
+)
+
+var (
+	// ErrInvalidCredentials is returned on wrong username/password (avoids user enumeration).
+	ErrInvalidCredentials = errors.New("invalid username or password")
+	// ErrAccessDenied is returned when a principal lacks authorization for an application.
+	ErrAccessDenied = errors.New("access denied")
+	// ErrNoWebAuthnFactor is returned when passkey step-up is required but none are registered.
+	ErrNoWebAuthnFactor = errors.New("no passkey registered for this account")
+	// ErrNoMFAFactor is returned when MFA is required but no MFA factor is enrolled.
+	ErrNoMFAFactor = errors.New("mfa enrollment required before accessing this application")
+)
+
+// TxPayload stores validated server-side request metadata inside pending_auth_transactions.
+// Never accept arbitrary redirect URLs from the browser client.
+type TxPayload struct {
+	Kind                string   `json:"kind"`
+	ClientID            string   `json:"client_id,omitempty"`
+	RedirectURI         string   `json:"redirect_uri,omitempty"`
+	State               string   `json:"state,omitempty"`
+	Nonce               string   `json:"nonce,omitempty"`
+	Scopes              []string `json:"scopes,omitempty"`
+	CodeChallenge       string   `json:"code_challenge,omitempty"`
+	CodeChallengeMethod string   `json:"code_challenge_method,omitempty"`
+	Prompt              string   `json:"prompt,omitempty"`
+	ForwardURL          string   `json:"forward_url,omitempty"`
+	AppDisplayName      string   `json:"app_display_name,omitempty"`
+}
+
+// TxState is the safe, non-sensitive state returned to the /login SPA.
+type TxState struct {
+	TxID           string   `json:"tx_id"`
+	Kind           string   `json:"kind"`
+	Step           string   `json:"step"`
+	AllowedMethods []string `json:"allowed_methods"`
+	AppDisplayName string   `json:"app_display_name,omitempty"`
+	Username       string   `json:"username,omitempty"`
+	RedirectTo     string   `json:"redirect_to,omitempty"`
+	Reason         string   `json:"reason,omitempty"`
+}
+
+// AuthResult reports the outcome of a login/MFA/enrollment step along with
+// any newly issued or updated session cookie token.
+type AuthResult struct {
+	State           TxState
+	SessionTokenRaw string
+	Session         storage.BrowserSession
+	Principal       storage.Principal
+}
+
+// Service drives LockPin's login, enrollment, step-up MFA, and session state machine.
+type Service struct {
+	store    storage.Provider
+	dir      *directory.Service
+	access   *access.Service
+	passwords *methods.PasswordVerifier
+	totp     *methods.TOTPService
+	webauthn *methods.WebAuthnService
+	cfg      *config.Config
+}
+
+// NewService constructs a login Service.
+func NewService(
+	store storage.Provider,
+	dir *directory.Service,
+	acc *access.Service,
+	passwords *methods.PasswordVerifier,
+	totpSvc *methods.TOTPService,
+	webauthnSvc *methods.WebAuthnService,
+	cfg *config.Config,
+) *Service {
+	return &Service{
+		store:     store,
+		dir:       dir,
+		access:    acc,
+		passwords: passwords,
+		totp:      totpSvc,
+		webauthn:  webauthnSvc,
+		cfg:       cfg,
+	}
+}
+
+// StartTransaction creates a server-side pending_auth_transactions row bound to an opaque token.
+func (s *Service) StartTransaction(ctx context.Context, applicationID string, payload TxPayload, now time.Time) (rawTxRef string, tx storage.PendingAuthTransaction, err error) {
+	rawTxRef, refHash, err := crypto.GenerateToken(32)
+	if err != nil {
+		return "", storage.PendingAuthTransaction{}, err
+	}
+	if payload.Kind == "" {
+		payload.Kind = TxKindPortal
+	}
+	payloadJSON, _ := json.Marshal(payload)
+	tx = storage.PendingAuthTransaction{
+		ID:             crypto.NewUUIDv7(),
+		TxRefSHA256:    refHash,
+		ApplicationID:  applicationID,
+		OIDCParamsJSON: string(payloadJSON),
+		CompletedAMR:   []string{},
+		ExpiresAt:      now.UTC().Truncate(time.Microsecond).Add(10 * time.Minute),
+	}
+	if err := s.store.CreatePendingTx(ctx, tx); err != nil {
+		return "", storage.PendingAuthTransaction{}, err
+	}
+	return rawTxRef, tx, nil
+}
+
+// InspectTransaction determines the next authentication step for the SPA.
+func (s *Service) InspectTransaction(ctx context.Context, rawTxRef string, activeSess *storage.BrowserSession, now time.Time) (TxState, error) {
+	tx, payload, err := s.loadTx(ctx, rawTxRef, now)
+	if err != nil {
+		return TxState{}, err
+	}
+	st := TxState{
+		TxID:           tx.ID,
+		Kind:           payload.Kind,
+		AppDisplayName: payload.AppDisplayName,
+	}
+	if tx.ApplicationID != "" && st.AppDisplayName == "" {
+		if app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID); err == nil {
+			st.AppDisplayName = app.DisplayName
+		}
+	}
+
+	// If a principal already completed first factor in this tx, evaluate MFA/step-up.
+	if tx.AuthenticatedPrincipalID != "" {
+		p, err := s.dir.GetPrincipal(ctx, tx.AuthenticatedPrincipalID)
+		if err != nil {
+			return TxState{}, err
+		}
+		st.Username = p.Username
+		return s.evaluateNextStep(ctx, tx, payload, p, activeSess, now)
+	}
+
+	// If user has an active browser session, check if it already satisfies this transaction.
+	if activeSess != nil && payload.Prompt != "login" {
+		p, err := s.dir.GetPrincipal(ctx, activeSess.SubjectPrincipalID)
+		if err == nil && p.Status == storage.PrincipalStatusActive {
+			st.Username = p.Username
+			return s.evaluateNextStep(ctx, tx, payload, p, activeSess, now)
+		}
+	}
+
+	st.Step = StepIdentify
+	st.AllowedMethods = []string{"password"}
+	if s.webauthn != nil {
+		st.AllowedMethods = append(st.AllowedMethods, "passkey")
+	}
+	return st, nil
+}
+
+func (s *Service) evaluateNextStep(ctx context.Context, tx storage.PendingAuthTransaction, payload TxPayload, p storage.Principal, sess *storage.BrowserSession, now time.Time) (TxState, error) {
+	st := TxState{
+		TxID:           tx.ID,
+		Kind:           payload.Kind,
+		AppDisplayName: payload.AppDisplayName,
+		Username:       p.Username,
+	}
+	if tx.ApplicationID != "" {
+		app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID)
+		if err != nil {
+			return TxState{}, err
+		}
+		st.AppDisplayName = app.DisplayName
+		res, err := s.access.CheckAccess(ctx, p.ID, app.ID, "local")
+		if err != nil {
+			return TxState{}, err
+		}
+		if !res.Allowed {
+			return TxState{}, fmt.Errorf("%w: %s", ErrAccessDenied, res.Reason)
+		}
+		if sess != nil {
+			assur := access.EvaluateAssurance(app, *sess, now)
+			if !assur.Satisfied {
+				st.Reason = assur.Reason
+				if assur.RequiredStep == StepStepUpPasskey {
+					creds, _ := s.listWebAuthn(ctx, p.ID)
+					if len(creds) == 0 {
+						return TxState{}, ErrNoWebAuthnFactor
+					}
+					st.Step = StepStepUpPasskey
+					st.AllowedMethods = []string{"passkey"}
+					return st, nil
+				}
+				if assur.RequiredStep == StepMFA {
+					st.Step = StepMFA
+					st.AllowedMethods = s.mfaMethodsFor(ctx, p.ID)
+					if len(st.AllowedMethods) == 0 {
+						return TxState{}, ErrNoMFAFactor
+					}
+					return st, nil
+				}
+				st.Step = StepIdentify
+				st.AllowedMethods = []string{"password", "passkey"}
+				return st, nil
+			}
+		}
+	}
+
+	st.Step = StepComplete
+	st.RedirectTo = s.completionRedirect(payload, tx.ID)
+	return st, nil
+}
+
+func (s *Service) completionRedirect(payload TxPayload, txID string) string {
+	switch payload.Kind {
+	case TxKindOIDC:
+		return "/oidc/authorize/resume?tx=" + txID
+	case TxKindForwardAuth:
+		if payload.ForwardURL != "" {
+			return payload.ForwardURL
+		}
+		return "/account"
+	default:
+		return "/account"
+	}
+}
+
+func (s *Service) mfaMethodsFor(ctx context.Context, principalID string) []string {
+	var out []string
+	if s.webauthn != nil {
+		creds, err := s.webauthn.ListCredentials(ctx, principalID)
+		if err == nil && len(creds) > 0 {
+			out = append(out, "passkey")
+		}
+	}
+	if s.totp != nil {
+		if ok, err := s.totp.IsEnrolled(ctx, principalID); err == nil && ok {
+			out = append(out, "totp", "recovery_code")
+		}
+	}
+	return out
+}
+
+func (s *Service) listWebAuthn(ctx context.Context, principalID string) ([]storage.WebAuthnCredential, error) {
+	if s.webauthn == nil {
+		return nil, nil
+	}
+	return s.webauthn.ListCredentials(ctx, principalID)
+}
+
+// AuthenticatePassword verifies username + Argon2id password, enforces personas_enabled
+// and disabled status, and advances the transaction (to MFA step or session completion).
+func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, password, clientIP, userAgent string, now time.Time) (AuthResult, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, payload, err := s.loadTx(ctx, rawTxRef, now)
+	if err != nil {
+		return AuthResult{}, err
+	}
+
+	p, err := s.dir.GetPrincipalByUsername(ctx, username)
+	if err != nil {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.password_failed",
+			IPAddr: clientIP, Outcome: storage.AuditOutcomeDenied, ReasonCode: "unknown_user",
+			MetadataJSON: "{}",
+		})
+		return AuthResult{}, ErrInvalidCredentials
+	}
+	if p.Kind == storage.PrincipalKindSynthetic && !s.cfg.Security.PersonasEnabled {
+		return AuthResult{}, directory.ErrPersonasDisabled
+	}
+	if p.Status != storage.PrincipalStatusActive {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.password_failed",
+			SubjectPrincipalID: p.ID, IPAddr: clientIP, Outcome: storage.AuditOutcomeDenied,
+			ReasonCode: "principal_disabled", MetadataJSON: "{}",
+		})
+		return AuthResult{}, storage.ErrPrincipalDisabled
+	}
+
+	ok, err := s.passwords.Verify(ctx, p.ID, password)
+	if err != nil || !ok {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.password_failed",
+			ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: clientIP,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "bad_password", MetadataJSON: "{}",
+		})
+		return AuthResult{}, ErrInvalidCredentials
+	}
+
+	// Determine whether a second factor is required (user enrolled MFA or app policy).
+	mfaMethods := s.mfaMethodsFor(ctx, p.ID)
+	tx.AuthenticatedPrincipalID = p.ID
+	tx.CompletedAMR = appendUnique(tx.CompletedAMR, "pwd")
+	if err := s.store.UpdatePendingTx(ctx, tx); err != nil {
+		return AuthResult{}, err
+	}
+
+	if len(mfaMethods) > 0 {
+		// Check if app explicitly demands passkey-only.
+		step := StepMFA
+		allowed := mfaMethods
+		if tx.ApplicationID != "" {
+			if app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID); err == nil && app.AssurancePolicy == storage.AssurancePasskeyRequired {
+				creds, _ := s.listWebAuthn(ctx, p.ID)
+				if len(creds) == 0 {
+					return AuthResult{}, ErrNoWebAuthnFactor
+				}
+				step = StepStepUpPasskey
+				allowed = []string{"passkey"}
+			}
+		}
+		return AuthResult{
+			State: TxState{
+				TxID:           tx.ID,
+				Kind:           payload.Kind,
+				Step:           step,
+				AllowedMethods: allowed,
+				AppDisplayName: payload.AppDisplayName,
+				Username:       p.Username,
+			},
+			Principal: p,
+		}, nil
+	}
+
+	// No MFA enrolled: check if target app mandates MFA/passkey.
+	if tx.ApplicationID != "" {
+		app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID)
+		if err == nil {
+			if app.AssurancePolicy == storage.AssurancePasskeyRequired {
+				return AuthResult{}, ErrNoWebAuthnFactor
+			}
+			if app.AssurancePolicy == storage.AssuranceMFARequired {
+				return AuthResult{}, ErrNoMFAFactor
+			}
+		}
+	}
+
+	return s.completeAuth(ctx, tx, payload, p, tx.CompletedAMR, &now, nil, nil, clientIP, userAgent, now)
+}
+
+// VerifyTOTP completes MFA using an RFC 6238 code.
+func (s *Service) VerifyTOTP(ctx context.Context, rawTxRef, code, clientIP, userAgent string, now time.Time) (AuthResult, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, payload, err := s.loadTx(ctx, rawTxRef, now)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	if tx.AuthenticatedPrincipalID == "" {
+		return AuthResult{}, ErrInvalidCredentials
+	}
+	p, err := s.dir.GetPrincipal(ctx, tx.AuthenticatedPrincipalID)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	if p.Status != storage.PrincipalStatusActive {
+		return AuthResult{}, storage.ErrPrincipalDisabled
+	}
+	ok, err := s.totp.VerifyCode(ctx, p.ID, code)
+	if err != nil || !ok {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.totp_failed",
+			ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: clientIP,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "bad_totp", MetadataJSON: "{}",
+		})
+		return AuthResult{}, methods.ErrInvalidTOTPCode
+	}
+	amr := appendUnique(tx.CompletedAMR, "otp")
+	var lastPwd *time.Time
+	if contains(amr, "pwd") {
+		lastPwd = &now
+	}
+	return s.completeAuth(ctx, tx, payload, p, amr, lastPwd, &now, nil, clientIP, userAgent, now)
+}
+
+// VerifyRecoveryCode completes MFA using a single-use recovery code.
+func (s *Service) VerifyRecoveryCode(ctx context.Context, rawTxRef, code, clientIP, userAgent string, now time.Time) (AuthResult, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, payload, err := s.loadTx(ctx, rawTxRef, now)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	if tx.AuthenticatedPrincipalID == "" {
+		return AuthResult{}, ErrInvalidCredentials
+	}
+	p, err := s.dir.GetPrincipal(ctx, tx.AuthenticatedPrincipalID)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	if p.Status != storage.PrincipalStatusActive {
+		return AuthResult{}, storage.ErrPrincipalDisabled
+	}
+	if err := s.totp.VerifyAndConsumeRecoveryCode(ctx, p.ID, code, now, clientIP); err != nil {
+		return AuthResult{}, err
+	}
+	amr := appendUnique(tx.CompletedAMR, "recovery")
+	var lastPwd *time.Time
+	if contains(amr, "pwd") {
+		lastPwd = &now
+	}
+	return s.completeAuth(ctx, tx, payload, p, amr, lastPwd, &now, nil, clientIP, userAgent, now)
+}
+
+// BeginWebAuthnLogin initiates either a discoverable passkey assertion or a 2FA/step-up assertion.
+func (s *Service) BeginWebAuthnLogin(ctx context.Context, rawTxRef string, activeSess *storage.BrowserSession, now time.Time) (any, error) {
+	if s.webauthn == nil {
+		return nil, ErrNoWebAuthnFactor
+	}
+	tx, _, err := s.loadTx(ctx, rawTxRef, now)
+	if err != nil {
+		return nil, err
+	}
+	pid := tx.AuthenticatedPrincipalID
+	if pid == "" && activeSess != nil {
+		pid = activeSess.SubjectPrincipalID
+	}
+	if pid != "" {
+		p, err := s.dir.GetPrincipal(ctx, pid)
+		if err != nil {
+			return nil, err
+		}
+		assertion, sessJSON, err := s.webauthn.BeginLogin(ctx, p)
+		if err != nil {
+			return nil, err
+		}
+		tx.AuthenticatedPrincipalID = p.ID
+		tx.WebAuthnSessionJSON = sessJSON
+		if err := s.store.UpdatePendingTx(ctx, tx); err != nil {
+			return nil, err
+		}
+		return assertion, nil
+	}
+	assertion, sessJSON, err := s.webauthn.BeginDiscoverableLogin()
+	if err != nil {
+		return nil, err
+	}
+	tx.WebAuthnSessionJSON = sessJSON
+	if err := s.store.UpdatePendingTx(ctx, tx); err != nil {
+		return nil, err
+	}
+	return assertion, nil
+}
+
+// FinishWebAuthnLogin completes a WebAuthn assertion (discoverable, 2FA, or step-up).
+func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *http.Request, activeSess *storage.BrowserSession, clientIP, userAgent string, now time.Time) (AuthResult, error) {
+	if s.webauthn == nil {
+		return AuthResult{}, ErrNoWebAuthnFactor
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, payload, err := s.loadTx(ctx, rawTxRef, now)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	var p storage.Principal
+	if tx.AuthenticatedPrincipalID != "" {
+		p, err = s.dir.GetPrincipal(ctx, tx.AuthenticatedPrincipalID)
+		if err != nil {
+			return AuthResult{}, err
+		}
+		if _, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r); err != nil {
+			return AuthResult{}, err
+		}
+	} else {
+		p, _, err = s.webauthn.FinishDiscoverableLogin(ctx, tx.WebAuthnSessionJSON, r)
+		if err != nil {
+			return AuthResult{}, err
+		}
+	}
+	if p.Kind == storage.PrincipalKindSynthetic && !s.cfg.Security.PersonasEnabled {
+		return AuthResult{}, directory.ErrPersonasDisabled
+	}
+	if p.Status != storage.PrincipalStatusActive {
+		return AuthResult{}, storage.ErrPrincipalDisabled
+	}
+
+	amr := appendUnique(tx.CompletedAMR, "hwk")
+	amr = appendUnique(amr, "user")
+	var lastPwd *time.Time
+	if activeSess != nil && activeSess.SubjectPrincipalID == p.ID {
+		// Step-up on an existing session updates webauthn freshness in place.
+		activeSess.AMR = mergeAMR(activeSess.AMR, amr)
+		activeSess.LastMFAAt = &now
+		activeSess.LastWebAuthnAt = &now
+		activeSess.LastSeenAt = now
+		if err := s.store.UpdateSessionActivity(ctx, *activeSess); err != nil {
+			return AuthResult{}, err
+		}
+		_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.webauthn_step_up",
+			ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, ApplicationID: tx.ApplicationID,
+			IPAddr: clientIP, Outcome: storage.AuditOutcomeSuccess, MetadataJSON: "{}",
+		})
+		return AuthResult{
+			State: TxState{
+				TxID:           tx.ID,
+				Kind:           payload.Kind,
+				Step:           StepComplete,
+				AppDisplayName: payload.AppDisplayName,
+				Username:       p.Username,
+				RedirectTo:     s.completionRedirect(payload, tx.ID),
+			},
+			Session:   *activeSess,
+			Principal: p,
+		}, nil
+	}
+	if contains(amr, "pwd") {
+		lastPwd = &now
+	}
+	return s.completeAuth(ctx, tx, payload, p, amr, lastPwd, &now, &now, clientIP, userAgent, now)
+}
+
+// EnrollWithInvitation consumes a single-use invitation token atomically, creates the
+// principal (or activates a pre-bound one), and starts a browser session.
+func (s *Service) EnrollWithInvitation(ctx context.Context, rawToken, username, displayName, email, password, clientIP, userAgent string, makeAdmin bool, now time.Time) (AuthResult, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	if err := directory.ValidateUsername(username); err != nil {
+		return AuthResult{}, err
+	}
+	pwHash, err := s.passwords.Hash(password)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	tokHash := crypto.HashTokenSHA256(strings.TrimSpace(rawToken))
+	res, err := s.store.ConsumeInvitation(ctx, storage.ConsumeInvitationParams{
+		TokenSHA256: tokHash,
+		Now:         now,
+		Principal: &storage.Principal{
+			ID:          crypto.NewUUIDv7(),
+			Kind:        storage.PrincipalKindHuman,
+			Username:    strings.TrimSpace(username),
+			DisplayName: strings.TrimSpace(displayName),
+			Email:       strings.TrimSpace(email),
+			Status:      storage.PrincipalStatusActive,
+		},
+		PasswordHash:    pwHash,
+		MakeSystemAdmin: makeAdmin,
+		ClientIP:        clientIP,
+	})
+	if err != nil {
+		return AuthResult{}, err
+	}
+	rawSess, sess, err := s.CreateSession(ctx, res.Principal.ID, "local", []string{"pwd"}, &now, nil, nil, clientIP, userAgent, now)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	return AuthResult{
+		State:           TxState{Step: StepComplete, Username: res.Principal.Username, RedirectTo: "/account/security"},
+		SessionTokenRaw: rawSess,
+		Session:         sess,
+		Principal:       res.Principal,
+	}, nil
+}
+
+func (s *Service) completeAuth(ctx context.Context, tx storage.PendingAuthTransaction, payload TxPayload, p storage.Principal, amr []string, lastPwd, lastMFA, lastWebAuthn *time.Time, clientIP, userAgent string, now time.Time) (AuthResult, error) {
+	if tx.ApplicationID != "" {
+		res, err := s.access.CheckAccess(ctx, p.ID, tx.ApplicationID, "local")
+		if err != nil {
+			return AuthResult{}, err
+		}
+		if !res.Allowed {
+			_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+				ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.app_denied",
+				ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, ApplicationID: tx.ApplicationID,
+				IPAddr: clientIP, Outcome: storage.AuditOutcomeDenied, ReasonCode: res.Reason, MetadataJSON: "{}",
+			})
+			return AuthResult{}, fmt.Errorf("%w: %s", ErrAccessDenied, res.Reason)
+		}
+	}
+	rawSess, sess, err := s.CreateSession(ctx, p.ID, "local", amr, lastPwd, lastMFA, lastWebAuthn, clientIP, userAgent, now)
+	if err != nil {
+		return AuthResult{}, err
+	}
+	_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.login_succeeded",
+		ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, ApplicationID: tx.ApplicationID,
+		IPAddr: clientIP, Outcome: storage.AuditOutcomeSuccess, MetadataJSON: "{}",
+	})
+	return AuthResult{
+		State: TxState{
+			TxID:           tx.ID,
+			Kind:           payload.Kind,
+			Step:           StepComplete,
+			AppDisplayName: payload.AppDisplayName,
+			Username:       p.Username,
+			RedirectTo:     s.completionRedirect(payload, tx.ID),
+		},
+		SessionTokenRaw: rawSess,
+		Session:         sess,
+		Principal:       p,
+	}, nil
+}
+
+// CreateSession persists a new browser session with actor == subject in v1.
+func (s *Service) CreateSession(ctx context.Context, principalID, authSource string, amr []string, lastPwd, lastMFA, lastWebAuthn *time.Time, clientIP, userAgent string, now time.Time) (string, storage.BrowserSession, error) {
+	raw, hash, err := crypto.GenerateToken(32)
+	if err != nil {
+		return "", storage.BrowserSession{}, err
+	}
+	sess := storage.BrowserSession{
+		ID:                 crypto.NewUUIDv7(),
+		TokenSHA256:        hash,
+		SubjectPrincipalID: principalID,
+		ActorPrincipalID:   principalID, // v1 invariant: actor == subject
+		AuthSource:         authSource,
+		AMR:                amr,
+		LastPasswordAt:     lastPwd,
+		LastMFAAt:          lastMFA,
+		LastWebAuthnAt:     lastWebAuthn,
+		LastSeenAt:         now,
+		ExpiresAt:          now.Add(s.cfg.Security.SessionIdleTimeout.Std()),
+		IPAddr:             clientIP,
+		UserAgent:          userAgent,
+	}
+	if err := s.store.CreateSession(ctx, sess); err != nil {
+		return "", storage.BrowserSession{}, err
+	}
+	return raw, sess, nil
+}
+
+// ValidateSession resolves a raw session cookie token and enforces idle & disabled checks.
+func (s *Service) ValidateSession(ctx context.Context, rawToken string, now time.Time) (storage.BrowserSession, storage.Principal, error) {
+	if rawToken == "" {
+		return storage.BrowserSession{}, storage.Principal{}, storage.ErrNotFound
+	}
+	sess, err := s.store.GetSessionByTokenHash(ctx, crypto.HashTokenSHA256(rawToken), now)
+	if err != nil {
+		return storage.BrowserSession{}, storage.Principal{}, err
+	}
+	p, err := s.dir.GetPrincipal(ctx, sess.SubjectPrincipalID)
+	if err != nil {
+		return storage.BrowserSession{}, storage.Principal{}, err
+	}
+	if p.Status != storage.PrincipalStatusActive {
+		return storage.BrowserSession{}, storage.Principal{}, storage.ErrPrincipalDisabled
+	}
+	return sess, p, nil
+}
+
+func (s *Service) RevokeSession(ctx context.Context, id string, now time.Time) error {
+	return s.store.RevokeSession(ctx, id, now)
+}
+
+func (s *Service) RevokeAllSessions(ctx context.Context, principalID string, now time.Time) error {
+	return s.store.RevokeAllPrincipalSessions(ctx, principalID, now)
+}
+
+func (s *Service) ListSessions(ctx context.Context, principalID string, now time.Time) ([]storage.BrowserSession, error) {
+	return s.store.ListPrincipalSessions(ctx, principalID, now)
+}
+
+func (s *Service) loadTx(ctx context.Context, rawTxRef string, now time.Time) (storage.PendingAuthTransaction, TxPayload, error) {
+	if rawTxRef == "" {
+		return storage.PendingAuthTransaction{}, TxPayload{}, storage.ErrNotFound
+	}
+	tx, err := s.store.GetPendingTxByRefHash(ctx, crypto.HashTokenSHA256(rawTxRef), now)
+	if err != nil {
+		return storage.PendingAuthTransaction{}, TxPayload{}, err
+	}
+	var payload TxPayload
+	if tx.OIDCParamsJSON != "" {
+		_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
+	}
+	return tx, payload, nil
+}
+
+func contains(list []string, target string) bool {
+	for _, v := range list {
+		if v == target {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUnique(list []string, item string) []string {
+	if contains(list, item) {
+		return list
+	}
+	return append(list, item)
+}
+
+func mergeAMR(a, b []string) []string {
+	out := append([]string(nil), a...)
+	for _, v := range b {
+		out = appendUnique(out, v)
+	}
+	return out
+}

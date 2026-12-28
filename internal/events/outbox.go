@@ -1,0 +1,142 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package events
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"log/slog"
+	"net/smtp"
+	"time"
+
+	"github.com/sphildreth/lockpin/internal/config"
+	"github.com/sphildreth/lockpin/internal/storage"
+)
+
+// OutboxStore is the narrow persistence contract used by OutboxWorker.
+type OutboxStore interface {
+	ClaimOutboxMessages(ctx context.Context, limit int, now, lockUntil time.Time) ([]storage.OutboxMessage, error)
+	MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error
+	MarkOutboxFailed(ctx context.Context, id string, attempts int, nextAttemptAt time.Time, lastErr string) error
+}
+
+// Dispatcher delivers a single claimed outbox message strictly outside any DB transaction.
+type Dispatcher interface {
+	Dispatch(ctx context.Context, msg storage.OutboxMessage) error
+}
+
+// SMTPDispatcher sends email.* outbox topics via SMTP when enabled.
+type SMTPDispatcher struct {
+	cfg      config.SMTPConfig
+	password string
+	logger   *slog.Logger
+}
+
+// NewSMTPDispatcher constructs an SMTPDispatcher.
+func NewSMTPDispatcher(cfg config.SMTPConfig, password string, logger *slog.Logger) *SMTPDispatcher {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &SMTPDispatcher{cfg: cfg, password: password, logger: logger}
+}
+
+func (d *SMTPDispatcher) Dispatch(_ context.Context, msg storage.OutboxMessage) error {
+	if !d.cfg.Enabled {
+		d.logger.Info("outbox skipped (smtp disabled)", "topic", msg.Topic, "id", msg.ID)
+		return nil
+	}
+	if msg.Topic != "email.invite" && msg.Topic != "email.recovery" {
+		return nil
+	}
+	var payload map[string]string
+	if err := json.Unmarshal([]byte(msg.PayloadJSON), &payload); err != nil {
+		return fmt.Errorf("invalid email payload: %w", err)
+	}
+	to := payload["to"]
+	if to == "" {
+		return fmt.Errorf("missing recipient in outbox message %s", msg.ID)
+	}
+	subject := "LockPin Invitation"
+	body := fmt.Sprintf("You have been invited to LockPin.\n\nEnrollment link: %s\nExpires at: %s\n", payload["enroll_url"], payload["expires_at"])
+	if msg.Topic == "email.recovery" {
+		subject = "LockPin Account Recovery"
+		body = fmt.Sprintf("Use this one-time link to recover your LockPin account:\n\n%s\n", payload["recovery_url"])
+	}
+	raw := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s",
+		d.cfg.From, to, subject, body)
+	addr := fmt.Sprintf("%s:%d", d.cfg.Host, d.cfg.Port)
+	var auth smtp.Auth
+	if d.cfg.Username != "" {
+		auth = smtp.PlainAuth("", d.cfg.Username, d.password, d.cfg.Host)
+	}
+	return smtp.SendMail(addr, auth, d.cfg.From, []string{to}, []byte(raw))
+}
+
+// OutboxWorker polls outbox_messages and dispatches outside database transactions.
+type OutboxWorker struct {
+	store      OutboxStore
+	dispatcher Dispatcher
+	logger     *slog.Logger
+	interval   time.Duration
+	batchSize  int
+	lockTTL    time.Duration
+}
+
+// NewOutboxWorker constructs an OutboxWorker with safe defaults.
+func NewOutboxWorker(store OutboxStore, dispatcher Dispatcher, logger *slog.Logger) *OutboxWorker {
+	if logger == nil {
+		logger = slog.Default()
+	}
+	return &OutboxWorker{
+		store:      store,
+		dispatcher: dispatcher,
+		logger:     logger,
+		interval:   2 * time.Second,
+		batchSize:  20,
+		lockTTL:    30 * time.Second,
+	}
+}
+
+// Run polls continuously until ctx is cancelled.
+func (w *OutboxWorker) Run(ctx context.Context) {
+	ticker := time.NewTicker(w.interval)
+	defer ticker.Stop()
+	for {
+		if _, err := w.ProcessOnce(ctx, time.Now().UTC()); err != nil && ctx.Err() == nil {
+			w.logger.Error("outbox poll failed", "err", err)
+		}
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+		}
+	}
+}
+
+// ProcessOnce claims up to batchSize messages and dispatches each outside the DB transaction.
+func (w *OutboxWorker) ProcessOnce(ctx context.Context, now time.Time) (int, error) {
+	msgs, err := w.store.ClaimOutboxMessages(ctx, w.batchSize, now, now.Add(w.lockTTL))
+	if err != nil {
+		return 0, err
+	}
+	delivered := 0
+	for _, m := range msgs {
+		if err := w.dispatcher.Dispatch(ctx, m); err != nil {
+			attempts := m.Attempts + 1
+			backoff := time.Duration(1<<min(attempts, 10)) * 5 * time.Second
+			if backoff > time.Hour {
+				backoff = time.Hour
+			}
+			_ = w.store.MarkOutboxFailed(ctx, m.ID, attempts, now.Add(backoff), err.Error())
+			w.logger.Warn("outbox dispatch failed", "id", m.ID, "topic", m.Topic, "attempts", attempts, "err", err)
+			continue
+		}
+		if err := w.store.MarkOutboxDelivered(ctx, m.ID, now); err != nil {
+			w.logger.Error("outbox mark delivered failed", "id", m.ID, "err", err)
+			continue
+		}
+		delivered++
+	}
+	return delivered, nil
+}

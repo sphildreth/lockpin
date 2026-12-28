@@ -1,0 +1,140 @@
+// SPDX-License-Identifier: Apache-2.0
+
+package access
+
+import (
+	"context"
+	"errors"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/storage"
+	"github.com/sphildreth/lockpin/internal/storage/decentdb"
+)
+
+func newTestStore(t *testing.T) storage.Provider {
+	t.Helper()
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "test.ddb"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+	kp, _ := crypto.GenerateSigningKey(crypto.AlgRS256)
+	if err := s.Bootstrap(ctx, []storage.SigningKey{{
+		KID: kp.KID, Alg: string(kp.Alg), Status: storage.KeyStatusActive,
+		PublicJWKJSON: kp.PublicJWKJSON, PrivateKeyCiphertext: []byte("enc"),
+		CreatedAt: time.Now().UTC(),
+	}}, storage.Invitation{}); err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func TestPresetsAndEntraClaims_T17(t *testing.T) {
+	pve, ok := GetPreset("proxmox")
+	if !ok || pve.RequirePKCE || pve.SigningAlg != "RS256" {
+		t.Fatalf("unexpected proxmox preset: %+v", pve)
+	}
+	entra, ok := GetPreset("entra_compat")
+	if !ok || !entra.ClaimsMapping.EntraCompat {
+		t.Fatalf("unexpected entra_compat preset: %+v", entra)
+	}
+
+	tid1 := DeterministicTenantID("https://auth.lab.example.com")
+	tid2 := DeterministicTenantID("https://auth.lab.example.com/")
+	if tid1 != tid2 || !crypto.IsValidUUID(tid1) {
+		t.Fatalf("expected deterministic valid UUID tenant ID, got %q vs %q", tid1, tid2)
+	}
+
+	now := time.Now().UTC()
+	claims := BuildTokenClaims(TokenClaimInput{
+		Issuer: "https://auth.lab.example.com",
+		Principal: storage.Principal{
+			ID: "01940c7a-8b2e-7410-9c12-44a81f0e9901", Username: "steven", DisplayName: "Steven",
+			Email: "steven@lab.example.com", EmailVerified: true,
+		},
+		ActorPrincipalID: "01940c7a-8b2e-7410-9c12-44a81f0e9901",
+		Groups:           []string{"devs"},
+		AppRoles:         []string{"Approver"},
+		Scopes:           []string{"openid", "profile", "access_as_user"},
+		AMR:              []string{"hwk", "user"},
+		AuthTime:         now,
+		Mapping:          entra.ClaimsMapping,
+	})
+	if claims["oid"] != "01940c7a-8b2e-7410-9c12-44a81f0e9901" {
+		t.Fatalf("missing oid claim: %v", claims)
+	}
+	if claims["tid"] != tid1 {
+		t.Fatalf("tid mismatch: %v", claims)
+	}
+	if claims["scp"] != "access_as_user" {
+		t.Fatalf("scp mismatch: %v", claims)
+	}
+	if claims["preferred_username"] != "steven@lab.example.com" {
+		t.Fatalf("expected UPN preferred_username, got %v", claims["preferred_username"])
+	}
+	if _, hasAct := claims["act"]; hasAct {
+		t.Fatal("v1 actor==subject must not emit act claim")
+	}
+
+	// Verify v2 actor != subject emits RFC 8693 act claim.
+	claimsV2 := BuildTokenClaims(TokenClaimInput{
+		Issuer:           "https://auth.lab.example.com",
+		Principal:        storage.Principal{ID: "sub-id", Username: "jane-test", DisplayName: "Jane Test"},
+		ActorPrincipalID: "actor-id",
+		Mapping:          entra.ClaimsMapping,
+	})
+	act, ok := claimsV2["act"].(map[string]string)
+	if !ok || act["sub"] != "actor-id" {
+		t.Fatalf("expected RFC 8693 act claim, got %v", claimsV2["act"])
+	}
+}
+
+func TestEvaluateAssuranceStepUp_T15(t *testing.T) {
+	now := time.Now().UTC()
+	maxAge := 900
+	app := storage.Application{AssurancePolicy: storage.AssurancePasskeyRequired, MaxAuthAgeSeconds: &maxAge}
+
+	stale := now.Add(-20 * time.Minute)
+	fresh := now.Add(-5 * time.Minute)
+
+	res := EvaluateAssurance(app, storage.BrowserSession{LastMFAAt: &fresh}, now)
+	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
+		t.Fatalf("expected step_up_passkey when only TOTP MFA present, got %+v", res)
+	}
+	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &stale}, now)
+	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
+		t.Fatalf("expected step_up_passkey when WebAuthn stale, got %+v", res)
+	}
+	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh}, now)
+	if !res.Satisfied {
+		t.Fatalf("expected satisfied when WebAuthn fresh, got %+v", res)
+	}
+}
+
+func TestRedirectURIValidationAndAppCreation_T04_T12(t *testing.T) {
+	ctx := context.Background()
+	s := newTestStore(t)
+	svc := NewService(s, "https://auth.example.com", crypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1})
+
+	if _, err := svc.CreateApplication(ctx, CreateAppInput{
+		Slug: "bad", DisplayName: "Bad", Mode: storage.AppModeOIDC,
+		RedirectURIs: []string{"https://*.example.com/cb"}, Enabled: true,
+	}); !errors.Is(err, ErrInvalidRedirectURI) {
+		t.Fatalf("expected ErrInvalidRedirectURI for wildcard, got %v", err)
+	}
+
+	created, err := svc.CreateApplication(ctx, CreateAppInput{
+		Slug: "proxmox", DisplayName: "Proxmox VE", Preset: "proxmox",
+		RedirectURIs: []string{"https://pve.lab.example.com/"}, ShowInPortal: true, Enabled: true,
+	})
+	if err != nil {
+		t.Fatalf("CreateApplication failed: %v", err)
+	}
+	if created.ClientSecret == "" || created.OIDCClient.RequirePKCE {
+		t.Fatalf("expected secret generated & PKCE off for proxmox preset: %+v", created.OIDCClient)
+	}
+}
