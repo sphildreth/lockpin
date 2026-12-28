@@ -127,3 +127,30 @@ func TestLoginPasswordMFARecoveryAndEnrollment(t *testing.T) {
 		t.Fatalf("expected ErrRecoveryCodeConsumed, got %v", err)
 	}
 }
+
+func TestInspectTransactionIncludesAppIconURL(t *testing.T) {
+	ctx := context.Background()
+	svc, _, _, acc, _ := setupLogin(t)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	created, err := acc.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "grafana", DisplayName: "Grafana", Icon: "https://cdn.example.com/grafana.png",
+		Mode: storage.AppModeOIDC, Preset: "grafana",
+		RedirectURIs: []string{"https://grafana.lab.example.com/login/generic_oauth"},
+		Enabled:      true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	txRef, _, err := svc.StartTransaction(ctx, created.Application.ID, TxPayload{Kind: TxKindOIDC}, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := svc.InspectTransaction(ctx, txRef, nil, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.AppDisplayName != "Grafana" || st.AppIconURL != "https://cdn.example.com/grafana.png" {
+		t.Fatalf("expected Grafana branding metadata, got %+v", st)
+	}
+}

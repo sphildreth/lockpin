@@ -129,6 +129,7 @@ export function AdminPage() {
   const [appMode, setAppMode] = useState('oidc');
   const [appRedirect, setAppRedirect] = useState('');
   const [appLaunch, setAppLaunch] = useState('');
+  const [appIcon, setAppIcon] = useState('');
 
   // Edit User modal state
   const [editingUser, setEditingUser] = useState<Principal | null>(null);
@@ -147,6 +148,7 @@ export function AdminPage() {
   const [editAppSlug, setEditAppSlug] = useState('');
   const [editAppName, setEditAppName] = useState('');
   const [editAppCategory, setEditAppCategory] = useState('');
+  const [editAppIcon, setEditAppIcon] = useState('');
   const [editAppLaunch, setEditAppLaunch] = useState('');
   const [editAppPortal, setEditAppPortal] = useState(true);
   const [editAppEnabled, setEditAppEnabled] = useState(true);
@@ -334,6 +336,7 @@ export function AdminPage() {
           display_name: appName || appSlug,
           mode: appMode,
           preset: appPreset,
+          icon: appIcon,
           launch_url: appLaunch,
           redirect_uris: appRedirect ? [appRedirect] : [],
           show_in_portal: true,
@@ -347,6 +350,7 @@ export function AdminPage() {
       setAppName('');
       setAppRedirect('');
       setAppLaunch('');
+      setAppIcon('');
       await loadAll();
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to create application');
@@ -358,6 +362,7 @@ export function AdminPage() {
     setEditAppSlug(a.slug);
     setEditAppName(a.display_name);
     setEditAppCategory(a.category || '');
+    setEditAppIcon(a.icon || '');
     setEditAppLaunch(a.launch_url || '');
     setEditAppPortal(a.show_in_portal);
     setEditAppEnabled(a.enabled);
@@ -384,6 +389,7 @@ export function AdminPage() {
       slug: editAppSlug,
       display_name: editAppName,
       category: editAppCategory,
+      icon: editAppIcon,
       launch_url: editAppLaunch,
       show_in_portal: editAppPortal,
       enabled: editAppEnabled,
@@ -739,6 +745,12 @@ export function AdminPage() {
                             value={appLaunch}
                             onChange={(e) => setAppLaunch(e.currentTarget.value)}
                           />
+                          <TextInput
+                            label="Branding Image URL"
+                            placeholder="https://example.com/logo.png"
+                            value={appIcon}
+                            onChange={(e) => setAppIcon(e.currentTarget.value)}
+                          />
                           {appMode === 'oidc' && (
                             <TextInput
                               label="Redirect URI (exact match)"
@@ -1070,6 +1082,22 @@ export function AdminPage() {
                 value={editAppLaunch}
                 onChange={(e) => setEditAppLaunch(e.currentTarget.value)}
               />
+            </Group>
+            <Group align="flex-end">
+              <TextInput
+                label="Branding Image URL"
+                placeholder="https://example.com/logo.png or /logo.svg"
+                style={{ flex: 1 }}
+                value={editAppIcon}
+                onChange={(e) => setEditAppIcon(e.currentTarget.value)}
+              />
+              {editAppIcon.trim() !== '' && (
+                <img
+                  src={editAppIcon.trim()}
+                  alt="Branding preview"
+                  style={{ height: 36, maxWidth: 96, objectFit: 'contain', borderRadius: 4 }}
+                />
+              )}
             </Group>
             <Group grow>
               <Select

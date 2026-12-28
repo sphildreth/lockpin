@@ -17,6 +17,8 @@ import (
 var (
 	// ErrInvalidRedirectURI is returned when a redirect URI uses wildcards or invalid scheme.
 	ErrInvalidRedirectURI = errors.New("redirect_uri must be an exact URL without wildcards")
+	// ErrInvalidIconURL is returned when an application branding image URL is malformed or unsafe.
+	ErrInvalidIconURL = errors.New("icon URL must be empty, a root-relative path, or an http(s) URL")
 	// ErrInvalidMode is returned when an unsupported application mode is supplied.
 	ErrInvalidMode = errors.New("application mode must be oidc, forward_auth, or bookmark")
 )
@@ -135,6 +137,26 @@ func ValidateRedirectURI(raw string) error {
 	return nil
 }
 
+// ValidateIconURL allows empty strings, root-relative paths (not //), or http(s) URLs.
+func ValidateIconURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return ErrInvalidIconURL
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return ErrInvalidIconURL
+	}
+	return nil
+}
+
 // CreateAppInput defines parameters for creating an application.
 type CreateAppInput struct {
 	Slug                  string
@@ -229,6 +251,9 @@ func (s *Service) CreateApplication(ctx context.Context, in CreateAppInput) (Cre
 		Enabled:               in.Enabled,
 		CreatedAt:             now,
 		UpdatedAt:             now,
+	}
+	if err := ValidateIconURL(app.Icon); err != nil {
+		return CreateAppResult{}, err
 	}
 
 	var client *storage.OIDCClient
@@ -350,6 +375,10 @@ func (s *Service) ListOIDCClients(ctx context.Context) ([]storage.OIDCClient, er
 }
 
 func (s *Service) UpdateApplication(ctx context.Context, app storage.Application, client *storage.OIDCClient, actorID, clientIP string) error {
+	app.Icon = strings.TrimSpace(app.Icon)
+	if err := ValidateIconURL(app.Icon); err != nil {
+		return err
+	}
 	if client != nil {
 		for _, uri := range client.RedirectURIs {
 			if err := ValidateRedirectURI(uri); err != nil {

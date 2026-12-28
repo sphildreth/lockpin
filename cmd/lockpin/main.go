@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"flag"
 	"fmt"
@@ -12,6 +14,8 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"path/filepath"
+	"runtime"
 	"syscall"
 	"time"
 
@@ -33,51 +37,50 @@ var version = "1.0.0-dev"
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
+		var uerr usageError
+		if errors.As(err, &uerr) {
+			os.Exit(2)
+		}
 		fmt.Fprintf(os.Stderr, "error: %v\n", err)
 		os.Exit(1)
 	}
 }
 
 func run(args []string, stdout, stderr io.Writer) error {
+	cmds := buildCommands()
 	if len(args) < 1 {
-		fmt.Fprintf(stderr, "usage: lockpin <bootstrap|serve|backup|verify-backup|doctor|notices|version> [flags]\n")
-		return errors.New("missing subcommand")
+		printAllCommandsHelp(stdout, cmds)
+		return nil
 	}
 
 	switch args[0] {
-	case "version":
-		_, err := fmt.Fprintf(stdout, "lockpin %s\n", version)
-		return err
-	case "notices":
-		_, err := io.WriteString(stdout, web.NoticesText)
-		return err
-	case "bootstrap":
-		return cmdBootstrap(args[1:], stdout, stderr)
-	case "serve":
-		return cmdServe(args[1:], stdout, stderr)
-	case "backup":
-		return cmdBackup(args[1:], stdout, stderr)
-	case "verify-backup":
-		return cmdVerifyBackup(args[1:], stdout, stderr)
-	case "doctor":
-		return cmdDoctor(args[1:], stdout, stderr)
-	default:
-		return fmt.Errorf("unknown command %q", args[0])
+	case "-h", "--help":
+		printTopHelp(stdout, cmds)
+		return nil
+	case "help":
+		if len(args) == 1 {
+			printTopHelp(stdout, cmds)
+			return nil
+		}
+		if len(args) > 2 {
+			fmt.Fprintf(stderr, "lockpin help: unexpected argument(s)\n")
+			return newUsageErr("unexpected argument(s) for help")
+		}
+		spec, ok := findCommand(cmds, args[1])
+		if !ok {
+			fmt.Fprintf(stderr, "lockpin help: unknown command %q\nRun \"lockpin help\" for available commands.\n", args[1])
+			return newUsageErr("unknown command %q", args[1])
+		}
+		printCommandHelp(stdout, spec)
+		return nil
 	}
-}
 
-func parseCommonFlags(name string, args []string, stderr io.Writer, extra func(*flag.FlagSet)) (*config.Config, error) {
-	fs := flag.NewFlagSet(name, flag.ContinueOnError)
-	fs.SetOutput(stderr)
-	cfgPath := fs.String("config", "", "path to lockpin.yaml configuration file")
-	devLocal := fs.Bool("dev-insecure-localhost", false, "allow http:// issuer on localhost only")
-	if extra != nil {
-		extra(fs)
+	spec, ok := findCommand(cmds, args[0])
+	if !ok {
+		fmt.Fprintf(stderr, "lockpin: unknown command %q\nRun \"lockpin help\" for available commands.\n", args[0])
+		return newUsageErr("unknown command %q", args[0])
 	}
-	if err := fs.Parse(args); err != nil {
-		return nil, err
-	}
-	return config.Load(*cfgPath, config.LoadOptions{DevInsecureLocalhost: *devLocal})
+	return spec.Run(args[1:], stdout, stderr)
 }
 
 func openStorage(ctx context.Context, cfg *config.Config, raw bool) (storage.Provider, error) {
@@ -109,9 +112,120 @@ func loadEnvelope(cfg *config.Config) (*crypto.Envelope, error) {
 	return crypto.NewEnvelope(mk)
 }
 
-func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
-	cfg, err := parseCommonFlags("bootstrap", args, stderr, nil)
+func specByName(name string) commandSpec {
+	spec, _ := findCommand(buildCommands(), name)
+	return spec
+}
+
+func cmdVersion(args []string, stdout, stderr io.Writer) error {
+	var short bool
+	shown, err := parseCommandFlags(specByName("version"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.BoolVar(&short, "short", false, "print only the lockpin version string")
+	})
+	if err != nil || shown {
+		return err
+	}
+	if short {
+		_, err = fmt.Fprintf(stdout, "lockpin %s\n", version)
+		return err
+	}
+	_, err = fmt.Fprintf(stdout, "lockpin %s (%s %s/%s; storage: %s)\n",
+		version, runtime.Version(), runtime.GOOS, runtime.GOARCH, compiledProviders)
+	return err
+}
+
+func cmdNotices(args []string, stdout, stderr io.Writer) error {
+	shown, err := parseCommandFlags(specByName("notices"), args, stdout, stderr, nil)
+	if err != nil || shown {
+		return err
+	}
+	_, err = io.WriteString(stdout, web.NoticesText)
+	return err
+}
+
+func cmdKeygen(args []string, stdout, stderr io.Writer) error {
+	var outPath string
+	var force bool
+	shown, err := parseCommandFlags(specByName("keygen"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.StringVar(&outPath, "out", "", "write generated key to path with mode 0600 (default: stdout)")
+		fs.BoolVar(&force, "force", false, "overwrite existing file at --out")
+	})
+	if err != nil || shown {
+		return err
+	}
+	buf := make([]byte, crypto.MasterKeySize)
+	if _, err := rand.Read(buf); err != nil {
+		return fmt.Errorf("generate master key: %w", err)
+	}
+	hexKey := hex.EncodeToString(buf)
+
+	if outPath == "" {
+		_, err = fmt.Fprintln(stdout, hexKey)
+		return err
+	}
+	if err := os.MkdirAll(filepath.Dir(outPath), 0o700); err != nil {
+		return fmt.Errorf("create directory for master key: %w", err)
+	}
+	flags := os.O_CREATE | os.O_WRONLY
+	if force {
+		flags |= os.O_TRUNC
+	} else {
+		flags |= os.O_EXCL
+	}
+	f, err := os.OpenFile(outPath, flags, 0o600)
 	if err != nil {
+		if errors.Is(err, os.ErrExist) {
+			return fmt.Errorf("refusing to overwrite existing file %q (pass --force to replace)", outPath)
+		}
+		return fmt.Errorf("open master key output %q: %w", outPath, err)
+	}
+	if _, err := fmt.Fprintln(f, hexKey); err != nil {
+		_ = f.Close()
+		return fmt.Errorf("write master key: %w", err)
+	}
+	if err := f.Close(); err != nil {
+		return err
+	}
+	fmt.Fprintf(stdout, "Generated 32-byte master key at %s (mode 0600)\n", outPath)
+	return nil
+}
+
+func cmdMigrate(args []string, stdout, stderr io.Writer) error {
+	cfg, shown, err := parseConfigFlags(specByName("migrate"), args, stdout, stderr, nil)
+	if err != nil || shown {
+		return err
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+
+	store, err := openStorage(ctx, cfg, true)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
+
+	before, err := store.SchemaVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if err := store.Migrate(ctx); err != nil {
+		return err
+	}
+	after, err := store.SchemaVersion(ctx)
+	if err != nil {
+		return err
+	}
+	if before == after {
+		fmt.Fprintf(stdout, "Schema is already up to date (version %d).\n", after)
+	} else {
+		fmt.Fprintf(stdout, "Migrated schema from version %d to %d.\n", before, after)
+	}
+	return nil
+}
+
+func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
+	cfg, shown, err := parseConfigFlags(specByName("bootstrap"), args, stdout, stderr, nil)
+	if err != nil || shown {
 		return err
 	}
 	env, err := loadEnvelope(cfg)
@@ -180,8 +294,8 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdServe(args []string, stdout, stderr io.Writer) error {
-	cfg, err := parseCommonFlags("serve", args, stderr, nil)
-	if err != nil {
+	cfg, shown, err := parseConfigFlags(specByName("serve"), args, stdout, stderr, nil)
+	if err != nil || shown {
 		return err
 	}
 	logger := config.NewLogger(cfg.Logging, stderr)
@@ -283,10 +397,10 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 
 func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	var outPath string
-	cfg, err := parseCommonFlags("backup", args, stderr, func(fs *flag.FlagSet) {
-		fs.StringVar(&outPath, "out", "", "destination backup file path")
+	cfg, shown, err := parseConfigFlags(specByName("backup"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.StringVar(&outPath, "out", "", "destination backup file path (required for decentdb)")
 	})
-	if err != nil {
+	if err != nil || shown {
 		return err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
@@ -298,11 +412,15 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 		} else {
 			fmt.Fprintf(stdout, "PostgreSQL detected (pg_dump not found on PATH).\n")
 		}
-		fmt.Fprintf(stdout, "Run: pg_dump --format=custom --file=%s \"$LOCKPIN_POSTGRES_DSN\"\n", outPath)
+		target := outPath
+		if target == "" {
+			target = "lockpin.pgdump"
+		}
+		fmt.Fprintf(stdout, "Run: pg_dump --format=custom --file=%s \"$LOCKPIN_POSTGRES_DSN\"\n", target)
 		return nil
 	}
 	if outPath == "" {
-		return errors.New("--out <path> is required for decentdb backup")
+		return newUsageErr("--out <path> is required for decentdb backup")
 	}
 	store, err := openStorage(ctx, cfg, false)
 	if err != nil {
@@ -319,10 +437,10 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 
 func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 	var backupFile string
-	cfg, err := parseCommonFlags("verify-backup", args, stderr, func(fs *flag.FlagSet) {
-		fs.StringVar(&backupFile, "file", "", "backup file path to verify (decentdb)")
+	cfg, shown, err := parseConfigFlags(specByName("verify-backup"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.StringVar(&backupFile, "file", "", "backup file path to verify (required for decentdb)")
 	})
-	if err != nil {
+	if err != nil || shown {
 		return err
 	}
 	env, err := loadEnvelope(cfg)
@@ -335,7 +453,7 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 	var store storage.Provider
 	if cfg.Storage.Provider == config.ProviderDecentDB {
 		if backupFile == "" {
-			return errors.New("--file <path> is required for decentdb verify-backup")
+			return newUsageErr("--file <path> is required for decentdb verify-backup")
 		}
 		store, err = decentdb.Open(ctx, backupFile)
 	} else {
@@ -359,8 +477,8 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdDoctor(args []string, stdout, stderr io.Writer) error {
-	cfg, err := parseCommonFlags("doctor", args, stderr, nil)
-	if err != nil {
+	cfg, shown, err := parseConfigFlags(specByName("doctor"), args, stdout, stderr, nil)
+	if err != nil || shown {
 		return err
 	}
 	fmt.Fprintf(stdout, "[OK] config valid (issuer=%s provider=%s)\n", cfg.Issuer, cfg.Storage.Provider)

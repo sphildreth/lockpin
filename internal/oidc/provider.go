@@ -192,6 +192,7 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		CodeChallengeMethod: codeChallengeMeth,
 		Prompt:              prompt,
 		AppDisplayName:      app.DisplayName,
+		AppIconURL:          app.Icon,
 	}, now)
 	if err != nil {
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to initialize login transaction")

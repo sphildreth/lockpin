@@ -57,6 +57,7 @@ type TxPayload struct {
 	Prompt              string   `json:"prompt,omitempty"`
 	ForwardURL          string   `json:"forward_url,omitempty"`
 	AppDisplayName      string   `json:"app_display_name,omitempty"`
+	AppIconURL          string   `json:"app_icon_url,omitempty"`
 }
 
 // TxState is the safe, non-sensitive state returned to the /login SPA.
@@ -66,6 +67,7 @@ type TxState struct {
 	Step           string   `json:"step"`
 	AllowedMethods []string `json:"allowed_methods"`
 	AppDisplayName string   `json:"app_display_name,omitempty"`
+	AppIconURL     string   `json:"app_icon_url,omitempty"`
 	Username       string   `json:"username,omitempty"`
 	RedirectTo     string   `json:"redirect_to,omitempty"`
 	Reason         string   `json:"reason,omitempty"`
@@ -146,10 +148,16 @@ func (s *Service) InspectTransaction(ctx context.Context, rawTxRef string, activ
 		TxID:           tx.ID,
 		Kind:           payload.Kind,
 		AppDisplayName: payload.AppDisplayName,
+		AppIconURL:     payload.AppIconURL,
 	}
-	if tx.ApplicationID != "" && st.AppDisplayName == "" {
+	if tx.ApplicationID != "" && (st.AppDisplayName == "" || st.AppIconURL == "") {
 		if app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID); err == nil {
-			st.AppDisplayName = app.DisplayName
+			if st.AppDisplayName == "" {
+				st.AppDisplayName = app.DisplayName
+			}
+			if st.AppIconURL == "" {
+				st.AppIconURL = app.Icon
+			}
 		}
 	}
 
@@ -185,6 +193,7 @@ func (s *Service) evaluateNextStep(ctx context.Context, tx storage.PendingAuthTr
 		TxID:           tx.ID,
 		Kind:           payload.Kind,
 		AppDisplayName: payload.AppDisplayName,
+		AppIconURL:     payload.AppIconURL,
 		Username:       p.Username,
 	}
 	if tx.ApplicationID != "" {
@@ -193,6 +202,7 @@ func (s *Service) evaluateNextStep(ctx context.Context, tx storage.PendingAuthTr
 			return TxState{}, err
 		}
 		st.AppDisplayName = app.DisplayName
+		st.AppIconURL = app.Icon
 		res, err := s.access.CheckAccess(ctx, p.ID, app.ID, "local")
 		if err != nil {
 			return TxState{}, err
@@ -339,6 +349,7 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 				Step:           step,
 				AllowedMethods: allowed,
 				AppDisplayName: payload.AppDisplayName,
+				AppIconURL:     payload.AppIconURL,
 				Username:       p.Username,
 			},
 			Principal: p,
@@ -519,6 +530,7 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 				Kind:           payload.Kind,
 				Step:           StepComplete,
 				AppDisplayName: payload.AppDisplayName,
+				AppIconURL:     payload.AppIconURL,
 				Username:       p.Username,
 				RedirectTo:     s.completionRedirect(payload, tx.ID),
 			},
@@ -605,6 +617,7 @@ func (s *Service) completeAuth(ctx context.Context, tx storage.PendingAuthTransa
 			Kind:           payload.Kind,
 			Step:           StepComplete,
 			AppDisplayName: payload.AppDisplayName,
+			AppIconURL:     payload.AppIconURL,
 			Username:       p.Username,
 			RedirectTo:     s.completionRedirect(payload, tx.ID),
 		},

@@ -137,4 +137,16 @@ func TestRedirectURIValidationAndAppCreation_T04_T12(t *testing.T) {
 	if created.ClientSecret == "" || created.OIDCClient.RequirePKCE {
 		t.Fatalf("expected secret generated & PKCE off for proxmox preset: %+v", created.OIDCClient)
 	}
+
+	// ValidateIconURL checks.
+	for _, valid := range []string{"", "/logo.svg", "https://cdn.example.com/app.png", "http://localhost:8080/icon.png"} {
+		if err := ValidateIconURL(valid); err != nil {
+			t.Fatalf("expected valid icon URL %q, got %v", valid, err)
+		}
+	}
+	for _, bad := range []string{"javascript:alert(1)", "data:image/svg+xml,<svg/>", "//evil.example.com/x.png", "not-a-url"} {
+		if err := ValidateIconURL(bad); !errors.Is(err, ErrInvalidIconURL) {
+			t.Fatalf("expected ErrInvalidIconURL for %q, got %v", bad, err)
+		}
+	}
 }

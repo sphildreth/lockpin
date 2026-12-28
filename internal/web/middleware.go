@@ -21,13 +21,17 @@ const csrfCookieName = "lockpin_csrf"
 
 // SecurityHeaders attaches strict default HTTP response headers per SPEC.md Section 7.3.
 func SecurityHeaders(cfg *config.Config) func(http.Handler) http.Handler {
+	imgSrc := "img-src 'self' data: https:;"
+	if !cfg.IsHTTPS() {
+		imgSrc = "img-src 'self' data: https: http:;"
+	}
+	csp := "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; " + imgSrc + " font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' *"
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			w.Header().Set("X-Content-Type-Options", "nosniff")
 			w.Header().Set("Referrer-Policy", "no-referrer")
 			w.Header().Set("X-Frame-Options", "DENY")
-			w.Header().Set("Content-Security-Policy",
-				"default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; font-src 'self'; connect-src 'self'; frame-ancestors 'none'; base-uri 'self'; form-action 'self' *")
+			w.Header().Set("Content-Security-Policy", csp)
 			if cfg.IsHTTPS() {
 				w.Header().Set("Strict-Transport-Security", "max-age=63072000; includeSubDomains")
 			}

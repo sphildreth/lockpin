@@ -6,6 +6,7 @@ import (
 	"bytes"
 	"crypto/rand"
 	"encoding/hex"
+	"errors"
 	"os"
 	"path/filepath"
 	"strings"
@@ -104,5 +105,153 @@ func TestCLIBootstrapDoctorBackupVerifyAndNotices_T13_T24(t *testing.T) {
 	}
 	if !strings.Contains(out.String(), "Apache License") {
 		t.Fatalf("expected Apache License in notices output")
+	}
+}
+
+func TestCLIHelpAndPerCommandHelp(t *testing.T) {
+	cmds := buildCommands()
+	{
+		var out, errBuf bytes.Buffer
+		if err := run([]string{}, &out, &errBuf); err != nil {
+			t.Fatalf("run() with no args returned error: %v", err)
+		}
+		txt := out.String()
+		for _, c := range cmds {
+			if !strings.Contains(txt, c.Usage) {
+				t.Fatalf("no-arg help missing usage %q for command %q", c.Usage, c.Name)
+			}
+			for _, ex := range c.Examples {
+				if !strings.Contains(txt, ex) {
+					t.Fatalf("no-arg help missing example %q for command %q", ex, c.Name)
+				}
+			}
+		}
+		if !strings.Contains(txt, "Environment variables (override lockpin.yaml):") {
+			t.Fatal("no-arg help missing shared environment variables section")
+		}
+	}
+
+	for _, topArgs := range [][]string{{"--help"}, {"-h"}, {"help"}} {
+		var out, errBuf bytes.Buffer
+		if err := run(topArgs, &out, &errBuf); err != nil {
+			t.Fatalf("run(%v) returned error: %v", topArgs, err)
+		}
+		if !strings.Contains(out.String(), "Commands:") || !strings.Contains(out.String(), "Compiled storage providers:") {
+			t.Fatalf("unexpected top help for %v: %s", topArgs, out.String())
+		}
+		for _, c := range cmds {
+			if !strings.Contains(out.String(), c.Name) {
+				t.Fatalf("top help missing command %q", c.Name)
+			}
+		}
+	}
+
+	for _, c := range cmds {
+		if c.Name == "help" {
+			continue
+		}
+		for _, args := range [][]string{{"help", c.Name}, {c.Name, "--help"}, {c.Name, "-h"}} {
+			var out, errBuf bytes.Buffer
+			if err := run(args, &out, &errBuf); err != nil {
+				t.Fatalf("run(%v) failed: %v", args, err)
+			}
+			txt := out.String()
+			if !strings.Contains(txt, "Usage:") || !strings.Contains(txt, c.Name) {
+				t.Fatalf("help for %v missing Usage/name: %s", args, txt)
+			}
+			if len(c.Examples) > 0 && !strings.Contains(txt, "Examples:") {
+				t.Fatalf("help for %v missing Examples: %s", args, txt)
+			}
+		}
+	}
+}
+
+func TestCLIUnknownCommandAndUnexpectedArgs(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	err := run([]string{"nope"}, &out, &errBuf)
+	var uerr usageError
+	if !errors.As(err, &uerr) {
+		t.Fatalf("expected usageError for unknown command, got %v", err)
+	}
+	if !strings.Contains(errBuf.String(), "lockpin help") {
+		t.Fatalf("expected help hint on stderr, got %q", errBuf.String())
+	}
+
+	out.Reset()
+	errBuf.Reset()
+	err = run([]string{"version", "extra-arg"}, &out, &errBuf)
+	if !errors.As(err, &uerr) {
+		t.Fatalf("expected usageError for extra positional arg, got %v", err)
+	}
+}
+
+func TestCLIKeygenPermissionsAndNoOverwrite(t *testing.T) {
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"keygen"}, &out, &errBuf); err != nil {
+		t.Fatalf("keygen stdout failed: %v", err)
+	}
+	keyHex := strings.TrimSpace(out.String())
+	if len(keyHex) != 64 {
+		t.Fatalf("expected 64 hex chars, got %d", len(keyHex))
+	}
+	if _, err := hex.DecodeString(keyHex); err != nil {
+		t.Fatalf("invalid hex key: %v", err)
+	}
+
+	keyFile := filepath.Join(t.TempDir(), "sub", "master.key")
+	out.Reset()
+	if err := run([]string{"keygen", "--out", keyFile}, &out, &errBuf); err != nil {
+		t.Fatalf("keygen --out failed: %v", err)
+	}
+	info, err := os.Stat(keyFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected mode 0600, got %04o", perm)
+	}
+	if err := run([]string{"keygen", "--out", keyFile}, &out, &errBuf); err == nil {
+		t.Fatal("expected overwrite refusal without --force")
+	}
+	if err := run([]string{"keygen", "--out", keyFile, "--force"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected --force overwrite to succeed: %v", err)
+	}
+}
+
+func TestCLIMigrateIdempotentAndVersion(t *testing.T) {
+	dir := t.TempDir()
+	keyPath, _ := writeKeyFile(t, dir)
+	dbPath := filepath.Join(dir, "lockpin.ddb")
+
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.lab.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", dbPath)
+	t.Setenv("LOCKPIN_MASTER_KEY_FILE", keyPath)
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"bootstrap"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	out.Reset()
+	if err := run([]string{"migrate"}, &out, &errBuf); err != nil {
+		t.Fatalf("migrate failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "already up to date") {
+		t.Fatalf("unexpected migrate output: %s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"version"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(out.String(), "storage:") || !strings.Contains(out.String(), "go") {
+		t.Fatalf("unexpected version output: %s", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"version", "--short"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(out.String(), "storage:") {
+		t.Fatalf("version --short should be concise, got: %s", out.String())
 	}
 }

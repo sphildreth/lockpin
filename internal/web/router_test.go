@@ -370,21 +370,30 @@ func TestAdminEditUsersGroupsAppsAndGrants(t *testing.T) {
 
 	// Application create, edit, rotate secret, grant, verify bob portal, remove grant, verify hidden, delete app & group.
 	w = doJSON(http.MethodPost, "/api/v1/admin/applications", map[string]any{
-		"slug": "pve", "display_name": "Proxmox", "mode": "oidc", "preset": "proxmox",
+		"slug": "pve", "display_name": "Proxmox", "icon": "https://cdn.example.com/pve.png",
+		"mode": "oidc", "preset": "proxmox",
 		"redirect_uris": []string{"https://pve.lab.example.com/"}, "show_in_portal": true, "enabled": true,
 	}, adminCookie)
 	if w.Code != http.StatusCreated {
 		t.Fatalf("create app failed: %d %s", w.Code, w.Body.String())
 	}
+	if csp := w.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "img-src 'self' data: https:") {
+		t.Fatalf("expected CSP img-src to allow https: branding images, got %q", csp)
+	}
 	var app struct{ ID string }
 	_ = json.Unmarshal(w.Body.Bytes(), &app)
 
 	w = doJSON(http.MethodPut, "/api/v1/admin/applications/"+app.ID, map[string]any{
-		"display_name": "Proxmox VE 9", "signing_alg": "EdDSA", "require_pkce": true,
+		"display_name": "Proxmox VE 9", "icon": "https://cdn.example.com/pve-v9.png",
+		"signing_alg": "EdDSA", "require_pkce": true,
 		"redirect_uris": []string{"https://pve.lab.example.com/", "https://pve2.lab.example.com/"},
 	}, adminCookie)
 	if w.Code != http.StatusOK {
 		t.Fatalf("update app failed: %d %s", w.Code, w.Body.String())
+	}
+	w = doJSON(http.MethodGet, "/api/v1/admin/applications", nil, adminCookie)
+	if !strings.Contains(w.Body.String(), "https://cdn.example.com/pve-v9.png") {
+		t.Fatalf("expected updated icon URL in admin list, got %s", w.Body.String())
 	}
 
 	w = doJSON(http.MethodPost, "/api/v1/admin/applications/"+app.ID+"/rotate-secret", nil, adminCookie)

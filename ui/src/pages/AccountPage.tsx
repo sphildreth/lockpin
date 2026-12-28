@@ -43,6 +43,7 @@ interface PortalApp {
   slug: string;
   display_name: string;
   category: string;
+  icon?: string;
   launch_url: string;
   mode: string;
 }
@@ -284,8 +285,17 @@ export function AccountPage() {
                       <Card key={app.id} withBorder shadow="xs" radius="md" p="lg">
                         <Stack gap="xs" justify="space-between" h="100%">
                           <Stack gap={4}>
-                            <Group justify="space-between">
-                              <Title order={5}>{app.display_name}</Title>
+                            <Group justify="space-between" wrap="nowrap">
+                              <Group gap="xs" wrap="nowrap">
+                                {app.icon && (
+                                  <img
+                                    src={app.icon}
+                                    alt={`${app.display_name} logo`}
+                                    style={{ width: 28, height: 28, objectFit: 'contain', borderRadius: 4, flexShrink: 0 }}
+                                  />
+                                )}
+                                <Title order={5}>{app.display_name}</Title>
+                              </Group>
                               <Badge size="xs" variant="outline">
                                 {app.mode}
                               </Badge>

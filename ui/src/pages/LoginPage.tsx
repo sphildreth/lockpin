@@ -29,6 +29,7 @@ interface TxState {
   step: 'identify' | 'authenticate' | 'mfa' | 'step_up_passkey' | 'consent' | 'complete';
   allowed_methods: string[];
   app_display_name?: string;
+  app_icon_url?: string;
   username?: string;
   redirect_to?: string;
   reason?: string;
@@ -42,6 +43,7 @@ export function LoginPage() {
   const [totpCode, setTotpCode] = useState('');
   const [recoveryMode, setRecoveryMode] = useState(false);
   const [recoveryCode, setRecoveryCode] = useState('');
+  const [appIconFailed, setAppIconFailed] = useState(false);
   const [error, setError] = useState('');
   const [busy, setBusy] = useState(false);
 
@@ -186,6 +188,16 @@ export function LoginPage() {
                     ? 'Two-factor verification'
                     : 'Sign in'}
               </Title>
+              {tx?.app_icon_url && !appIconFailed && (
+                <Center mt={4} mb={2}>
+                  <img
+                    src={tx.app_icon_url}
+                    alt={tx.app_display_name ? `${tx.app_display_name} logo` : 'Application logo'}
+                    style={{ maxHeight: 48, maxWidth: 160, objectFit: 'contain', borderRadius: 6 }}
+                    onError={() => setAppIconFailed(true)}
+                  />
+                </Center>
+              )}
               {tx?.app_display_name && (
                 <Text size="sm" c="dimmed">
                   Continue to <strong>{tx.app_display_name}</strong>

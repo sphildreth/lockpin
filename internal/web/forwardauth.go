@@ -77,6 +77,7 @@ func ForwardAuthHandler(
 					Kind:           login.TxKindForwardAuth,
 					ForwardURL:     forwardURL,
 					AppDisplayName: app.DisplayName,
+					AppIconURL:     app.Icon,
 				}, now)
 				if err != nil {
 					http.Error(w, "unable to start login transaction", http.StatusInternalServerError)

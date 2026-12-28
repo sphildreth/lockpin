@@ -14,7 +14,7 @@
 
 <p align="center">
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1E5AA8.svg" alt="License: Apache-2.0" /></a>
-  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.24%2B-00ADD8.svg" alt="Go 1.24+" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.2-00ADD8.svg" alt="Go 1.27.2" /></a>
   <a href="ui/package.json"><img src="https://img.shields.io/badge/UI-React%2018%20%C2%B7%20Mantine%207-339AF0.svg" alt="UI: React 18 and Mantine 7" /></a>
   <a href="internal/storage/provider.go"><img src="https://img.shields.io/badge/storage-DecentDB%20%C2%B7%20PostgreSQL-2E7D32.svg" alt="Storage: DecentDB and PostgreSQL" /></a>
   <a href="design/SPEC.md"><img src="https://img.shields.io/badge/protocol-OpenID%20Connect%201.0-E09F24.svg" alt="Protocol: OpenID Connect 1.0" /></a>
@@ -54,10 +54,14 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
   - RFC 6238 TOTP (`pquerna/otp`) with locally rendered PNG QR codes (no external QR API calls) and single-use hashed recovery codes.
   - Server-bound transaction state machine driving password, passkey, TOTP, recovery code, and step-up MFA flows.
 - **OpenID Connect 1.0 Provider (`internal/oidc`):** Discovery (`/.well-known/openid-configuration`), JWKS (`/oidc/jwks`), Authorization Code flow with mandatory `S256` PKCE by default (per-client opt-out for legacy apps), `RS256` and `EdDSA` signing with key rotation, Refresh Token rotation with family replay revocation, Client Credentials grant, UserInfo, and RP-Initiated Logout.
-- **Application Presets & Access Control (`internal/access`):** Deny-by-default group/principal grants, per-application assurance tiers (`standard`, `mfa_required`, `passkey_required`) with `max_auth_age_seconds` step-up windows, and built-in presets for **Proxmox VE/PBS**, **Vaultwarden**, **Jellyfin**, **Grafana**, **pgAdmin**, and **`entra_compat`** (`oid`, `tid`, `roles`, `scp`, UPN `preferred_username`).
+- **Application Presets & Access Control (`internal/access`):** Deny-by-default group/principal grants, per-application assurance tiers (`standard`, `mfa_required`, `passkey_required`) with `max_auth_age_seconds` step-up windows, validated **Branding Image URLs** (`icon`, allowing empty, root-relative `/...`, or `http(s)://` URLs; unsafe schemes rejected), and built-in presets for **Proxmox VE/PBS**, **Vaultwarden**, **Jellyfin**, **Grafana**, **pgAdmin**, and **`entra_compat`** (`oid`, `tid`, `roles`, `scp`, UPN `preferred_username`).
 - **Reverse-Proxy Forward Auth (`GET /auth/forward`):** Built-in subrequest endpoint for Caddy, Traefik, and Nginx enforcing group and assurance policies, stripping spoofed `X-LockPin-*` headers, restricting redirects to registered app hosts, and honoring `X-Forwarded-*` only from `trusted_proxies` CIDRs.
-- **Unified Portal & Lazy-Loaded Admin SPA (`ui/`):** Application launcher (`/account`), self-service credential and session management (`/account/security`), and lazy-loaded administration console (`/admin/*`) for principals, invitations, groups, applications, signing key rotation, and redacted audit logs.
-- **Security & Operations:** HKDF-SHA256 + AES-256-GCM envelope encryption with row-bound AAD for stored JWK private keys and TOTP secrets; `__Host-` `HttpOnly` `SameSite=Lax` cookies; CSRF (`Sec-Fetch-Site` + `X-LockPin-CSRF`); transactional audit + outbox worker (`internal/events`) with zero network I/O inside DB transactions; exclusive `flock` volume locking for DecentDB.
+- **Unified Portal & Lazy-Loaded Admin SPA (`ui/`):** Application launcher (`/account`) displaying app branding icons, self-service credential and session management (`/account/security`), and a lazy-loaded administration console (`/admin/*`) supporting:
+  - Principals & invitations: create, edit, enable, and disable users (with self-demote and self-disable lockout guards).
+  - Groups: create, delete, and manage group memberships.
+  - Applications: create, edit (including Branding Image URL with live preview thumbnail), and delete applications, rotate OIDC client secrets, manage group/principal access grants, and copy a ready-to-use Caddy `forward_auth` snippet for forward-auth apps.
+  - Operations: active `RS256` / `EdDSA` signing key rotation and redacted audit log viewer.
+- **Security & Operations:** HKDF-SHA256 + AES-256-GCM envelope encryption with row-bound AAD for stored JWK private keys and TOTP secrets; `__Host-` `HttpOnly` `SameSite=Lax` cookies; CSRF (`Sec-Fetch-Site` + `X-LockPin-CSRF`); CSP `img-src` scoped to `'self' data: https:` (plus `http:` only in non-HTTPS dev mode); transactional audit + outbox worker (`internal/events`) with zero network I/O inside DB transactions; exclusive `flock` volume locking for DecentDB.
 
 ### Planned for v2 (Not Yet Implemented)
 
@@ -71,7 +75,7 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
 
 ### Prerequisites
 
-- **Go 1.24+** (source builds)
+- **Go 1.27.2+** (per [`go.mod`](go.mod), for source builds)
 - **Node.js 24+** and `npm` (only when rebuilding the embedded frontend in `ui/`)
 - **C toolchain + `libdecentdb.so`** for the default dual-engine build (`decentdb` + `postgres`) — or build with `-tags nodecentdb` (`CGO_ENABLED=0`) for a pure-Go PostgreSQL-only binary.
 - **Note on local `decentdb-go` path:** [`go.mod`](go.mod) currently uses a local `replace` directive pointing at `../decentdb/bindings/go/decentdb-go`. Use `-tags nodecentdb` if building without that sibling checkout.
@@ -86,25 +90,33 @@ make build
 make build-postgres-only
 ```
 
-### Container Build
+### Container Build & GHCR Releases
 
-The [`Dockerfile`](Dockerfile) builds a multi-stage non-root image on `gcr.io/distroless/base-debian12:nonroot`:
+For local builds, [`Dockerfile`](Dockerfile) builds a multi-stage non-root image on `gcr.io/distroless/base-debian12:nonroot`:
 
 ```sh
 docker build -t lockpin:local .
 ```
 
-*(The default `Dockerfile` build args use `BUILD_TAGS=nodecentdb` and `CGO_ENABLED=0` for a self-contained PostgreSQL-only image; mount or copy `libdecentdb.so` into `/usr/lib` when building DecentDB release images.)*
+*(The default `Dockerfile` build args use `BUILD_TAGS=nodecentdb` and `CGO_ENABLED=0` for a self-contained PostgreSQL-only image.)*
+
+Automated releases are defined in [`.github/workflows/release.yml`](.github/workflows/release.yml) (triggered on `v*` tag pushes, or `workflow_dispatch` for dry-run verification). Each release:
+
+1. Runs FOSS license verification ([`scripts/generate-notices.sh`](scripts/generate-notices.sh)), `go vet`, and `go test -race -count=1 ./...` against both DecentDB and PostgreSQL 16.
+2. Builds `linux/amd64` and `linux/arm64` tarballs for both dual-engine (`decentdb` + `postgres` with `$ORIGIN/../lib` rpath and bundled `libdecentdb.so`) and pure-Go `postgres-only` binaries, accompanied by `SHA256SUMS`.
+3. Publishes multi-arch (`linux/amd64`, `linux/arm64`) container images to `ghcr.io/sphildreth/lockpin` using [`Dockerfile.release`](Dockerfile.release) (`gcr.io/distroless/cc-debian13:nonroot`, dual-engine).
+4. Creates the GitHub Release (automatically marked `--prerelease` when the tag contains `-`).
+
+*(No `v*` release tag has been published yet; `ghcr.io/sphildreth/lockpin` is populated on the first tag push.)*
 
 ## Quick Start
 
 Start a local single-node instance using embedded DecentDB. Use `localhost` (not a raw IP like `127.0.0.1`) for `LOCKPIN_ISSUER` so WebAuthn `RPID` validation passes.
 
 ```sh
-# 1. Create a 32-byte hex master key with restricted permissions
+# 1. Create a 32-byte hex master key with mode 0600 (refuses to overwrite without --force)
 mkdir -p ./data
-openssl rand -hex 32 > ./data/master.key
-chmod 600 ./data/master.key
+./bin/lockpin keygen --out ./data/master.key
 
 # 2. Configure local development environment
 export LOCKPIN_ISSUER="http://localhost:8080"
@@ -143,17 +155,22 @@ Ensure your reverse proxy peer IP/CIDR is listed in `trusted_proxies`; requests 
 
 ## CLI Reference
 
+Running `lockpin` with no arguments prints full help text for every command (usage, description, flags, examples, and shared `LOCKPIN_*` environment variables) and exits `0`. Every command also supports `--help` / `-h`.
+
 | Command | Purpose |
 | :--- | :--- |
 | `lockpin bootstrap [--config lockpin.yaml]` | Initializes an empty database, generates encrypted `RS256` & `EdDSA` signing keys, prints a single-use 15-minute admin enrollment URL, and exits. Fails if already initialized. |
 | `lockpin serve [--config lockpin.yaml]` | Verifies the database is initialized and active signing keys decrypt with the master key, starts the outbox worker, and serves HTTP with graceful shutdown. **Fails closed** on missing, empty, locked, or mismatched storage. |
+| `lockpin migrate [--config lockpin.yaml]` | Applies pending forward database schema migrations idempotently up to the binary's expected version and prints the previous and current versions. |
+| `lockpin doctor [--config lockpin.yaml]` | Validates config, HTTPS issuer alignment, `master_key_file` permissions (`0600`/`0400`), database initialization, and signing key decryption. |
 | `lockpin backup [--config lockpin.yaml] --out <path>` | Produces an online consistent backup for `decentdb` (`Checkpoint` + `SaveAs`). For `postgres`, checks `pg_dump` readiness and prints the exact command. |
 | `lockpin verify-backup [--config lockpin.yaml] --file <path>` | Opens the backup and confirms active `RS256` and `EdDSA` signing keys decrypt cleanly under the configured master key. |
-| `lockpin doctor [--config lockpin.yaml]` | Validates config, HTTPS issuer alignment, `master_key_file` permissions (`0600`/`0400`), database initialization, and signing key decryption. |
+| `lockpin keygen [--out <path>] [--force]` | Generates a 32-byte (64-char hex) master encryption key. Writes mode `0600` to `--out` (refusing to overwrite without `--force`) or prints to stdout. |
 | `lockpin notices` | Prints the embedded third-party license attribution archive (also served at `GET /notices`). |
-| `lockpin version` | Prints the binary version string. |
+| `lockpin version [--short]` | Prints the version string, Go runtime, OS/arch, and compiled storage providers (or only the version with `--short`). |
+| `lockpin help [command]` | Shows the command overview or detailed help, flags, examples, and env vars for a single command. |
 
-All config-loading commands also accept `--dev-insecure-localhost` for `http://localhost` development only.
+All config-loading commands (`bootstrap`, `serve`, `migrate`, `doctor`, `backup`, `verify-backup`) also accept `--dev-insecure-localhost` for `http://localhost` development only.
 
 ## Configuration
 
@@ -204,7 +221,7 @@ flowchart TD
 
 | Layer | Technology | License |
 | :--- | :--- | :--- |
-| Language & Runtime | Go 1.24+ | BSD-3-Clause |
+| Language & Runtime | Go 1.27.2 | BSD-3-Clause |
 | HTTP Router | `github.com/go-chi/chi/v5` | MIT |
 | OIDC Types & JWT | `github.com/zitadel/oidc/v3`, `github.com/go-jose/go-jose/v4` | Apache-2.0 |
 | WebAuthn / Passkeys | `github.com/go-webauthn/webauthn` | BSD-3-Clause |
@@ -246,7 +263,8 @@ Key repository paths:
 
 - [`design/PROD.md`](design/PROD.md) — Product Requirements Document (`FR-01`–`FR-22`)
 - [`design/SPEC.md`](design/SPEC.md) — Technical Architecture, 16-table schema, and test matrix (`T01`–`T24`)
-- [`PROGRESS.md`](PROGRESS.md) — Completed phases, requirements traceability, and verification results (live homelab drills `T21`/`T22` pending external hosts)
+- [`.github/workflows/release.yml`](.github/workflows/release.yml) — Automated multi-arch release and GHCR publishing workflow
+- [`Dockerfile.release`](Dockerfile.release) — Multi-arch dual-engine release container image (`gcr.io/distroless/cc-debian13:nonroot`)
 - [`assets/README.md`](assets/README.md) — Brand kit, SVGs, favicons, and design tokens
 - [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES) — Generated license attribution for compiled Go modules and npm packages
 
