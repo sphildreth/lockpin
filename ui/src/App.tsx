@@ -11,6 +11,9 @@ import { AccountPage } from './pages/AccountPage';
 const AdminPage = lazy(() =>
   import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })),
 );
+const AdminPrincipalDetailPage = lazy(() =>
+  import('./pages/AdminPrincipalDetailPage').then((m) => ({ default: m.AdminPrincipalDetailPage })),
+);
 
 function Loading() {
   return (
@@ -29,6 +32,14 @@ export function App() {
       <Route path="/consent" element={<ConsentPage />} />
       <Route path="/recover" element={<RecoverPage />} />
       <Route path="/account/*" element={<AccountPage />} />
+      <Route
+        path="/admin/principals/:id"
+        element={
+          <Suspense fallback={<Loading />}>
+            <AdminPrincipalDetailPage />
+          </Suspense>
+        }
+      />
       <Route
         path="/admin/*"
         element={

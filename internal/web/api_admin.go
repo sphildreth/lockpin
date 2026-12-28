@@ -3,6 +3,7 @@
 package web
 
 import (
+	"encoding/json"
 	"errors"
 	"net/http"
 	"strconv"
@@ -11,6 +12,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/sphildreth/lockpin/internal/access"
+	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/directory"
 	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/storage"
@@ -703,4 +705,372 @@ func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleAdminGetPrincipalDetail(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	id := chi.URLParam(r, "id")
+	now := time.Now().UTC()
+
+	p, err := s.store.GetPrincipalByID(ctx, id)
+	if err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "principal not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load principal")
+		return
+	}
+
+	currentSess, _, _ := s.currentSession(r)
+
+	identities, err := s.store.ListPrincipalIdentities(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load identities")
+		return
+	}
+	groups, err := s.store.ListPrincipalGroups(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load groups")
+		return
+	}
+	groupByID := make(map[string]storage.Group, len(groups))
+	for _, g := range groups {
+		groupByID[g.ID] = g
+	}
+
+	apps, err := s.store.ListApplications(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load applications")
+		return
+	}
+	type grantDTO struct {
+		ID                 string   `json:"id"`
+		ApplicationID      string   `json:"application_id"`
+		ApplicationSlug    string   `json:"application_slug"`
+		ApplicationName    string   `json:"application_name"`
+		ApplicationMode    string   `json:"application_mode"`
+		ApplicationIcon    string   `json:"application_icon,omitempty"`
+		ApplicationEnabled bool     `json:"application_enabled"`
+		Source             string   `json:"source"`
+		GroupID            string   `json:"group_id,omitempty"`
+		GroupSlug          string   `json:"group_slug,omitempty"`
+		GroupName          string   `json:"group_name,omitempty"`
+		AppRoles           []string `json:"app_roles"`
+	}
+	grantRows := make([]grantDTO, 0)
+	distinctApps := make(map[string]struct{})
+	for _, app := range apps {
+		appGrants, err := s.store.ListApplicationGrants(ctx, app.ID)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load application grants")
+			return
+		}
+		for _, g := range appGrants {
+			roles := g.AppRoles
+			if roles == nil {
+				roles = []string{}
+			}
+			if g.PrincipalID == id {
+				distinctApps[app.ID] = struct{}{}
+				grantRows = append(grantRows, grantDTO{
+					ID:                 g.ID,
+					ApplicationID:      app.ID,
+					ApplicationSlug:    app.Slug,
+					ApplicationName:    app.DisplayName,
+					ApplicationMode:    app.Mode,
+					ApplicationIcon:    app.Icon,
+					ApplicationEnabled: app.Enabled,
+					Source:             "direct",
+					AppRoles:           roles,
+				})
+			} else if grp, ok := groupByID[g.GroupID]; ok {
+				distinctApps[app.ID] = struct{}{}
+				grantRows = append(grantRows, grantDTO{
+					ID:                 g.ID,
+					ApplicationID:      app.ID,
+					ApplicationSlug:    app.Slug,
+					ApplicationName:    app.DisplayName,
+					ApplicationMode:    app.Mode,
+					ApplicationIcon:    app.Icon,
+					ApplicationEnabled: app.Enabled,
+					Source:             "group",
+					GroupID:            grp.ID,
+					GroupSlug:          grp.Slug,
+					GroupName:          grp.DisplayName,
+					AppRoles:           roles,
+				})
+			}
+		}
+	}
+
+	var hasPassword bool
+	var passwordUpdatedAt *time.Time
+	if pw, err := s.store.GetPasswordCredential(ctx, id); err == nil {
+		hasPassword = true
+		t := pw.UpdatedAt
+		passwordUpdatedAt = &t
+	}
+	var totpEnabled bool
+	var totpVerifiedAt *time.Time
+	if totp, err := s.store.GetTOTPCredential(ctx, id); err == nil && totp.VerifiedAt != nil {
+		totpEnabled = true
+		t := *totp.VerifiedAt
+		totpVerifiedAt = &t
+	}
+	passkeys, err := s.store.ListWebAuthnCredentials(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load passkeys")
+		return
+	}
+	recoveryRemaining, err := s.store.CountUnusedRecoveryCodes(ctx, id)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to count recovery codes")
+		return
+	}
+
+	sessions, err := s.store.ListPrincipalSessions(ctx, id, now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load sessions")
+		return
+	}
+	var lastSeen *time.Time
+	type sessionDTO struct {
+		ID             string     `json:"id"`
+		IPAddr         string     `json:"ip_addr"`
+		UserAgent      string     `json:"user_agent"`
+		AMR            []string   `json:"amr"`
+		LastSeenAt     time.Time  `json:"last_seen_at"`
+		ExpiresAt      time.Time  `json:"expires_at"`
+		LastPasswordAt *time.Time `json:"last_password_at,omitempty"`
+		LastMFAAt      *time.Time `json:"last_mfa_at,omitempty"`
+		LastWebAuthnAt *time.Time `json:"last_webauthn_at,omitempty"`
+		IsCurrent      bool       `json:"is_current"`
+	}
+	sessionRows := make([]sessionDTO, len(sessions))
+	for i, sess := range sessions {
+		if lastSeen == nil || sess.LastSeenAt.After(*lastSeen) {
+			t := sess.LastSeenAt
+			lastSeen = &t
+		}
+		amr := sess.AMR
+		if amr == nil {
+			amr = []string{}
+		}
+		sessionRows[i] = sessionDTO{
+			ID:             sess.ID,
+			IPAddr:         sess.IPAddr,
+			UserAgent:      sess.UserAgent,
+			AMR:            amr,
+			LastSeenAt:     sess.LastSeenAt,
+			ExpiresAt:      sess.ExpiresAt,
+			LastPasswordAt: sess.LastPasswordAt,
+			LastMFAAt:      sess.LastMFAAt,
+			LastWebAuthnAt: sess.LastWebAuthnAt,
+			IsCurrent:      currentSess.ID != "" && sess.ID == currentSess.ID,
+		}
+	}
+
+	auditRows, err := s.store.ListAuditEvents(ctx, storage.AuditFilter{SubjectID: id, Limit: 25})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load audit events")
+		return
+	}
+	type auditDTO struct {
+		ID         string    `json:"id"`
+		OccurredAt time.Time `json:"occurred_at"`
+		EventType  string    `json:"event_type"`
+		Outcome    string    `json:"outcome"`
+		IPAddr     string    `json:"ip_addr"`
+		ReasonCode string    `json:"reason_code,omitempty"`
+	}
+	recentAudit := make([]auditDTO, len(auditRows))
+	for i, ev := range auditRows {
+		clean := events.SanitizeAuditEvent(ev)
+		recentAudit[i] = auditDTO{
+			ID:         clean.ID,
+			OccurredAt: clean.OccurredAt,
+			EventType:  clean.EventType,
+			Outcome:    clean.Outcome,
+			IPAddr:     clean.IPAddr,
+			ReasonCode: clean.ReasonCode,
+		}
+	}
+
+	type identityDTO struct {
+		ID              string    `json:"id"`
+		Provider        string    `json:"provider"`
+		ExternalSubject string    `json:"external_subject"`
+		LinkedAt        time.Time `json:"linked_at"`
+	}
+	identOut := make([]identityDTO, len(identities))
+	for i, ident := range identities {
+		identOut[i] = identityDTO{
+			ID:              ident.ID,
+			Provider:        ident.Provider,
+			ExternalSubject: ident.ExternalSubject,
+			LinkedAt:        ident.LinkedAt,
+		}
+	}
+
+	type groupDTO struct {
+		ID          string `json:"id"`
+		Slug        string `json:"slug"`
+		DisplayName string `json:"display_name"`
+	}
+	groupOut := make([]groupDTO, len(groups))
+	for i, g := range groups {
+		groupOut[i] = groupDTO{ID: g.ID, Slug: g.Slug, DisplayName: g.DisplayName}
+	}
+
+	type passkeyDTO struct {
+		ID          string     `json:"id"`
+		Name        string     `json:"name"`
+		CreatedAt   time.Time  `json:"created_at"`
+		LastUsedAt  *time.Time `json:"last_used_at,omitempty"`
+		BackupState bool       `json:"backup_state"`
+	}
+	passkeyOut := make([]passkeyDTO, len(passkeys))
+	for i, pk := range passkeys {
+		passkeyOut[i] = passkeyDTO{
+			ID:          pk.ID,
+			Name:        pk.Name,
+			CreatedAt:   pk.CreatedAt,
+			LastUsedAt:  pk.LastUsedAt,
+			BackupState: pk.BackupState,
+		}
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"principal": map[string]any{
+			"id":              p.ID,
+			"kind":            p.Kind,
+			"username":        p.Username,
+			"display_name":    p.DisplayName,
+			"email":           p.Email,
+			"email_verified":  p.EmailVerified,
+			"status":          p.Status,
+			"is_system_admin": p.IsSystemAdmin,
+			"created_at":      p.CreatedAt,
+			"updated_at":      p.UpdatedAt,
+			"disabled_at":     p.DisabledAt,
+		},
+		"identities": identOut,
+		"groups":     groupOut,
+		"grants":     grantRows,
+		"security": map[string]any{
+			"has_password":             hasPassword,
+			"password_updated_at":      passwordUpdatedAt,
+			"totp_enabled":             totpEnabled,
+			"totp_verified_at":         totpVerifiedAt,
+			"passkeys":                 passkeyOut,
+			"recovery_codes_remaining": recoveryRemaining,
+		},
+		"sessions":     sessionRows,
+		"recent_audit": recentAudit,
+		"stats": map[string]any{
+			"active_sessions_count":    len(sessionRows),
+			"last_seen_at":             lastSeen,
+			"groups_count":             len(groupOut),
+			"grants_count":             len(grantRows),
+			"authorized_apps_count":    len(distinctApps),
+			"passkeys_count":           len(passkeyOut),
+			"recovery_codes_remaining": recoveryRemaining,
+			"recent_audit_count":       len(recentAudit),
+		},
+	})
+}
+
+func (s *Server) handleAdminRevokeAllPrincipalSessions(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	_, actor, _ := s.currentSession(r)
+	id := chi.URLParam(r, "id")
+	now := time.Now().UTC()
+
+	if _, err := s.store.GetPrincipalByID(ctx, id); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "principal not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load principal")
+		return
+	}
+
+	active, err := s.store.ListPrincipalSessions(ctx, id, now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list active sessions")
+		return
+	}
+	if err := s.store.RevokeAllPrincipalSessions(ctx, id, now); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke sessions")
+		return
+	}
+	meta, _ := json.Marshal(map[string]int{"revoked_count": len(active)})
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID:                 crypto.NewUUIDv7(),
+		OccurredAt:         now,
+		EventType:          "admin.sessions.revoke_all",
+		ActorPrincipalID:   actor.ID,
+		SubjectPrincipalID: id,
+		IPAddr:             ClientIP(r, s.cfg),
+		Outcome:            "success",
+		MetadataJSON:       string(meta),
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revoked_count": len(active),
+		"self_revoked":  id == actor.ID,
+	})
+}
+
+func (s *Server) handleAdminRevokePrincipalSession(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	currentSess, actor, _ := s.currentSession(r)
+	id := chi.URLParam(r, "id")
+	sessionID := chi.URLParam(r, "sessionId")
+	now := time.Now().UTC()
+
+	if _, err := s.store.GetPrincipalByID(ctx, id); err != nil {
+		if errors.Is(err, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusNotFound, "principal not found")
+			return
+		}
+		writeAPIError(w, http.StatusInternalServerError, "failed to load principal")
+		return
+	}
+
+	active, err := s.store.ListPrincipalSessions(ctx, id, now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to list active sessions")
+		return
+	}
+	found := false
+	for _, sess := range active {
+		if sess.ID == sessionID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeAPIError(w, http.StatusNotFound, "session not found")
+		return
+	}
+
+	if err := s.store.RevokeSession(ctx, sessionID, now); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke session")
+		return
+	}
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID:                 crypto.NewUUIDv7(),
+		OccurredAt:         now,
+		EventType:          "admin.session.revoke",
+		ActorPrincipalID:   actor.ID,
+		SubjectPrincipalID: id,
+		IPAddr:             ClientIP(r, s.cfg),
+		Outcome:            "success",
+		MetadataJSON:       "{}",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{
+		"revoked":      true,
+		"self_revoked": currentSess.ID != "" && sessionID == currentSess.ID,
+	})
 }

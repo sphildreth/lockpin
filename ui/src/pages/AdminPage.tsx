@@ -1,6 +1,7 @@
 import { useEffect, useState } from 'react';
 import {
   Alert,
+  Anchor,
   AppShell,
   Badge,
   Button,
@@ -24,13 +25,14 @@ import {
 import {
   IconArrowLeft,
   IconEdit,
+  IconEye,
   IconKey,
   IconRefresh,
   IconShieldCheck,
   IconTrash,
   IconUsers,
 } from '@tabler/icons-react';
-import { useNavigate } from 'react-router-dom';
+import { Link, useNavigate } from 'react-router-dom';
 import { ApiError, apiRequest, fetchSession } from '../api';
 import { LockPinLogo } from '../components/LockPinLogo';
 
@@ -598,7 +600,11 @@ export function AdminPage() {
                       <Table.Tbody>
                         {principals.map((p) => (
                           <Table.Tr key={p.id}>
-                            <Table.Td>{p.username}</Table.Td>
+                            <Table.Td>
+                              <Anchor component={Link} to={`/admin/principals/${p.id}`} fw={500}>
+                                {p.username}
+                              </Anchor>
+                            </Table.Td>
                             <Table.Td>{p.display_name}</Table.Td>
                             <Table.Td>{p.kind}</Table.Td>
                             <Table.Td>{p.email || '—'}</Table.Td>
@@ -608,6 +614,14 @@ export function AdminPage() {
                             <Table.Td>{p.is_system_admin ? 'System Admin' : 'User'}</Table.Td>
                             <Table.Td>
                               <Group gap="xs">
+                                <Button
+                                  size="xs"
+                                  variant="light"
+                                  leftSection={<IconEye size={14} />}
+                                  onClick={() => navigate(`/admin/principals/${p.id}`)}
+                                >
+                                  View
+                                </Button>
                                 <Button
                                   size="xs"
                                   variant="light"

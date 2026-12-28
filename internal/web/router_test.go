@@ -441,3 +441,203 @@ func TestAdminEditUsersGroupsAppsAndGrants(t *testing.T) {
 		t.Fatalf("delete group failed: %d %s", w.Code, w.Body.String())
 	}
 }
+
+func TestAdminPrincipalDetailAndSessionRevocation(t *testing.T) {
+	h, _, rawInv := newTestServer(t)
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	doJSON := func(method, path string, body any, cookies ...*http.Cookie) *httptest.ResponseRecorder {
+		var reader *bytes.Reader
+		if body != nil {
+			b, _ := json.Marshal(body)
+			reader = bytes.NewReader(b)
+		} else {
+			reader = bytes.NewReader(nil)
+		}
+		req := httptest.NewRequest(method, path, reader)
+		req.AddCookie(csrfCookie)
+		for _, c := range cookies {
+			req.AddCookie(c)
+		}
+		if method != http.MethodGet && method != http.MethodHead {
+			req.Header.Set("X-LockPin-CSRF", csrfTok)
+			req.Header.Set("Content-Type", "application/json")
+		}
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+
+	// Enroll admin.
+	w := doJSON(http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "alice", "display_name": "Alice Admin",
+		"email": "alice@example.com", "password": "alice secret password",
+	})
+	if w.Code != http.StatusOK {
+		t.Fatalf("enroll admin failed: %d %s", w.Code, w.Body.String())
+	}
+	var adminCookie *http.Cookie
+	for _, c := range w.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+
+	login := func(username, password string) *http.Cookie {
+		lw := doJSON(http.MethodPost, "/api/v1/auth/password", map[string]string{
+			"username": username, "password": password,
+		})
+		if lw.Code != http.StatusOK {
+			t.Fatalf("login %s failed: %d %s", username, lw.Code, lw.Body.String())
+		}
+		for _, c := range lw.Result().Cookies() {
+			if strings.Contains(c.Name, "lockpin_session") {
+				return c
+			}
+		}
+		t.Fatalf("no session cookie returned for %s", username)
+		return nil
+	}
+
+	// Create target user bob + two active browser sessions.
+	w = doJSON(http.MethodPost, "/api/v1/admin/principals", map[string]any{
+		"kind": "human", "username": "bob", "display_name": "Bob User",
+		"email": "bob@example.com", "password": "bob secret password",
+	}, adminCookie)
+	if w.Code != http.StatusCreated {
+		t.Fatalf("create bob failed: %d %s", w.Code, w.Body.String())
+	}
+	var bob struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &bob)
+
+	bobCookie1 := login("bob", "bob secret password")
+	bobCookie2 := login("bob", "bob secret password")
+
+	// Create group + membership + app + both group & direct grants.
+	w = doJSON(http.MethodPost, "/api/v1/admin/groups", map[string]string{"slug": "writers", "display_name": "Writers"}, adminCookie)
+	var grp struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &grp)
+	_ = doJSON(http.MethodPost, "/api/v1/admin/groups/"+grp.ID+"/members", map[string]string{"principal_id": bob.ID}, adminCookie)
+
+	w = doJSON(http.MethodPost, "/api/v1/admin/applications", map[string]any{
+		"slug": "narravo", "display_name": "Narravo", "mode": "oidc", "preset": "custom",
+		"redirect_uris": []string{"https://narravo.example.com/api/auth/callback/lockpin"},
+		"show_in_portal": true, "enabled": true,
+	}, adminCookie)
+	var app struct{ ID string }
+	_ = json.Unmarshal(w.Body.Bytes(), &app)
+
+	_ = doJSON(http.MethodPost, "/api/v1/admin/applications/"+app.ID+"/grants", map[string]any{
+		"group_id": grp.ID, "app_roles": []string{"editor"},
+	}, adminCookie)
+	_ = doJSON(http.MethodPost, "/api/v1/admin/applications/"+app.ID+"/grants", map[string]any{
+		"principal_id": bob.ID, "app_roles": []string{"admin"},
+	}, adminCookie)
+
+	// SPA deep link must return HTML shell.
+	spaReq := httptest.NewRequest(http.MethodGet, "/admin/principals/"+bob.ID, nil)
+	spaW := httptest.NewRecorder()
+	h.ServeHTTP(spaW, spaReq)
+	if spaW.Code != http.StatusOK || !strings.Contains(spaW.Header().Get("Content-Type"), "text/html") {
+		t.Fatalf("expected SPA HTML for /admin/principals/{id}, got %d %s", spaW.Code, spaW.Header().Get("Content-Type"))
+	}
+
+	// Non-admin must get 403.
+	if w := doJSON(http.MethodGet, "/api/v1/admin/principals/"+bob.ID, nil, bobCookie1); w.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 for non-admin detail request, got %d", w.Code)
+	}
+
+	// Unknown ID must return 404.
+	if w := doJSON(http.MethodGet, "/api/v1/admin/principals/does-not-exist", nil, adminCookie); w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown principal, got %d", w.Code)
+	}
+
+	// Admin fetches profile detail.
+	w = doJSON(http.MethodGet, "/api/v1/admin/principals/"+bob.ID, nil, adminCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("get principal detail failed: %d %s", w.Code, w.Body.String())
+	}
+	var detail struct {
+		Principal struct {
+			ID       string `json:"id"`
+			Username string `json:"username"`
+		} `json:"principal"`
+		Groups []struct {
+			Slug string `json:"slug"`
+		} `json:"groups"`
+		Grants []struct {
+			ApplicationSlug string   `json:"application_slug"`
+			Source          string   `json:"source"`
+			AppRoles        []string `json:"app_roles"`
+		} `json:"grants"`
+		Sessions []struct {
+			ID string `json:"id"`
+		} `json:"sessions"`
+		Security struct {
+			HasPassword bool `json:"has_password"`
+		} `json:"security"`
+		Stats struct {
+			ActiveSessionsCount int `json:"active_sessions_count"`
+			GroupsCount         int `json:"groups_count"`
+			GrantsCount         int `json:"grants_count"`
+			AuthorizedAppsCount int `json:"authorized_apps_count"`
+		} `json:"stats"`
+	}
+	if err := json.Unmarshal(w.Body.Bytes(), &detail); err != nil {
+		t.Fatalf("unmarshal detail failed: %v", err)
+	}
+	if detail.Principal.Username != "bob" || !detail.Security.HasPassword {
+		t.Fatalf("unexpected principal/security payload: %+v", detail)
+	}
+	if detail.Stats.ActiveSessionsCount != 2 || detail.Stats.GroupsCount != 1 || detail.Stats.GrantsCount != 2 || detail.Stats.AuthorizedAppsCount != 1 {
+		t.Fatalf("unexpected stats: %+v", detail.Stats)
+	}
+
+	// Mismatched session revocation returns 404.
+	if w := doJSON(http.MethodDelete, "/api/v1/admin/principals/does-not-exist/sessions/"+detail.Sessions[0].ID, nil, adminCookie); w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 for unknown principal session delete, got %d", w.Code)
+	}
+
+	// Revoke one session.
+	firstSessID := detail.Sessions[0].ID
+	w = doJSON(http.MethodDelete, "/api/v1/admin/principals/"+bob.ID+"/sessions/"+firstSessID, nil, adminCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("revoke single session failed: %d %s", w.Code, w.Body.String())
+	}
+	// Repeat revoke returns 404.
+	if w := doJSON(http.MethodDelete, "/api/v1/admin/principals/"+bob.ID+"/sessions/"+firstSessID, nil, adminCookie); w.Code != http.StatusNotFound {
+		t.Fatalf("expected 404 revoking already-revoked session, got %d", w.Code)
+	}
+
+	// Revoke all remaining sessions.
+	w = doJSON(http.MethodPost, "/api/v1/admin/principals/"+bob.ID+"/sessions/revoke-all", nil, adminCookie)
+	if w.Code != http.StatusOK {
+		t.Fatalf("revoke-all sessions failed: %d %s", w.Code, w.Body.String())
+	}
+	var revResp struct {
+		RevokedCount int  `json:"revoked_count"`
+		SelfRevoked  bool `json:"self_revoked"`
+	}
+	_ = json.Unmarshal(w.Body.Bytes(), &revResp)
+	if revResp.RevokedCount != 1 || revResp.SelfRevoked {
+		t.Fatalf("unexpected revoke-all response: %+v", revResp)
+	}
+
+	// Both of bob's session cookies are now immediately unauthenticated.
+	for i, c := range []*http.Cookie{bobCookie1, bobCookie2} {
+		chk := doJSON(http.MethodGet, "/api/v1/session", nil, c)
+		var sr struct {
+			Authenticated bool `json:"authenticated"`
+		}
+		_ = json.Unmarshal(chk.Body.Bytes(), &sr)
+		if sr.Authenticated {
+			t.Fatalf("expected bob cookie %d to be invalidated", i+1)
+		}
+	}
+
+	// Audit log contains admin.sessions.revoke_all.
+	auditW := doJSON(http.MethodGet, "/api/v1/admin/audit?event_type=admin.sessions.revoke_all", nil, adminCookie)
+	if auditW.Code != http.StatusOK || !strings.Contains(auditW.Body.String(), bob.ID) {
+		t.Fatalf("expected revoke_all audit event for bob, got %d %s", auditW.Code, auditW.Body.String())
+	}
+}
