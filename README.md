@@ -107,8 +107,6 @@ Automated releases are defined in [`.github/workflows/release.yml`](.github/work
 3. Publishes multi-arch (`linux/amd64`, `linux/arm64`) container images to `ghcr.io/sphildreth/lockpin` using [`Dockerfile.release`](Dockerfile.release) (`gcr.io/distroless/cc-debian13:nonroot`, dual-engine).
 4. Creates the GitHub Release (automatically marked `--prerelease` when the tag contains `-`).
 
-*(No `v*` release tag has been published yet; `ghcr.io/sphildreth/lockpin` is populated on the first tag push.)*
-
 ## Quick Start
 
 Start a local single-node instance using embedded DecentDB. Use `localhost` (not a raw IP like `127.0.0.1`) for `LOCKPIN_ISSUER` so WebAuthn `RPID` validation passes.

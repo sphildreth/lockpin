@@ -9,6 +9,8 @@ date or duration estimates.
 
 ## [Unreleased]
 
+## [1.0.0] - 2026-12-28
+
 ### Added
 
 - Core identity and directory management (`internal/directory`): immutable
@@ -77,8 +79,9 @@ date or duration estimates.
   `go.mod` (`go 1.27.2`).
 - Aligned `design/SPEC.md` and `README.md` with implemented behavior, CLI
   commands, Go version, `pkg/oidc`-types adapter design, and release workflow.
-- CI release verification now runs `CGO_ENABLED=0 go test -tags nodecentdb` and
-  checks that committed `internal/web/dist/` matches the UI build.
+- CI release verification now runs against PostgreSQL 18, runs
+  `CGO_ENABLED=0 go test -tags nodecentdb`, and checks that committed
+  `internal/web/dist/` matches the UI build.
 
 ### Fixed
 
