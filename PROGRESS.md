@@ -37,11 +37,11 @@ Captured prior to Phase 1 initialization:
 - [x] Phase 1 verification (`go test -race ./...`) & clean git commit
 
 ### Phase 2: Storage Providers, Migrations & Shared Contract Test Suite
-- [ ] Define core domain errors, Tx unit-of-work primitives, and consumer-oriented outcome interfaces in `internal/storage` — *Maps to: FR-18, FR-19*
-- [ ] Implement `internal/storage/postgres` (`pgx/v5/stdlib` adapter & versioned 16-table SQL migrations) — *Maps to: FR-01–FR-06, FR-18, FR-19, FR-20; Verifies: T01–T08*
-- [ ] Implement `internal/storage/decentdb` (`decentdb-go` adapter, `flock(LOCK_EX|LOCK_NB)` exclusive volume lock, `!nodecentdb` build tag, versioned 16-table SQL migrations) — *Maps to: FR-18, FR-20; Verifies: T05–T10*
-- [ ] Build `internal/storage/contracttest` covering concurrency/non-reuse races, atomic rollback (grant + audit + outbox), refresh token rotation & reuse revocation, NFKC+lowercase username uniqueness, disabled-user blocking, timestamp precision, migration idempotency, and outbox contention — *Maps to: FR-01–FR-06, FR-18, FR-19; Verifies: T01, T02, T05, T06, T07, T09, T10*
-- [ ] Phase 2 verification against both DecentDB and PostgreSQL (`go test -race ./...` + `-tags nodecentdb` check) & clean git commit
+- [x] Define core domain errors, Tx unit-of-work primitives, and consumer-oriented outcome interfaces in `internal/storage` — *Maps to: FR-18, FR-19*
+- [x] Implement `internal/storage/postgres` (`pgx/v5/stdlib` adapter & versioned 16-table SQL migrations) — *Maps to: FR-01–FR-06, FR-18, FR-19, FR-20; Verifies: T01–T08*
+- [x] Implement `internal/storage/decentdb` (`decentdb-go` adapter, `flock(LOCK_EX|LOCK_NB)` exclusive volume lock, `!nodecentdb` build tag, versioned 16-table SQL migrations, `LockOSThread` writer-lock pinning) — *Maps to: FR-18, FR-20; Verifies: T05–T10*
+- [x] Build `internal/storage/contracttest` covering concurrency/non-reuse races, atomic rollback (grant + audit + outbox), refresh token rotation & reuse revocation, NFKC+lowercase username uniqueness, disabled-user blocking, timestamp precision, migration idempotency, and outbox contention — *Maps to: FR-01–FR-06, FR-18, FR-19; Verifies: T01, T02, T05, T06, T07, T09, T10*
+- [x] Phase 2 verification against both DecentDB and PostgreSQL (`go test -race ./...` + `-tags nodecentdb` check) & clean git commit
 
 ### Phase 3: Core Domain Packages (`directory`, `access`, `events`, `methods`, `login`)
 - [ ] Implement `internal/directory` (principals: `human`, `service`, dormant `synthetic`; `principal_identities` with `local`; NFKC+lowercase username normalization; groups/memberships; single-use expiring invitations) — *Maps to: FR-01, FR-02, FR-03, FR-04, FR-05, FR-06; Verifies: T01, T02, T07*
@@ -100,16 +100,16 @@ Captured prior to Phase 1 initialization:
 
 | ID | Scope | Phase | Status | Notes |
 | :--- | :--- | :--- | :--- | :--- |
-| T01 | Schema & v2 Hooks | Phase 2–3 | `[ ] Pending` | |
-| T02 | Invitation Race | Phase 2–3 | `[ ] Pending` | 10 concurrent consumers -> 1 winner |
-| T03 | Auth Factors | Phase 1, 3 | `[ ] Pending` | Argon2id, WebAuthn, TOTP, recovery codes |
-| T04 | Deny-by-Default RBAC | Phase 3–4 | `[ ] Pending` | |
-| T05 | Atomic Code Redemption | Phase 2, 4 | `[ ] Pending` | Concurrent exchange + mid-tx rollback |
-| T06 | Refresh Reuse & Disablement | Phase 2, 4 | `[ ] Pending` | Revokes entire `family_id` |
-| T07 | Unicode Normalization & Timestamps | Phase 2–3 | `[ ] Pending` | NFKC + lowercase uniqueness |
-| T08 | Fail-Closed Startup | Phase 1, 2, 6 | `[ ] Pending` | Missing/empty/wrong-key/corrupt-DSN |
-| T09 | Contention & Outbox | Phase 2–3 | `[ ] Pending` | 50 concurrent workers + outbox polling |
-| T10 | DecentDB Exclusive Lock | Phase 2, 6 | `[ ] Pending` | `flock(LOCK_EX\|LOCK_NB)` |
+| T01 | Schema & v2 Hooks | Phase 2–3 | `[~] Partial` | Storage contract passed on DecentDB & Postgres |
+| T02 | Invitation Race | Phase 2–3 | `[x] Passed (Storage)` | 10 concurrent consumers -> 1 win / 9 consumed / 1 audit |
+| T03 | Auth Factors | Phase 1, 3 | `[~] Partial` | Argon2id + single-use recovery code race passed |
+| T04 | Deny-by-Default RBAC | Phase 3–4 | `[~] Partial` | Storage access check passed (admin denied without grant) |
+| T05 | Atomic Code Redemption | Phase 2, 4 | `[x] Passed (Storage)` | 10 concurrent exchanges -> 1 win / 9 used; mismatch rejected |
+| T06 | Refresh Reuse & Disablement | Phase 2, 4 | `[x] Passed (Storage)` | Replay revokes family; disabled user blocked |
+| T07 | Unicode Normalization & Timestamps | Phase 2–3 | `[x] Passed (Storage)` | NFKC + lower uniqueness & microsecond UTC roundtrip |
+| T08 | Fail-Closed Startup | Phase 1, 2, 6 | `[~] Partial` | Missing/empty DB fails closed without file creation |
+| T09 | Contention & Outbox | Phase 2–3 | `[x] Passed (Storage)` | 50 concurrent workers + outbox poller pass on both engines |
+| T10 | DecentDB Exclusive Lock | Phase 2, 6 | `[x] Passed` | `flock(LOCK_EX\|LOCK_NB)` rejects second opener |
 | T11 | Master Key AAD Envelope | Phase 1, 3 | `[~] Partial` | `internal/crypto` unit tests pass (tamper & swap) |
 | T12 | Open Redirect & Tx Binding | Phase 4–5 | `[ ] Pending` | Strict redirect URI + opaque tx ref |
 | T13 | Clean VM Disaster Restore | Phase 6 | `[ ] Pending` | Backup + master key + JWKS/passkey continuity |

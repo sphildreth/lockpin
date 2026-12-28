@@ -1,0 +1,669 @@
+// SPDX-License-Identifier: Apache-2.0
+
+// Package contracttest defines the shared provider acceptance test suite run
+// against both real DecentDB and real PostgreSQL instances.
+package contracttest
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/storage"
+)
+
+// Run executes the full LockPin storage contract suite against stores created by newStore.
+func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	t.Run("SchemaIdempotencyAndBootstrap_T08", func(t *testing.T) {
+		ctx := context.Background()
+		s := newStore(t)
+
+		if err := s.VerifyInitialized(ctx); !errors.Is(err, storage.ErrNotInitialized) {
+			t.Fatalf("expected ErrNotInitialized before bootstrap, got %v", err)
+		}
+
+		keys := testSigningKeys(t)
+		_, tokHash, _ := crypto.GenerateToken(32)
+		inv := storage.Invitation{
+			ID:           crypto.NewUUIDv7(),
+			TokenSHA256:  tokHash,
+			PresetGroups: []string{},
+			ExpiresAt:    time.Now().UTC().Add(15 * time.Minute),
+		}
+		if err := s.Bootstrap(ctx, keys, inv); err != nil {
+			t.Fatalf("Bootstrap failed: %v", err)
+		}
+		if err := s.VerifyInitialized(ctx); err != nil {
+			t.Fatalf("VerifyInitialized after bootstrap failed: %v", err)
+		}
+		if err := s.Bootstrap(ctx, keys, inv); !errors.Is(err, storage.ErrAlreadyInitialized) {
+			t.Fatalf("expected ErrAlreadyInitialized on second bootstrap, got %v", err)
+		}
+		if err := s.Migrate(ctx); err != nil {
+			t.Fatalf("idempotent Migrate failed: %v", err)
+		}
+		ver, err := s.SchemaVersion(ctx)
+		if err != nil || ver != storage.LatestSchemaVersion {
+			t.Fatalf("expected schema version %d, got %d (err=%v)", storage.LatestSchemaVersion, ver, err)
+		}
+	})
+
+	t.Run("PrincipalUnicodeAndTimestamps_T01_T07", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+
+		now := time.Date(2026, 12, 28, 17, 30, 45, 123456000, time.UTC)
+		pid := crypto.NewUUIDv7()
+		human, err := s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+			Principal: storage.Principal{
+				ID:            pid,
+				Kind:          storage.PrincipalKindHuman,
+				Username:      "Steven",
+				DisplayName:   "Steven",
+				Email:         "steven@lab.example.com",
+				EmailVerified: true,
+				Status:        storage.PrincipalStatusActive,
+				IsSystemAdmin: true,
+				CreatedAt:     now,
+				UpdatedAt:     now,
+			},
+			Identity: storage.PrincipalIdentity{
+				ID:              crypto.NewUUIDv7(),
+				PrincipalID:     pid,
+				Provider:        "local",
+				ExternalSubject: pid,
+				LinkedAt:        now,
+			},
+			PasswordHash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdHNhbHRzYWx0c2FsdA$a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2V5a2U",
+			ClientIP:     "127.0.0.1",
+		})
+		if err != nil {
+			t.Fatalf("CreatePrincipal human failed: %v", err)
+		}
+		if human.Username != "Steven" || human.UsernameNorm != "steven" {
+			t.Fatalf("unexpected username casing: %+v", human)
+		}
+		if !human.CreatedAt.Equal(now) {
+			t.Fatalf("timestamp precision lost: want=%s got=%s", now.Format(time.RFC3339Nano), human.CreatedAt.Format(time.RFC3339Nano))
+		}
+
+		// Case-insensitive & NFKC fullwidth duplicates must fail with ErrUsernameTaken.
+		for _, dup := range []string{"steven", "STEVEN", "ｓｔｅｖｅｎ"} {
+			dpid := crypto.NewUUIDv7()
+			_, err := s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+				Principal: storage.Principal{
+					ID:          dpid,
+					Kind:        storage.PrincipalKindHuman,
+					Username:    dup,
+					DisplayName: dup,
+					Status:      storage.PrincipalStatusActive,
+					CreatedAt:   now,
+					UpdatedAt:   now,
+				},
+				Identity: storage.PrincipalIdentity{
+					ID:              crypto.NewUUIDv7(),
+					PrincipalID:     dpid,
+					Provider:        "local",
+					ExternalSubject: dpid,
+					LinkedAt:        now,
+				},
+			})
+			if !errors.Is(err, storage.ErrUsernameTaken) {
+				t.Fatalf("duplicate username %q: expected ErrUsernameTaken, got %v", dup, err)
+			}
+		}
+
+		// Service principal allowed.
+		sid := crypto.NewUUIDv7()
+		_, err = s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+			Principal: storage.Principal{
+				ID:          sid,
+				Kind:        storage.PrincipalKindService,
+				Username:    "ci-runner",
+				DisplayName: "CI Runner",
+				Status:      storage.PrincipalStatusActive,
+				CreatedAt:   now,
+				UpdatedAt:   now,
+			},
+			Identity: storage.PrincipalIdentity{
+				ID:              crypto.NewUUIDv7(),
+				PrincipalID:     sid,
+				Provider:        "local",
+				ExternalSubject: sid,
+				LinkedAt:        now,
+			},
+		})
+		if err != nil {
+			t.Fatalf("CreatePrincipal service failed: %v", err)
+		}
+		gotByID, err := s.GetPrincipalByIdentity(ctx, "local", pid)
+		if err != nil || gotByID.ID != pid {
+			t.Fatalf("GetPrincipalByIdentity failed: %v", err)
+		}
+	})
+
+	t.Run("ConcurrentInvitationRace_T02", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		_, tokHash, _ := crypto.GenerateToken(32)
+		inv := storage.Invitation{
+			ID:           crypto.NewUUIDv7(),
+			TokenSHA256:  tokHash,
+			PresetGroups: []string{},
+			ExpiresAt:    now.Add(15 * time.Minute),
+		}
+		if err := s.CreateInvitation(ctx, inv, nil, "", "127.0.0.1"); err != nil {
+			t.Fatalf("CreateInvitation failed: %v", err)
+		}
+
+		const workers = 10
+		var wg sync.WaitGroup
+		var wins, consumed atomic.Int32
+		var unexpected atomic.Value
+		start := make(chan struct{})
+
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				<-start
+				pid := crypto.NewUUIDv7()
+				_, err := s.ConsumeInvitation(ctx, storage.ConsumeInvitationParams{
+					TokenSHA256: tokHash,
+					Now:         now,
+					Principal: &storage.Principal{
+						ID:          pid,
+						Kind:        storage.PrincipalKindHuman,
+						Username:    fmt.Sprintf("user-%d", idx),
+						DisplayName: fmt.Sprintf("User %d", idx),
+						Status:      storage.PrincipalStatusActive,
+						CreatedAt:   now,
+						UpdatedAt:   now,
+					},
+					ClientIP: "127.0.0.1",
+				})
+				if err == nil {
+					wins.Add(1)
+				} else if errors.Is(err, storage.ErrInvitationConsumed) {
+					consumed.Add(1)
+				} else {
+					unexpected.Store(err)
+				}
+			}(i)
+		}
+		close(start)
+		wg.Wait()
+
+		if u := unexpected.Load(); u != nil {
+			t.Fatalf("unexpected error during invitation race: %v", u)
+		}
+		if wins.Load() != 1 || consumed.Load() != workers-1 {
+			t.Fatalf("expected 1 win / %d consumed, got %d / %d", workers-1, wins.Load(), consumed.Load())
+		}
+		events, err := s.ListAuditEvents(ctx, storage.AuditFilter{EventType: "invitation.consumed", Limit: 20})
+		if err != nil {
+			t.Fatalf("ListAuditEvents failed: %v", err)
+		}
+		if len(events) != 1 {
+			t.Fatalf("expected exactly 1 invitation.consumed audit event, got %d", len(events))
+		}
+	})
+
+	t.Run("ConcurrentCodeRedemptionAndAtomicity_T05", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		p := mustCreateUser(t, s, "alice", now)
+		app, client := mustCreateOIDCApp(t, s, "proxmox", "proxmox-ve", now)
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256:          codeHash,
+				ApplicationID:       app.ID,
+				SubjectPrincipalID:  p.ID,
+				ActorPrincipalID:    p.ID,
+				AuthSource:          "local",
+				RedirectURI:         client.RedirectURIs[0],
+				Scopes:              []string{"openid", "profile", "offline_access"},
+				Nonce:               "n1",
+				AMR:                 []string{"pwd"},
+				AuthTime:            now,
+				CodeChallenge:       "challenge",
+				CodeChallengeMethod: "S256",
+				ExpiresAt:           now.Add(60 * time.Second),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatalf("CreateAuthCode failed: %v", err)
+		}
+
+		// Mismatched redirect_uri must fail without consuming the code.
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256:  codeHash,
+			ClientID:    client.ClientID,
+			RedirectURI: "https://evil.example.com/cb",
+			Now:         now,
+		}); !errors.Is(err, storage.ErrCodeMismatch) {
+			t.Fatalf("expected ErrCodeMismatch, got %v", err)
+		}
+
+		const workers = 10
+		var wg sync.WaitGroup
+		var wins, already atomic.Int32
+		var unexpected atomic.Value
+		var winGrantID atomic.Value
+		start := make(chan struct{})
+
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				_, refHash, _ := crypto.GenerateToken(32)
+				gid := crypto.NewUUIDv7()
+				g, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+					CodeSHA256:         codeHash,
+					ClientID:           client.ClientID,
+					RedirectURI:        client.RedirectURIs[0],
+					Now:                now,
+					InitialRefreshHash: refHash,
+					RefreshExpiresAt:   now.Add(24 * time.Hour),
+					ClientIP:           "127.0.0.1",
+					GrantID:            gid,
+					FamilyID:           crypto.NewUUIDv7(),
+				})
+				if err == nil {
+					wins.Add(1)
+					winGrantID.Store(g.GrantID)
+				} else if errors.Is(err, storage.ErrCodeAlreadyUsed) {
+					already.Add(1)
+				} else {
+					unexpected.Store(err)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if u := unexpected.Load(); u != nil {
+			t.Fatalf("unexpected error during code redemption race: %v", u)
+		}
+		if wins.Load() != 1 || already.Load() != workers-1 {
+			t.Fatalf("expected 1 win / %d already used, got %d / %d", workers-1, wins.Load(), already.Load())
+		}
+		gid := winGrantID.Load().(string)
+		if _, err := s.GetGrantByID(ctx, gid); err != nil {
+			t.Fatalf("winning grant not persisted: %v", err)
+		}
+	})
+
+	t.Run("RefreshReuseAndDisablement_T06", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		p := mustCreateUser(t, s, "bob", now)
+		app, client := mustCreateOIDCApp(t, s, "vault", "vaultwarden", now)
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, refA, _ := crypto.GenerateToken(32)
+		_, refB, _ := crypto.GenerateToken(32)
+		_, refC, _ := crypto.GenerateToken(32)
+		_, refD, _ := crypto.GenerateToken(32)
+
+		_ = s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid", "offline_access"},
+				AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+			},
+		})
+		_, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			Now: now, InitialRefreshHash: refA, RefreshExpiresAt: now.Add(time.Hour),
+			GrantID: crypto.NewUUIDv7(), FamilyID: crypto.NewUUIDv7(),
+		})
+		if err != nil {
+			t.Fatalf("RedeemCode failed: %v", err)
+		}
+
+		// Rotate A -> B succeeds.
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: refA, NewTokenSHA256: refB,
+			NewExpiresAt: now.Add(2 * time.Hour), Now: now.Add(time.Second),
+		}); err != nil {
+			t.Fatalf("Rotate A->B failed: %v", err)
+		}
+
+		// Replaying previous token A must detect reuse AND revoke entire family.
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: refA, NewTokenSHA256: refC,
+			NewExpiresAt: now.Add(2 * time.Hour), Now: now.Add(2 * time.Second),
+		}); !errors.Is(err, storage.ErrRefreshReuseDetected) {
+			t.Fatalf("expected ErrRefreshReuseDetected, got %v", err)
+		}
+
+		// Current token B must now be revoked.
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: refB, NewTokenSHA256: refD,
+			NewExpiresAt: now.Add(2 * time.Hour), Now: now.Add(3 * time.Second),
+		}); !errors.Is(err, storage.ErrRefreshRevoked) {
+			t.Fatalf("expected ErrRefreshRevoked after family revocation, got %v", err)
+		}
+
+		// Grant access via group, create session, then disable principal -> immediate block.
+		g, err := s.CreateGroup(ctx, storage.Group{
+			ID: crypto.NewUUIDv7(), Slug: "users", DisplayName: "Users", CreatedAt: now,
+		}, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddGroupMember(ctx, g.ID, p.ID, "", "", now); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertApplicationGrant(ctx, storage.ApplicationGrant{
+			ID: crypto.NewUUIDv7(), ApplicationID: app.ID, GroupID: g.ID, AppRoles: []string{"user"},
+		}, "", ""); err != nil {
+			t.Fatal(err)
+		}
+		_, sessHash, _ := crypto.GenerateToken(32)
+		if err := s.CreateSession(ctx, storage.BrowserSession{
+			ID: crypto.NewUUIDv7(), TokenSHA256: sessHash,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			AMR: []string{"pwd"}, LastSeenAt: now, ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DisablePrincipal(ctx, p.ID, "", "127.0.0.1", now.Add(5*time.Second)); err != nil {
+			t.Fatal(err)
+		}
+		if res, err := s.CheckPrincipalApplicationAccess(ctx, p.ID, app.ID, "local"); err != nil || res.Allowed {
+			t.Fatalf("disabled principal must be denied app access: res=%+v err=%v", res, err)
+		}
+		if _, err := s.GetSessionByTokenHash(ctx, sessHash, now.Add(6*time.Second)); !errors.Is(err, storage.ErrPrincipalDisabled) {
+			t.Fatalf("expected ErrPrincipalDisabled for session lookup, got %v", err)
+		}
+	})
+
+	t.Run("RecoveryCodeSingleUse_T03", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "carol", now)
+
+		_, hashes, _ := crypto.GenerateRecoveryCodes(2)
+		codes := []storage.RecoveryCode{
+			{ID: crypto.NewUUIDv7(), PrincipalID: p.ID, CodeSHA256: hashes[0]},
+			{ID: crypto.NewUUIDv7(), PrincipalID: p.ID, CodeSHA256: hashes[1]},
+		}
+		if err := s.ReplaceRecoveryCodes(ctx, p.ID, codes, p.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+
+		const workers = 5
+		var wg sync.WaitGroup
+		var wins, used atomic.Int32
+		start := make(chan struct{})
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				<-start
+				err := s.ConsumeRecoveryCode(ctx, p.ID, hashes[0], now, "127.0.0.1")
+				if err == nil {
+					wins.Add(1)
+				} else if errors.Is(err, storage.ErrRecoveryCodeConsumed) {
+					used.Add(1)
+				}
+			}()
+		}
+		close(start)
+		wg.Wait()
+
+		if wins.Load() != 1 || used.Load() != workers-1 {
+			t.Fatalf("expected 1 win / %d consumed, got %d / %d", workers-1, wins.Load(), used.Load())
+		}
+		remaining, err := s.CountUnusedRecoveryCodes(ctx, p.ID)
+		if err != nil || remaining != 1 {
+			t.Fatalf("expected 1 remaining recovery code, got %d (err=%v)", remaining, err)
+		}
+	})
+
+	t.Run("DenyByDefaultApplicationAccess_T04", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		admin := mustCreateUser(t, s, "admin-u", now)
+		admin.IsSystemAdmin = true
+		if err := s.UpdatePrincipal(ctx, admin, admin.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+		app, _ := mustCreateOIDCApp(t, s, "pve", "pve-client", now)
+
+		res, err := s.CheckPrincipalApplicationAccess(ctx, admin.ID, app.ID, "local")
+		if err != nil || res.Allowed {
+			t.Fatalf("admin must be denied without explicit grant: res=%+v err=%v", res, err)
+		}
+
+		g, err := s.CreateGroup(ctx, storage.Group{
+			ID: crypto.NewUUIDv7(), Slug: "proxmox-admins", DisplayName: "Proxmox Admins", CreatedAt: now,
+		}, admin.ID, "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := s.AddGroupMember(ctx, g.ID, admin.ID, admin.ID, "127.0.0.1", now); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.UpsertApplicationGrant(ctx, storage.ApplicationGrant{
+			ID: crypto.NewUUIDv7(), ApplicationID: app.ID, GroupID: g.ID, AppRoles: []string{"Administrator"},
+		}, admin.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+
+		res, err = s.CheckPrincipalApplicationAccess(ctx, admin.ID, app.ID, "local")
+		if err != nil || !res.Allowed || len(res.AppRoles) != 1 || res.AppRoles[0] != "Administrator" {
+			t.Fatalf("expected allowed with Administrator role, got res=%+v err=%v", res, err)
+		}
+
+		if err := s.RemoveGroupMember(ctx, g.ID, admin.ID, admin.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+		res, err = s.CheckPrincipalApplicationAccess(ctx, admin.ID, app.ID, "local")
+		if err != nil || res.Allowed {
+			t.Fatalf("expected denied after removing group member, got res=%+v err=%v", res, err)
+		}
+	})
+
+	t.Run("HighContentionWithOutbox_T09", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+
+		p := mustCreateUser(t, s, "loaduser", now)
+		app, client := mustCreateOIDCApp(t, s, "loadapp", "load-client", now)
+
+		const workers = 50
+		stopPoller := make(chan struct{})
+		var delivered atomic.Int32
+		var pollerWG sync.WaitGroup
+		var pollerErr atomic.Value
+
+		pollerWG.Add(1)
+		go func() {
+			defer pollerWG.Done()
+			for {
+				msgs, err := s.ClaimOutboxMessages(ctx, 10, now, now.Add(30*time.Second))
+				if err != nil {
+					pollerErr.Store(err)
+					return
+				}
+				for _, m := range msgs {
+					if err := s.MarkOutboxDelivered(ctx, m.ID, now); err != nil {
+						pollerErr.Store(err)
+						return
+					}
+					delivered.Add(1)
+				}
+				if delivered.Load() >= workers {
+					return
+				}
+				select {
+				case <-stopPoller:
+					if len(msgs) == 0 {
+						return
+					}
+				default:
+					time.Sleep(time.Millisecond)
+				}
+			}
+		}()
+
+		var wg sync.WaitGroup
+		var workerErr atomic.Value
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func(idx int) {
+				defer wg.Done()
+				_, codeHash, _ := crypto.GenerateToken(32)
+				if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+					Code: storage.OIDCAuthCode{
+						CodeSHA256: codeHash, ApplicationID: app.ID,
+						SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+						RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid"},
+						AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+					},
+				}); err != nil {
+					workerErr.Store(err)
+					return
+				}
+				if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+					CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+					Now: now, ClientIP: "127.0.0.1",
+				}); err != nil {
+					workerErr.Store(err)
+					return
+				}
+				if err := s.EnqueueOutbox(ctx, storage.OutboxMessage{
+					ID:            crypto.NewUUIDv7(),
+					Topic:         "webhook.audit",
+					PayloadJSON:   fmt.Sprintf(`{"worker":%d}`, idx),
+					NextAttemptAt: now,
+				}); err != nil {
+					workerErr.Store(err)
+					return
+				}
+			}(i)
+		}
+		wg.Wait()
+		close(stopPoller)
+		pollerWG.Wait()
+
+		if err := workerErr.Load(); err != nil {
+			t.Fatalf("worker error under contention: %v", err)
+		}
+		if err := pollerErr.Load(); err != nil {
+			t.Fatalf("poller error under contention: %v", err)
+		}
+		if delivered.Load() != workers {
+			t.Fatalf("expected %d delivered outbox messages, got %d", workers, delivered.Load())
+		}
+	})
+}
+
+func testSigningKeys(t *testing.T) []storage.SigningKey {
+	t.Helper()
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	rsaKP, err := crypto.GenerateSigningKey(crypto.AlgRS256)
+	if err != nil {
+		t.Fatal(err)
+	}
+	edKP, err := crypto.GenerateSigningKey(crypto.AlgEdDSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return []storage.SigningKey{
+		{KID: rsaKP.KID, Alg: string(rsaKP.Alg), Status: storage.KeyStatusActive, PublicJWKJSON: rsaKP.PublicJWKJSON, PrivateKeyCiphertext: []byte("enc-rsa"), CreatedAt: now},
+		{KID: edKP.KID, Alg: string(edKP.Alg), Status: storage.KeyStatusActive, PublicJWKJSON: edKP.PublicJWKJSON, PrivateKeyCiphertext: []byte("enc-ed"), CreatedAt: now},
+	}
+}
+
+func bootstrapStore(t *testing.T, newStore func(t *testing.T) storage.Provider) storage.Provider {
+	t.Helper()
+	s := newStore(t)
+	_, tokHash, _ := crypto.GenerateToken(32)
+	inv := storage.Invitation{
+		ID:           crypto.NewUUIDv7(),
+		TokenSHA256:  tokHash,
+		PresetGroups: []string{},
+		ExpiresAt:    time.Now().UTC().Add(15 * time.Minute),
+	}
+	if err := s.Bootstrap(context.Background(), testSigningKeys(t), inv); err != nil {
+		t.Fatalf("bootstrapStore failed: %v", err)
+	}
+	return s
+}
+
+func mustCreateUser(t *testing.T, s storage.Provider, username string, now time.Time) storage.Principal {
+	t.Helper()
+	pid := crypto.NewUUIDv7()
+	p, err := s.CreatePrincipal(context.Background(), storage.CreatePrincipalParams{
+		Principal: storage.Principal{
+			ID: pid, Kind: storage.PrincipalKindHuman, Username: username,
+			DisplayName: username, Email: username + "@lab.example.com",
+			EmailVerified: true, Status: storage.PrincipalStatusActive,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		Identity: storage.PrincipalIdentity{
+			ID: crypto.NewUUIDv7(), PrincipalID: pid,
+			Provider: "local", ExternalSubject: pid, LinkedAt: now,
+		},
+	})
+	if err != nil {
+		t.Fatalf("mustCreateUser(%s): %v", username, err)
+	}
+	return p
+}
+
+func mustCreateOIDCApp(t *testing.T, s storage.Provider, slug, clientID string, now time.Time) (storage.Application, storage.OIDCClient) {
+	t.Helper()
+	appID := crypto.NewUUIDv7()
+	app := storage.Application{
+		ID: appID, Slug: slug, DisplayName: slug, ShowInPortal: true,
+		Mode: storage.AppModeOIDC, Preset: "custom",
+		AssurancePolicy:       storage.AssuranceStandard,
+		AllowedPrincipalKinds: []string{storage.PrincipalKindHuman},
+		AllowedAuthSources:    []string{"local"},
+		Enabled:               true,
+		CreatedAt:             now,
+		UpdatedAt:             now,
+	}
+	client := storage.OIDCClient{
+		ApplicationID:          appID,
+		ClientID:               clientID,
+		ClientType:             "confidential",
+		RedirectURIs:           []string{"https://rp.example.com/callback"},
+		PostLogoutRedirectURIs: []string{},
+		GrantTypes:             []string{"authorization_code", "refresh_token"},
+		RequirePKCE:            true,
+		SigningAlg:             "RS256",
+		AccessTokenTTLSeconds:  900,
+		RefreshTokenTTLSeconds: 86400,
+		ClaimsMappingJSON:      "{}",
+	}
+	created, err := s.CreateApplication(context.Background(), app, &client, "", "127.0.0.1")
+	if err != nil {
+		t.Fatalf("mustCreateOIDCApp(%s): %v", slug, err)
+	}
+	return created, client
+}
