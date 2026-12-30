@@ -212,7 +212,8 @@ type StorageConfig struct {
 
 // DecentDBConfig configures the embedded DecentDB storage provider.
 type DecentDBConfig struct {
-	Path string `yaml:"path"`
+	Path    string `yaml:"path"`
+	Encrypt bool   `yaml:"encrypt"`
 }
 
 // PostgresConfig configures the PostgreSQL storage provider.
@@ -413,6 +414,13 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_DECENTDB_PATH"); ok {
 		cfg.Storage.DecentDB.Path = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_DECENTDB_ENCRYPT"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_DECENTDB_ENCRYPT: %w", err)
+		}
+		cfg.Storage.DecentDB.Encrypt = b
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_POSTGRES_DSN_FILE"); ok {
 		cfg.Storage.Postgres.DSNFile = strings.TrimSpace(v)

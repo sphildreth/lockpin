@@ -13,6 +13,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -44,9 +45,15 @@ var migrations = []struct {
 	{version: 3, sql: migration003SQL},
 }
 
+// OpenOptions configures optional DecentDB engine parameters.
+type OpenOptions struct {
+	EncryptionKeyHex string
+}
+
 // Store implements storage.Provider backed by DecentDB.
 type Store struct {
 	path    string
+	dsn     string
 	db      *sql.DB
 	lockF   *os.File
 	writeMu sync.Mutex
@@ -71,13 +78,18 @@ var _ storage.Provider = (*Store)(nil)
 // Open opens an existing DecentDB database and fails closed if the file is
 // missing, locked by another process, uninitialized, or at a mismatched schema version.
 func Open(ctx context.Context, dbPath string) (*Store, error) {
+	return OpenWithOptions(ctx, dbPath, OpenOptions{})
+}
+
+// OpenWithOptions opens an existing DecentDB database with optional engine settings (e.g. TDE).
+func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Store, error) {
 	if _, err := os.Stat(dbPath); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil, fmt.Errorf("%w: %s", storage.ErrNotInitialized, dbPath)
 		}
 		return nil, fmt.Errorf("stat decentdb path %q: %w", dbPath, err)
 	}
-	s, err := OpenRaw(ctx, dbPath)
+	s, err := OpenRawWithOptions(ctx, dbPath, opts)
 	if err != nil {
 		return nil, err
 	}
@@ -91,6 +103,12 @@ func Open(ctx context.Context, dbPath string) (*Store, error) {
 // OpenRaw acquires the exclusive OS file lock on dbPath+".lock" and opens
 // (or creates) the DecentDB database. Used by bootstrap, migrate, and tests.
 func OpenRaw(ctx context.Context, dbPath string) (*Store, error) {
+	return OpenRawWithOptions(ctx, dbPath, OpenOptions{})
+}
+
+// OpenRawWithOptions acquires the exclusive OS file lock on dbPath+".lock" and opens
+// (or creates) the DecentDB database with optional engine settings (e.g. TDE).
+func OpenRawWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (*Store, error) {
 	absPath, err := filepath.Abs(dbPath)
 	if err != nil {
 		return nil, fmt.Errorf("resolve decentdb path %q: %w", dbPath, err)
@@ -99,10 +117,14 @@ func OpenRaw(ctx context.Context, dbPath string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	db, err := sql.Open("decentdb", absPath)
+	dsn := absPath
+	if opts.EncryptionKeyHex != "" {
+		dsn = absPath + "?options=" + url.QueryEscape("encryption_key_hex="+opts.EncryptionKeyHex)
+	}
+	db, err := sql.Open("decentdb", dsn)
 	if err != nil {
 		_ = lockF.Close()
-		return nil, fmt.Errorf("open decentdb: %w", err)
+		return nil, fmt.Errorf("open decentdb %q: %w", absPath, err)
 	}
 	db.SetMaxOpenConns(1)
 	db.SetMaxIdleConns(1)
@@ -112,9 +134,9 @@ func OpenRaw(ctx context.Context, dbPath string) (*Store, error) {
 	if err := db.PingContext(pingCtx); err != nil {
 		_ = db.Close()
 		_ = lockF.Close()
-		return nil, fmt.Errorf("ping decentdb: %w", err)
+		return nil, fmt.Errorf("ping decentdb %q: %w", absPath, err)
 	}
-	return &Store{path: absPath, db: db, lockF: lockF}, nil
+	return &Store{path: absPath, dsn: dsn, db: db, lockF: lockF}, nil
 }
 
 func (s *Store) Close() error {
@@ -278,39 +300,35 @@ func (s *Store) Bootstrap(ctx context.Context, keys []storage.SigningKey, adminI
 	return tx.Commit()
 }
 
-func (s *Store) Backup(_ context.Context, destPath string) error {
+func (s *Store) Backup(ctx context.Context, destPath string) error {
 	defer s.lockTx()()
 
 	if err := os.MkdirAll(filepath.Dir(destPath), 0o700); err != nil {
 		return fmt.Errorf("create backup dir: %w", err)
 	}
-	// Close pooled connection briefly to checkpoint cleanly via OpenDirect.SaveAs,
-	// then reopen so the caller retains a live Store.
-	if s.db != nil {
-		_ = s.db.Close()
-		s.db = nil
+	sqlConn, err := s.db.Conn(ctx)
+	if err != nil {
+		return fmt.Errorf("acquire decentdb connection for backup: %w", err)
 	}
-	var backupErr error
-	direct, err := decentdbdrv.OpenDirect(s.path)
-	if err == nil {
-		if cpErr := direct.Checkpoint(); cpErr != nil {
-			backupErr = fmt.Errorf("checkpoint decentdb: %w", cpErr)
-		} else if saveErr := direct.SaveAs(destPath); saveErr != nil {
-			backupErr = fmt.Errorf("save decentdb backup: %w", saveErr)
-		}
-		_ = direct.Close()
-	} else {
-		backupErr = fmt.Errorf("open decentdb for consistent backup: %w", err)
-	}
+	defer func() { _ = sqlConn.Close() }()
 
-	reopen, reopenErr := sql.Open("decentdb", s.path)
-	if reopenErr != nil {
-		return fmt.Errorf("reopen decentdb after backup: %w (backup err: %v)", reopenErr, backupErr)
+	type backupDriverConn interface {
+		Checkpoint() error
+		SaveAs(destPath string) error
 	}
-	reopen.SetMaxOpenConns(1)
-	reopen.SetMaxIdleConns(1)
-	s.db = reopen
-	return backupErr
+	return sqlConn.Raw(func(driverConn any) error {
+		bc, ok := driverConn.(backupDriverConn)
+		if !ok {
+			return errors.New("decentdb driver connection does not support Checkpoint/SaveAs")
+		}
+		if err := bc.Checkpoint(); err != nil {
+			return fmt.Errorf("checkpoint decentdb: %w", err)
+		}
+		if err := bc.SaveAs(destPath); err != nil {
+			return fmt.Errorf("save decentdb backup: %w", err)
+		}
+		return nil
+	})
 }
 
 func copyFile(src, dst string) error {

@@ -120,6 +120,7 @@ storage:
   provider: "decentdb"                   # Required: "decentdb" or "postgres" (never auto-switches)
   decentdb:
     path: "/var/lib/lockpin/lockpin.ddb"
+    encrypt: false                       # Optional: enable XChaCha20-Poly1305 TDE via HKDF subkey from master key (LOCKPIN_DECENTDB_ENCRYPT)
   postgres:
     dsn_file: "/run/secrets/lockpin_pg_dsn"
     max_open_conns: 15

@@ -83,13 +83,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 	return spec.Run(args[1:], stdout, stderr)
 }
 
-func openStorage(ctx context.Context, cfg *config.Config, raw bool) (storage.Provider, error) {
+func openStorage(ctx context.Context, cfg *config.Config, env *crypto.Envelope, raw bool) (storage.Provider, error) {
 	switch cfg.Storage.Provider {
 	case config.ProviderDecentDB:
-		if raw {
-			return decentdb.OpenRaw(ctx, cfg.Storage.DecentDB.Path)
+		var opts decentdb.OpenOptions
+		if cfg.Storage.DecentDB.Encrypt {
+			if env == nil {
+				return nil, errors.New("master key envelope required when storage.decentdb.encrypt is enabled")
+			}
+			opts.EncryptionKeyHex = env.DecentDBKeyHex()
 		}
-		return decentdb.Open(ctx, cfg.Storage.DecentDB.Path)
+		if raw {
+			return decentdb.OpenRawWithOptions(ctx, cfg.Storage.DecentDB.Path, opts)
+		}
+		return decentdb.OpenWithOptions(ctx, cfg.Storage.DecentDB.Path, opts)
 	case config.ProviderPostgres:
 		dsn, err := cfg.ResolvePostgresDSN()
 		if err != nil {
@@ -212,10 +219,17 @@ func cmdMigrate(args []string, stdout, stderr io.Writer) error {
 	if err != nil || shown {
 		return err
 	}
+	var env *crypto.Envelope
+	if cfg.Storage.Provider == config.ProviderDecentDB && cfg.Storage.DecentDB.Encrypt {
+		env, err = loadEnvelope(cfg)
+		if err != nil {
+			return err
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	store, err := openStorage(ctx, cfg, true)
+	store, err := openStorage(ctx, cfg, env, true)
 	if err != nil {
 		return err
 	}
@@ -253,7 +267,7 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	store, err := openStorage(ctx, cfg, true)
+	store, err := openStorage(ctx, cfg, env, true)
 	if err != nil {
 		return err
 	}
@@ -338,7 +352,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	// Fail closed: Open never creates/auto-bootstraps an empty or missing database.
-	store, err := openStorage(ctx, cfg, false)
+	store, err := openStorage(ctx, cfg, env, false)
 	if err != nil {
 		return err
 	}
@@ -467,7 +481,14 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	if outPath == "" {
 		return newUsageErr("--out <path> is required for decentdb backup")
 	}
-	store, err := openStorage(ctx, cfg, false)
+	var env *crypto.Envelope
+	if cfg.Storage.DecentDB.Encrypt {
+		env, err = loadEnvelope(cfg)
+		if err != nil {
+			return err
+		}
+	}
+	store, err := openStorage(ctx, cfg, env, false)
 	if err != nil {
 		if errors.Is(err, storage.ErrVolumeLocked) {
 			return fmt.Errorf("%w: stop `lockpin serve` before running `lockpin backup` on DecentDB, or trigger an online backup via POST /api/v1/admin/backup (Admin -> Overview)", err)
@@ -503,9 +524,13 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 		if backupFile == "" {
 			return newUsageErr("--file <path> is required for decentdb verify-backup")
 		}
-		store, err = decentdb.Open(ctx, backupFile)
+		var opts decentdb.OpenOptions
+		if cfg.Storage.DecentDB.Encrypt {
+			opts.EncryptionKeyHex = env.DecentDBKeyHex()
+		}
+		store, err = decentdb.OpenWithOptions(ctx, backupFile, opts)
 	} else {
-		store, err = openStorage(ctx, cfg, false)
+		store, err = openStorage(ctx, cfg, env, false)
 	}
 	if err != nil {
 		return err
@@ -558,11 +583,15 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	store, err := openStorage(ctx, cfg, false)
+	store, err := openStorage(ctx, cfg, env, false)
 	if err != nil {
 		return fmt.Errorf("[FAIL] storage: %w", err)
 	}
 	defer store.Close()
+
+	if cfg.Storage.Provider == config.ProviderDecentDB && cfg.Storage.DecentDB.Encrypt {
+		fmt.Fprintf(stdout, "[OK] decentdb transparent data encryption enabled\n")
+	}
 
 	ver, err := store.SchemaVersion(ctx)
 	if err != nil {

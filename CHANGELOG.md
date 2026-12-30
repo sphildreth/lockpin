@@ -17,6 +17,10 @@ date or duration estimates.
 - Audit Log **Export** (`GET /api/v1/admin/audit/export`) and **Purge**
   (`DELETE /api/v1/admin/audit`, protected by CSRF and sensitive admin MFA)
   buttons with a confirmation dialog in the Admin UI.
+- Opt-in DecentDB Transparent Data Encryption (TDE) via `storage.decentdb.encrypt`
+  / `LOCKPIN_DECENTDB_ENCRYPT=true`, using a domain-separated HKDF-SHA256 subkey
+  (`lockpin-decentdb-tde-v1`) derived from `LOCKPIN_MASTER_KEY_FILE` (encrypting
+  `.ddb`, WAL, and backups with XChaCha20-Poly1305).
 
 ### Changed
 

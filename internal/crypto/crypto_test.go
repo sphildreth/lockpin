@@ -312,3 +312,33 @@ func TestEnvelopeOutboxPayloadEncryption(t *testing.T) {
 		t.Fatalf("expected ErrDecryptionFailed on swapped msgID, got %v", err)
 	}
 }
+
+func TestDecentDBKeyHex(t *testing.T) {
+	k1 := randomMasterKey(t)
+	k2 := randomMasterKey(t)
+	env1a, err := NewEnvelope(k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env1b, err := NewEnvelope(k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env2, err := NewEnvelope(k2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1a := env1a.DecentDBKeyHex()
+	if len(h1a) != 64 {
+		t.Fatalf("expected 64 hex chars, got %d", len(h1a))
+	}
+	if _, err := hex.DecodeString(h1a); err != nil {
+		t.Fatalf("invalid hex key: %v", err)
+	}
+	if h1a != env1b.DecentDBKeyHex() {
+		t.Fatal("expected deterministic DecentDBKeyHex for same master key")
+	}
+	if h1a == env2.DecentDBKeyHex() {
+		t.Fatal("expected distinct DecentDBKeyHex for different master keys")
+	}
+}

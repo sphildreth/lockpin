@@ -392,3 +392,28 @@ storage:
 		t.Fatalf("expected validation error for sensitive > max, got %v", err)
 	}
 }
+
+func TestDecentDBEncryptConfig(t *testing.T) {
+	clearLockPinEnv(t)
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", "/tmp/lockpin.ddb")
+	t.Setenv("LOCKPIN_MASTER_KEY", strings.Repeat("ab", 32))
+
+	cfg, err := Load("", LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Storage.DecentDB.Encrypt {
+		t.Fatal("expected storage.decentdb.encrypt to default to false")
+	}
+
+	t.Setenv("LOCKPIN_DECENTDB_ENCRYPT", "true")
+	cfg, err = Load("", LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error with LOCKPIN_DECENTDB_ENCRYPT=true: %v", err)
+	}
+	if !cfg.Storage.DecentDB.Encrypt {
+		t.Fatal("expected storage.decentdb.encrypt to be true")
+	}
+}

@@ -10,12 +10,27 @@ import (
 	"github.com/sphildreth/lockpin/internal/storage"
 )
 
+// OpenOptions configures optional DecentDB engine parameters.
+type OpenOptions struct {
+	EncryptionKeyHex string
+}
+
 // Open returns ErrDecentDBDisabled in nodecentdb builds.
 func Open(ctx context.Context, dbPath string) (storage.Provider, error) {
 	return nil, storage.ErrDecentDBDisabled
 }
 
+// OpenWithOptions returns ErrDecentDBDisabled in nodecentdb builds.
+func OpenWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (storage.Provider, error) {
+	return nil, storage.ErrDecentDBDisabled
+}
+
 // OpenRaw returns ErrDecentDBDisabled in nodecentdb builds.
 func OpenRaw(ctx context.Context, dbPath string) (storage.Provider, error) {
+	return nil, storage.ErrDecentDBDisabled
+}
+
+// OpenRawWithOptions returns ErrDecentDBDisabled in nodecentdb builds.
+func OpenRawWithOptions(ctx context.Context, dbPath string, opts OpenOptions) (storage.Provider, error) {
 	return nil, storage.ErrDecentDBDisabled
 }

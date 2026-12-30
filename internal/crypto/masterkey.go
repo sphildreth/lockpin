@@ -28,11 +28,12 @@ const (
 	envelopeNonce        = 12
 	envelopeHeader       = 1 + envelopeNonce
 
-	hkdfInfoJWK      = "lockpin-jwk-v1"
-	hkdfInfoTOTP     = "lockpin-totp-v1"
-	hkdfInfoOutbox   = "lockpin-outbox-v1"
-	hkdfInfoCSRF     = "lockpin-csrf-v1"
-	hkdfInfoRecovery = "lockpin-recovery-v1"
+	hkdfInfoJWK         = "lockpin-jwk-v1"
+	hkdfInfoTOTP        = "lockpin-totp-v1"
+	hkdfInfoOutbox      = "lockpin-outbox-v1"
+	hkdfInfoCSRF        = "lockpin-csrf-v1"
+	hkdfInfoRecovery    = "lockpin-recovery-v1"
+	hkdfInfoDecentDBTDE = "lockpin-decentdb-tde-v1"
 
 	// OutboxEncryptedPrefix marks an AES-256-GCM encrypted outbox payload.
 	OutboxEncryptedPrefix = "enc:v1:"
@@ -102,11 +103,12 @@ func parseMasterKey(raw []byte) ([]byte, error) {
 // Envelope encrypts and decrypts sensitive database columns using domain-separated
 // HKDF-SHA256 subkeys and AES-256-GCM with row-bound AAD.
 type Envelope struct {
-	jwkAEAD     cipher.AEAD
-	totpAEAD    cipher.AEAD
-	outboxAEAD  cipher.AEAD
-	csrfKey     []byte
-	recoveryKey []byte
+	jwkAEAD        cipher.AEAD
+	totpAEAD       cipher.AEAD
+	outboxAEAD     cipher.AEAD
+	csrfKey        []byte
+	recoveryKey    []byte
+	decentdbTDEKey []byte
 }
 
 // NewEnvelope derives HKDF-SHA256 subkeys from masterKey and prepares AES-256-GCM ciphers.
@@ -134,6 +136,10 @@ func NewEnvelope(masterKey []byte) (*Envelope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive recovery subkey: %w", err)
 	}
+	decentdbTDEKey, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoDecentDBTDE, MasterKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive decentdb tde subkey: %w", err)
+	}
 
 	jwkAEAD, err := newGCM(jwkKey)
 	if err != nil {
@@ -148,12 +154,18 @@ func NewEnvelope(masterKey []byte) (*Envelope, error) {
 		return nil, err
 	}
 	return &Envelope{
-		jwkAEAD:     jwkAEAD,
-		totpAEAD:    totpAEAD,
-		outboxAEAD:  outboxAEAD,
-		csrfKey:     csrfKey,
-		recoveryKey: recoveryKey,
+		jwkAEAD:        jwkAEAD,
+		totpAEAD:       totpAEAD,
+		outboxAEAD:     outboxAEAD,
+		csrfKey:        csrfKey,
+		recoveryKey:    recoveryKey,
+		decentdbTDEKey: decentdbTDEKey,
 	}, nil
+}
+
+// DecentDBKeyHex returns the hex-encoded HKDF-derived 256-bit key for DecentDB TDE.
+func (e *Envelope) DecentDBKeyHex() string {
+	return hex.EncodeToString(e.decentdbTDEKey)
 }
 
 // HashRecoveryCode computes a keyed HMAC-SHA256 digest of a normalized recovery

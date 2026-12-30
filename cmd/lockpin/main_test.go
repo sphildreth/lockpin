@@ -307,7 +307,7 @@ func TestCLIBackupLockedVolumeMessage(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	store, err := openStorage(context.Background(), cfg, false)
+	store, err := openStorage(context.Background(), cfg, nil, false)
 	if err != nil {
 		t.Fatal(err)
 	}
