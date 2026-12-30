@@ -16,6 +16,7 @@
   <a href="https://github.com/sphildreth/lockpin/actions/workflows/ci.yml"><img src="https://github.com/sphildreth/lockpin/actions/workflows/ci.yml/badge.svg" alt="CI workflow status" /></a>
   <a href="https://github.com/sphildreth/lockpin/actions/workflows/release.yml"><img src="https://github.com/sphildreth/lockpin/actions/workflows/release.yml/badge.svg" alt="Release workflow status" /></a>
   <a href="https://github.com/sphildreth/lockpin/releases"><img src="https://img.shields.io/github/v/release/sphildreth/lockpin" alt="Latest release" /></a>
+  <a href="https://sphildreth.github.io/lockpin/"><img src="https://img.shields.io/badge/docs-GitHub%20Pages-1E5AA8.svg" alt="Documentation" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1E5AA8.svg" alt="License: Apache-2.0" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.5-00ADD8.svg" alt="Go 1.27.5" /></a>
   <a href="ui/package.json"><img src="https://img.shields.io/badge/UI-React%2018%20%C2%B7%20Mantine%207-339AF0.svg" alt="UI: React 18 and Mantine 7" /></a>
@@ -24,6 +25,7 @@
 </p>
 
 <p align="center">
+  <a href="https://sphildreth.github.io/lockpin/">Documentation</a> ·
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick Start</a> ·
   <a href="#emergency-lockdown-deadbolt-mode">Lockdown</a> ·
@@ -36,6 +38,8 @@
 ---
 
 LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML auth middleware with **one deployable Go binary** embedding **one React + TypeScript + Mantine single-page application** backed by your explicit choice of **DecentDB** (embedded single-node) or **PostgreSQL** (shared/external).
+
+> **Documentation:** Full operator and configuration guides live at **[sphildreth.github.io/lockpin](https://sphildreth.github.io/lockpin/)**. Preview locally with `make docs-serve` (or `cd docs && hugo server --buildDrafts --disableFastRender`).
 
 - No Redis, no Docker socket access, and no runtime Node.js server.
 - Explicit day-0 initialization (`lockpin bootstrap`) and fail-closed startup (`lockpin serve`).
