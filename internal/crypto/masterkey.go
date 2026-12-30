@@ -10,6 +10,7 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/hkdf"
+	"crypto/hmac"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
@@ -27,9 +28,11 @@ const (
 	envelopeNonce        = 12
 	envelopeHeader       = 1 + envelopeNonce
 
-	hkdfInfoJWK    = "lockpin-jwk-v1"
-	hkdfInfoTOTP   = "lockpin-totp-v1"
-	hkdfInfoOutbox = "lockpin-outbox-v1"
+	hkdfInfoJWK      = "lockpin-jwk-v1"
+	hkdfInfoTOTP     = "lockpin-totp-v1"
+	hkdfInfoOutbox   = "lockpin-outbox-v1"
+	hkdfInfoCSRF     = "lockpin-csrf-v1"
+	hkdfInfoRecovery = "lockpin-recovery-v1"
 
 	// OutboxEncryptedPrefix marks an AES-256-GCM encrypted outbox payload.
 	OutboxEncryptedPrefix = "enc:v1:"
@@ -99,9 +102,11 @@ func parseMasterKey(raw []byte) ([]byte, error) {
 // Envelope encrypts and decrypts sensitive database columns using domain-separated
 // HKDF-SHA256 subkeys and AES-256-GCM with row-bound AAD.
 type Envelope struct {
-	jwkAEAD    cipher.AEAD
-	totpAEAD   cipher.AEAD
-	outboxAEAD cipher.AEAD
+	jwkAEAD     cipher.AEAD
+	totpAEAD    cipher.AEAD
+	outboxAEAD  cipher.AEAD
+	csrfKey     []byte
+	recoveryKey []byte
 }
 
 // NewEnvelope derives HKDF-SHA256 subkeys from masterKey and prepares AES-256-GCM ciphers.
@@ -121,6 +126,14 @@ func NewEnvelope(masterKey []byte) (*Envelope, error) {
 	if err != nil {
 		return nil, fmt.Errorf("derive outbox subkey: %w", err)
 	}
+	csrfKey, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoCSRF, MasterKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive csrf subkey: %w", err)
+	}
+	recoveryKey, err := hkdf.Key(sha256.New, masterKey, nil, hkdfInfoRecovery, MasterKeySize)
+	if err != nil {
+		return nil, fmt.Errorf("derive recovery subkey: %w", err)
+	}
 
 	jwkAEAD, err := newGCM(jwkKey)
 	if err != nil {
@@ -135,10 +148,28 @@ func NewEnvelope(masterKey []byte) (*Envelope, error) {
 		return nil, err
 	}
 	return &Envelope{
-		jwkAEAD:    jwkAEAD,
-		totpAEAD:   totpAEAD,
-		outboxAEAD: outboxAEAD,
+		jwkAEAD:     jwkAEAD,
+		totpAEAD:    totpAEAD,
+		outboxAEAD:  outboxAEAD,
+		csrfKey:     csrfKey,
+		recoveryKey: recoveryKey,
 	}, nil
+}
+
+// HashRecoveryCode computes a keyed HMAC-SHA256 digest of a normalized recovery
+// code bound to principalID using the HKDF-derived recovery subkey.
+func (e *Envelope) HashRecoveryCode(principalID, code string) []byte {
+	mac := hmac.New(sha256.New, e.recoveryKey)
+	mac.Write([]byte("recovery-v2:" + principalID + ":" + NormalizeRecoveryCode(code)))
+	return mac.Sum(nil)
+}
+
+// CSRFKey returns a copy of the HKDF-derived CSRF HMAC key so all replicas
+// sharing the same master key validate each other's CSRF tokens.
+func (e *Envelope) CSRFKey() []byte {
+	out := make([]byte, len(e.csrfKey))
+	copy(out, e.csrfKey)
+	return out
 }
 
 func newGCM(key []byte) (cipher.AEAD, error) {

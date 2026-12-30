@@ -3,10 +3,12 @@
 package web
 
 import (
+	"context"
 	"crypto/hmac"
 	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
@@ -370,10 +372,13 @@ func (rl *simpleRateLimiter) middleware(s *Server, bucket string) func(http.Hand
 	}
 }
 
-// accountLockoutTracker tracks consecutive credential failures per account/factor
-// key across all client IPs and applies exponential cooldown lockouts.
+// accountLockoutTracker tracks consecutive credential failures per (account, IP)
+// key and applies exponential cooldown lockouts. When store is non-nil, state
+// is persisted in the database so lockouts survive restarts and share across
+// PostgreSQL replicas.
 type accountLockoutTracker struct {
 	mu           sync.Mutex
+	store        storage.Provider
 	threshold    int
 	window       time.Duration
 	baseDuration time.Duration
@@ -390,9 +395,10 @@ type lockoutEntry struct {
 	lastSeen     time.Time
 }
 
-func newAccountLockoutTracker(cfg config.RateLimitConfig) *accountLockoutTracker {
+func newAccountLockoutTracker(cfg config.RateLimitConfig, store storage.Provider) *accountLockoutTracker {
 	c := cfg.WithDefaults()
 	return &accountLockoutTracker{
+		store:        store,
 		threshold:    c.AccountLockoutThreshold,
 		window:       c.AccountLockoutWindow.Std(),
 		baseDuration: c.AccountLockoutBaseDuration.Std(),
@@ -428,9 +434,16 @@ func (lt *accountLockoutTracker) evictIfNeeded(now time.Time) {
 	}
 }
 
-func (lt *accountLockoutTracker) Check(key string, now time.Time) (bool, time.Duration) {
+func (lt *accountLockoutTracker) Check(ctx context.Context, key string, now time.Time) (bool, time.Duration) {
 	if lt.threshold <= 0 || key == "" {
 		return false, 0
+	}
+	if lt.store != nil {
+		locked, retry, err := lt.store.CheckAuthLockout(ctx, key, now)
+		if err == nil {
+			return locked, retry
+		}
+		slog.Warn("auth lockout check failed; falling back to in-memory tracker", "err", err)
 	}
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
@@ -448,9 +461,23 @@ func (lt *accountLockoutTracker) Check(key string, now time.Time) (bool, time.Du
 	return false, 0
 }
 
-func (lt *accountLockoutTracker) RecordFailure(key string, now time.Time) (bool, time.Duration) {
+func (lt *accountLockoutTracker) RecordFailure(ctx context.Context, key string, now time.Time) (bool, time.Duration) {
 	if lt.threshold <= 0 || key == "" {
 		return false, 0
+	}
+	if lt.store != nil {
+		lockedNow, retry, err := lt.store.RecordAuthFailure(ctx, storage.AuthFailureParams{
+			LockKey:      key,
+			Now:          now,
+			Threshold:    lt.threshold,
+			Window:       lt.window,
+			BaseDuration: lt.baseDuration,
+			MaxDuration:  lt.maxDuration,
+		})
+		if err == nil {
+			return lockedNow, retry
+		}
+		slog.Warn("auth lockout record failed; falling back to in-memory tracker", "err", err)
 	}
 	lt.mu.Lock()
 	defer lt.mu.Unlock()
@@ -485,9 +512,14 @@ func (lt *accountLockoutTracker) RecordFailure(key string, now time.Time) (bool,
 	return false, 0
 }
 
-func (lt *accountLockoutTracker) Reset(key string) {
+func (lt *accountLockoutTracker) Reset(ctx context.Context, key string) {
 	if key == "" {
 		return
+	}
+	if lt.store != nil {
+		if err := lt.store.ResetAuthLockout(ctx, key); err != nil {
+			slog.Warn("auth lockout reset failed", "err", err)
+		}
 	}
 	lt.mu.Lock()
 	defer lt.mu.Unlock()

@@ -36,8 +36,22 @@ func TxCookieName(isHTTPS bool) string {
 
 // SetSessionCookie writes a Secure (on HTTPS), HttpOnly, SameSite=Lax session cookie.
 func SetSessionCookie(w http.ResponseWriter, isHTTPS bool, rawToken string, maxAgeSeconds int) {
+	SetNamedSessionCookie(w, SessionCookieName(isHTTPS), isHTTPS, rawToken, maxAgeSeconds)
+}
+
+// ForwardAuthCookieName returns the app-scoped Forward Auth cookie name.
+func ForwardAuthCookieName(isHTTPS bool, appSlug string) string {
+	slug := strings.ToLower(strings.TrimSpace(appSlug))
+	if isHTTPS {
+		return "__Host-lockpin_fa_" + slug
+	}
+	return "lockpin_fa_" + slug
+}
+
+// SetNamedSessionCookie writes a Secure (on HTTPS), HttpOnly, SameSite=Lax cookie with name.
+func SetNamedSessionCookie(w http.ResponseWriter, name string, isHTTPS bool, rawToken string, maxAgeSeconds int) {
 	http.SetCookie(w, &http.Cookie{
-		Name:     SessionCookieName(isHTTPS),
+		Name:     name,
 		Value:    rawToken,
 		Path:     "/",
 		MaxAge:   maxAgeSeconds,

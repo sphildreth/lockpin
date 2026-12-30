@@ -34,9 +34,9 @@ date or duration estimates.
 - Configuration-driven brute-force protection (`security.rate_limit` YAML and
   `LOCKPIN_RATE_LIMIT_*` / `LOCKPIN_ACCOUNT_LOCKOUT_*` env vars): tiered per-IP
   rate limiting (`60/m` general, `10/m` credential endpoints including
-  `POST /api/v1/account/password`), per-account exponential cooldown lockouts
-  across client IPs, `Retry-After` headers, and `auth.rate_limited` audit
-  events.
+  `POST /api/v1/account/password`), DB-backed per-`(account, IP)` exponential
+  cooldown lockouts (surviving restarts and shared across PostgreSQL replicas),
+  `Retry-After` headers, and `auth.rate_limited` audit events.
 - Online DecentDB backup endpoint (`POST /api/v1/admin/backup`) and **Download
   Backup** button in Admin → Overview, checkpointing and streaming a consistent
   `.ddb` snapshot from the running server with `admin.backup.created` audit
@@ -48,8 +48,57 @@ date or duration estimates.
   logins, multiple sessions, unverified email), and a Recent Activity table
   under Security & Sessions.
 
+### Changed
+
+- Removed the local `replace` directive in `go.mod` by pinning the published
+  `github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3@v3.3.0` submodule
+  tag (aligned with DecentDB `v3.3.0`), bumped `DECENTDB_VERSION` to `v3.3.0`
+  in CI/release workflows, and removed redundant sibling `decentdb` repo
+  checkouts.
+- Upgraded canonical database schema to **v2** (`002_hardening.sql`) with an
+  ordered migration runner in both DecentDB and PostgreSQL: adds
+  `credentials_totp.last_used_step`, the `auth_lockouts` table, and secondary
+  index parity across `oidc_grants`, `oidc_auth_codes`,
+  `pending_auth_transactions`, `audit_events`, and `application_grants`. Run
+  `lockpin migrate` to upgrade existing v1 databases before starting `serve`.
+
 ### Security
 
+- Made TOTP replay prevention persistent and atomic via
+  `credentials_totp.last_used_step` compare-and-swap (`RecordTOTPStepIfNewer`)
+  across restarts and PostgreSQL replicas (`M1`).
+- Moved authentication lockouts into `auth_lockouts` keyed on `(account, IP)`
+  to survive restarts, share state across PostgreSQL replicas, and prevent
+  remote attackers from locking out legitimate users from other IPs (`M6`).
+- Added preset group existence verification in DecentDB `ConsumeInvitation`
+  for referential rollback parity with PostgreSQL (`M7`).
+- Upgraded recovery code hashing to HKDF-derived `HMAC-SHA256` bound to
+  `principal_id` (`lockpin-recovery-v1`) with transparent fallback to legacy
+  SHA-256 hashes for existing v1 codes (`M10`).
+- Fixed critical Forward Auth MFA bypass (`C1`) by isolating cross-host
+  handoff tokens under a distinct `forward_auth_handoff` transaction kind
+  created only after full auth + MFA completion.
+- Made `ConsumePendingTx` atomic (`WHERE consumed_at IS NULL AND expires_at > $now`)
+  in both DecentDB and PostgreSQL, returning `ErrNotFound` on 0 affected rows
+  and checking the error at every caller (with concurrent race test).
+- Scoped cross-host Forward Auth cookies to `__Host-lockpin_fa_<slug>` with
+  `auth_source = "forward_auth:<app_id>"` so they cannot access IdP account,
+  admin, or OIDC endpoints.
+- Made `mfaMethodsFor` and `GetApplicationByID` lookups fail closed during
+  login so DB/decryption errors never bypass MFA or assurance policies.
+- Added single-use TOTP step replay prevention (`+/-1` step window), forced
+  PKCE for `public` OIDC clients, checked `RevokeGrant` on PKCE failure,
+  enforced `prompt=login` at resume and OIDC `max_age`, and validated
+  `launch_url` schemes.
+- Derived the CSRF HMAC key from the master key via HKDF-SHA256
+  (`lockpin-csrf-v1`) for multi-replica PostgreSQL consistency.
+- Serialized PostgreSQL `Migrate` with `pg_advisory_xact_lock`, checked all
+  DecentDB `DeleteGroup` errors, failed closed on empty `authSource` in
+  `EvaluatePrincipalAccess`, added `15s` dial/connection deadlines to
+  `SMTPDispatcher`, verified `application_id` ownership on grant deletion,
+  isolated `InspectTransaction` from mismatched sessions, bound TOTP
+  enrollment secrets server-side in the pending transaction cookie, and added
+  `npm --prefix ui audit --omit=dev` to CI.
 - Enforced configurable MFA and freshness policies on `/api/v1/admin/*`
   (`security.admin_require_mfa=true`, `security.admin_mfa_max_age=1h`,
   `security.admin_sensitive_mfa_max_age=15m`) with clear UI guidance to enroll

@@ -57,6 +57,39 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		runDeleteAppParity(t, newStore)
 	})
 
+	t.Run("ConcurrentConsumePendingTx", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		_, txHash, _ := crypto.GenerateToken(32)
+		txID := crypto.NewUUIDv7()
+		if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+			ID: txID, TxRefSHA256: txHash, OIDCParamsJSON: "{}", ExpiresAt: now.Add(time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var wins, misses atomic.Int32
+		for i := 0; i < 10; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := s.ConsumePendingTx(ctx, txID, now)
+				if err == nil {
+					wins.Add(1)
+				} else if errors.Is(err, storage.ErrNotFound) {
+					misses.Add(1)
+				} else {
+					t.Errorf("unexpected ConsumePendingTx error: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+		if wins.Load() != 1 || misses.Load() != 9 {
+			t.Fatalf("expected exactly 1 win and 9 ErrNotFound, got wins=%d misses=%d", wins.Load(), misses.Load())
+		}
+	})
+
 	t.Run("PrincipalUnicodeAndTimestamps_T01_T07", func(t *testing.T) {
 		ctx := context.Background()
 		s := bootstrapStore(t, newStore)
@@ -581,6 +614,137 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		}
 		if delivered.Load() != workers {
 			t.Fatalf("expected %d delivered outbox messages, got %d", workers, delivered.Load())
+		}
+	})
+
+	t.Run("TOTPStepReplayCAS", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "totpcasuser", now)
+
+		if err := s.SetTOTPCredential(ctx, storage.TOTPCredential{
+			PrincipalID: p.ID, SecretCiphertext: []byte("ct"), Digits: 6, Period: 30, VerifiedAt: &now,
+		}, p.ID, "127.0.0.1"); err != nil {
+			t.Fatalf("SetTOTPCredential failed: %v", err)
+		}
+		ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 100)
+		if err != nil || !ok {
+			t.Fatalf("expected step 100 accepted, got ok=%v err=%v", ok, err)
+		}
+		// Same and older steps must be rejected.
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 100); err != nil || ok {
+			t.Fatalf("expected duplicate step 100 rejected, got ok=%v err=%v", ok, err)
+		}
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 99); err != nil || ok {
+			t.Fatalf("expected older step 99 rejected, got ok=%v err=%v", ok, err)
+		}
+		// Newer step succeeds.
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 101); err != nil || !ok {
+			t.Fatalf("expected newer step 101 accepted, got ok=%v err=%v", ok, err)
+		}
+		// Re-enrolling resets last_used_step to 0.
+		if err := s.SetTOTPCredential(ctx, storage.TOTPCredential{
+			PrincipalID: p.ID, SecretCiphertext: []byte("ct2"), Digits: 6, Period: 30, VerifiedAt: &now,
+		}, p.ID, "127.0.0.1"); err != nil {
+			t.Fatalf("SetTOTPCredential re-enroll failed: %v", err)
+		}
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 50); err != nil || !ok {
+			t.Fatalf("expected step 50 accepted after re-enroll, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("AuthLockoutPersistence", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		key := "user:alice:ip:198.51.100.10"
+		otherKey := "user:alice:ip:198.51.100.11"
+
+		params := storage.AuthFailureParams{
+			LockKey:      key,
+			Now:          now,
+			Threshold:    3,
+			Window:       15 * time.Minute,
+			BaseDuration: time.Minute,
+			MaxDuration:  15 * time.Minute,
+		}
+		for i := 0; i < 2; i++ {
+			lockedNow, _, err := s.RecordAuthFailure(ctx, params)
+			if err != nil || lockedNow {
+				t.Fatalf("failure %d: expected not locked yet, got locked=%v err=%v", i+1, lockedNow, err)
+			}
+		}
+		lockedNow, retry, err := s.RecordAuthFailure(ctx, params)
+		if err != nil || !lockedNow || retry < time.Minute {
+			t.Fatalf("failure 3: expected lock >=1m, got locked=%v retry=%v err=%v", lockedNow, retry, err)
+		}
+		if locked, _, err := s.CheckAuthLockout(ctx, key, now.Add(10*time.Second)); err != nil || !locked {
+			t.Fatalf("expected locked at +10s, got locked=%v err=%v", locked, err)
+		}
+		if locked, _, err := s.CheckAuthLockout(ctx, otherKey, now.Add(10*time.Second)); err != nil || locked {
+			t.Fatalf("expected different IP not locked, got locked=%v err=%v", locked, err)
+		}
+		// After expiry, a second lockout doubles backoff to 2m.
+		params2 := params
+		params2.Now = now.Add(2 * time.Minute)
+		_, _, _ = s.RecordAuthFailure(ctx, params2)
+		_, _, _ = s.RecordAuthFailure(ctx, params2)
+		lockedNow, retry, err = s.RecordAuthFailure(ctx, params2)
+		if err != nil || !lockedNow || retry != 2*time.Minute {
+			t.Fatalf("expected exponential backoff 2m, got locked=%v retry=%v err=%v", lockedNow, retry, err)
+		}
+		if err := s.ResetAuthLockout(ctx, key); err != nil {
+			t.Fatalf("ResetAuthLockout failed: %v", err)
+		}
+		if locked, _, err := s.CheckAuthLockout(ctx, key, params2.Now.Add(10*time.Second)); err != nil || locked {
+			t.Fatalf("expected unlocked after reset, got locked=%v err=%v", locked, err)
+		}
+	})
+
+	t.Run("ConsumeInvitationDeletedPresetGroup", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		admin := mustCreateUser(t, s, "invadmin", now)
+
+		g, err := s.CreateGroup(ctx, storage.Group{
+			ID: crypto.NewUUIDv7(), Slug: "ephemeral-grp", DisplayName: "Ephemeral", CreatedAt: now,
+		}, admin.ID, "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tokHash, _ := crypto.GenerateToken(32)
+		if err := s.CreateInvitation(ctx, storage.Invitation{
+			ID: crypto.NewUUIDv7(), TokenSHA256: tokHash, PresetGroups: []string{g.ID},
+			CreatedBy: admin.ID, ExpiresAt: now.Add(time.Hour),
+		}, nil, admin.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteGroup(ctx, g.ID, admin.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = s.ConsumeInvitation(ctx, storage.ConsumeInvitationParams{
+			TokenSHA256: tokHash,
+			Now:         now,
+			Principal: &storage.Principal{
+				ID: crypto.NewUUIDv7(), Kind: storage.PrincipalKindHuman,
+				Username: "ghostgrpuser", DisplayName: "Ghost", Email: "ghost@example.com",
+			},
+			PasswordHash: "hash",
+			ClientIP:     "127.0.0.1",
+		})
+		if !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for deleted preset group, got %v", err)
+		}
+		// Transaction must have rolled back: principal must not exist and invite remains unconsumed.
+		if _, err := s.GetPrincipalByUsername(ctx, "ghostgrpuser"); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected rolled-back principal not to exist, got %v", err)
+		}
+		inv, err := s.GetInvitationByTokenHash(ctx, tokHash)
+		if err != nil || inv.ConsumedAt != nil {
+			t.Fatalf("expected invitation to remain unconsumed, got inv=%+v err=%v", inv, err)
 		}
 	})
 }

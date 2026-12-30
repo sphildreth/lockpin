@@ -22,9 +22,12 @@ import (
 )
 
 const (
-	TxKindPortal      = "portal"
-	TxKindOIDC        = "oidc"
-	TxKindForwardAuth = "forward_auth"
+	TxKindPortal             = "portal"
+	TxKindOIDC               = "oidc"
+	TxKindForwardAuth        = "forward_auth"
+	TxKindForwardAuthHandoff = "forward_auth_handoff"
+
+	ForwardAuthSourcePrefix = "forward_auth:"
 
 	StepIdentify      = "identify"
 	StepAuthenticate  = "authenticate"
@@ -63,6 +66,9 @@ type TxPayload struct {
 	PasswordAuthAt      *time.Time `json:"password_auth_at,omitempty"`
 	MFAAuthAt           *time.Time `json:"mfa_auth_at,omitempty"`
 	WebAuthnAuthAt      *time.Time `json:"webauthn_auth_at,omitempty"`
+	CreatedAt           *time.Time `json:"created_at,omitempty"`
+	MaxAge              *int       `json:"max_age,omitempty"`
+	PendingTOTPSecret   string     `json:"pending_totp_secret,omitempty"`
 }
 
 // TxState is the safe, non-sensitive state returned to the /login SPA.
@@ -187,6 +193,9 @@ func (s *Service) InspectTransaction(ctx context.Context, rawTxRef string, activ
 			return TxState{}, err
 		}
 		st.Username = p.Username
+		if activeSess != nil && activeSess.SubjectPrincipalID != p.ID {
+			activeSess = nil
+		}
 		return s.evaluateNextStep(ctx, tx, payload, p, activeSess, now)
 	}
 
@@ -263,7 +272,11 @@ func (s *Service) evaluateNextStep(ctx context.Context, tx storage.PendingAuthTr
 				}
 				if assur.RequiredStep == StepMFA {
 					st.Step = StepMFA
-					st.AllowedMethods = s.mfaMethodsFor(ctx, p.ID)
+					methodsList, err := s.mfaMethodsFor(ctx, p.ID)
+					if err != nil {
+						return TxState{}, err
+					}
+					st.AllowedMethods = methodsList
 					if len(st.AllowedMethods) == 0 {
 						return TxState{}, ErrNoMFAFactor
 					}
@@ -314,7 +327,7 @@ func (s *Service) buildCompletionRedirect(ctx context.Context, tx storage.Pendin
 		return "", err
 	}
 	handoffPayload := TxPayload{
-		Kind:           TxKindForwardAuth,
+		Kind:           TxKindForwardAuthHandoff,
 		ForwardURL:     payload.ForwardURL,
 		AppDisplayName: payload.AppDisplayName,
 		AppIconURL:     payload.AppIconURL,
@@ -341,20 +354,27 @@ func (s *Service) buildCompletionRedirect(ctx context.Context, tx storage.Pendin
 	return target.String(), nil
 }
 
-func (s *Service) mfaMethodsFor(ctx context.Context, principalID string) []string {
+func (s *Service) mfaMethodsFor(ctx context.Context, principalID string) ([]string, error) {
 	var out []string
 	if s.webauthn != nil {
 		creds, err := s.webauthn.ListCredentials(ctx, principalID)
-		if err == nil && len(creds) > 0 {
+		if err != nil {
+			return nil, fmt.Errorf("list webauthn credentials: %w", err)
+		}
+		if len(creds) > 0 {
 			out = append(out, "passkey")
 		}
 	}
 	if s.totp != nil {
-		if ok, err := s.totp.IsEnrolled(ctx, principalID); err == nil && ok {
+		ok, err := s.totp.IsEnrolled(ctx, principalID)
+		if err != nil && !errors.Is(err, storage.ErrNotFound) {
+			return nil, fmt.Errorf("check totp enrollment: %w", err)
+		}
+		if ok {
 			out = append(out, "totp", "recovery_code")
 		}
 	}
-	return out
+	return out, nil
 }
 
 func (s *Service) listWebAuthn(ctx context.Context, principalID string) ([]storage.WebAuthnCredential, error) {
@@ -407,7 +427,10 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 	}
 
 	// Determine whether a second factor is required (user enrolled MFA or app policy).
-	mfaMethods := s.mfaMethodsFor(ctx, p.ID)
+	mfaMethods, err := s.mfaMethodsFor(ctx, p.ID)
+	if err != nil {
+		return AuthResult{}, err
+	}
 	tx.AuthenticatedPrincipalID = p.ID
 	tx.CompletedAMR = appendUnique(tx.CompletedAMR, "pwd")
 	pwdAt := now
@@ -424,8 +447,15 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 		step := StepMFA
 		allowed := mfaMethods
 		if tx.ApplicationID != "" {
-			if app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID); err == nil && app.AssurancePolicy == storage.AssurancePasskeyRequired {
-				creds, _ := s.listWebAuthn(ctx, p.ID)
+			app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID)
+			if err != nil {
+				return AuthResult{}, err
+			}
+			if app.AssurancePolicy == storage.AssurancePasskeyRequired {
+				creds, err := s.listWebAuthn(ctx, p.ID)
+				if err != nil {
+					return AuthResult{}, err
+				}
 				if len(creds) == 0 {
 					return AuthResult{}, ErrNoWebAuthnFactor
 				}
@@ -450,13 +480,14 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 	// No MFA enrolled: check if target app mandates MFA/passkey.
 	if tx.ApplicationID != "" {
 		app, err := s.access.GetApplicationByID(ctx, tx.ApplicationID)
-		if err == nil {
-			if app.AssurancePolicy == storage.AssurancePasskeyRequired {
-				return AuthResult{}, ErrNoWebAuthnFactor
-			}
-			if app.AssurancePolicy == storage.AssuranceMFARequired {
-				return AuthResult{}, ErrNoMFAFactor
-			}
+		if err != nil {
+			return AuthResult{}, err
+		}
+		if app.AssurancePolicy == storage.AssurancePasskeyRequired {
+			return AuthResult{}, ErrNoWebAuthnFactor
+		}
+		if app.AssurancePolicy == storage.AssuranceMFARequired {
+			return AuthResult{}, ErrNoMFAFactor
 		}
 	}
 
@@ -631,7 +662,9 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		}
 		// Keep OIDC transactions pending until HandleAuthorizeResume consumes them.
 		if payload.Kind != TxKindOIDC {
-			_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+			if err := s.store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
+				return AuthResult{}, err
+			}
 		}
 		redirectTo, err := s.buildCompletionRedirect(ctx, tx, payload, p, activeSess.AMR, activeSess.LastPasswordAt, activeSess.LastMFAAt, activeSess.LastWebAuthnAt, now)
 		if err != nil {
@@ -728,7 +761,9 @@ func (s *Service) completeAuth(ctx context.Context, tx storage.PendingAuthTransa
 	}
 	// Keep OIDC transactions pending until HandleAuthorizeResume consumes them.
 	if payload.Kind != TxKindOIDC {
-		_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+		if err := s.store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
+			return AuthResult{}, err
+		}
 	}
 	redirectTo, err := s.buildCompletionRedirect(ctx, tx, payload, p, amr, lastPwd, lastMFA, lastWebAuthn, now)
 	if err != nil {
@@ -782,7 +817,8 @@ func (s *Service) CreateSession(ctx context.Context, principalID, authSource str
 	return raw, sess, nil
 }
 
-// ValidateSession resolves a raw session cookie token and enforces idle & disabled checks.
+// ValidateSession resolves a raw IdP browser session cookie token and enforces idle & disabled checks.
+// App-scoped Forward Auth sessions (auth_source = "forward_auth:<appID>") are strictly rejected.
 func (s *Service) ValidateSession(ctx context.Context, rawToken string, now time.Time) (storage.BrowserSession, storage.Principal, error) {
 	if rawToken == "" {
 		return storage.BrowserSession{}, storage.Principal{}, storage.ErrNotFound
@@ -791,6 +827,37 @@ func (s *Service) ValidateSession(ctx context.Context, rawToken string, now time
 	if err != nil {
 		return storage.BrowserSession{}, storage.Principal{}, err
 	}
+	if strings.HasPrefix(sess.AuthSource, ForwardAuthSourcePrefix) {
+		return storage.BrowserSession{}, storage.Principal{}, storage.ErrNotFound
+	}
+	return s.finishValidateSession(ctx, sess, now)
+}
+
+// ValidateForwardAuthSession validates either an IdP session or a Forward Auth session
+// scoped strictly to appID, returning the effective auth source ("local").
+func (s *Service) ValidateForwardAuthSession(ctx context.Context, rawToken, appID string, now time.Time) (storage.BrowserSession, storage.Principal, string, error) {
+	if rawToken == "" {
+		return storage.BrowserSession{}, storage.Principal{}, "", storage.ErrNotFound
+	}
+	sess, err := s.store.GetSessionByTokenHash(ctx, crypto.HashTokenSHA256(rawToken), now)
+	if err != nil {
+		return storage.BrowserSession{}, storage.Principal{}, "", err
+	}
+	effectiveSource := sess.AuthSource
+	if strings.HasPrefix(sess.AuthSource, ForwardAuthSourcePrefix) {
+		if sess.AuthSource != ForwardAuthSourcePrefix+appID {
+			return storage.BrowserSession{}, storage.Principal{}, "", storage.ErrNotFound
+		}
+		effectiveSource = "local"
+	}
+	sess, p, err := s.finishValidateSession(ctx, sess, now)
+	if err != nil {
+		return storage.BrowserSession{}, storage.Principal{}, "", err
+	}
+	return sess, p, effectiveSource, nil
+}
+
+func (s *Service) finishValidateSession(ctx context.Context, sess storage.BrowserSession, now time.Time) (storage.BrowserSession, storage.Principal, error) {
 	p, err := s.dir.GetPrincipal(ctx, sess.SubjectPrincipalID)
 	if err != nil {
 		return storage.BrowserSession{}, storage.Principal{}, err

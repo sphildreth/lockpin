@@ -392,6 +392,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		TOTP:      totpSvc,
 		WebAuthn:  waSvc,
 		OIDC:      &oidcWebAdapter{provider: oidcProv, keys: km},
+		Envelope:  env,
 		Alerts:    alertEnq,
 		Telegram:  tgDisp,
 		Logger:    logger,

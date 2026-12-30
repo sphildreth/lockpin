@@ -65,6 +65,7 @@ func ForwardAuthHandler(
 		clientIP := ClientIP(r, cfg)
 
 		// Handle single-use cross-host handoff token (__lockpin_fa) on the app host.
+		// Strictly accepts only TxKindForwardAuthHandoff (created after full auth + MFA).
 		if handoffTok := extractForwardAuthHandoff(r, cfg); handoffTok != "" {
 			tx, err := store.GetPendingTxByRefHash(ctx, crypto.HashTokenSHA256(handoffTok), now)
 			if err != nil || tx.ApplicationID != app.ID || tx.AuthenticatedPrincipalID == "" {
@@ -72,7 +73,7 @@ func ForwardAuthHandler(
 				return
 			}
 			var payload login.TxPayload
-			if err := json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload); err != nil || payload.Kind != login.TxKindForwardAuth {
+			if err := json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload); err != nil || payload.Kind != login.TxKindForwardAuthHandoff {
 				http.Error(w, "invalid handoff payload", http.StatusUnauthorized)
 				return
 			}
@@ -80,8 +81,9 @@ func ForwardAuthHandler(
 				http.Error(w, "handoff token already used", http.StatusUnauthorized)
 				return
 			}
+			// Mint an app-scoped Forward Auth session so it cannot be used against /api/v1/* or /oidc/*.
 			rawSess, _, err := loginSvc.CreateSession(
-				ctx, tx.AuthenticatedPrincipalID, "local", tx.CompletedAMR,
+				ctx, tx.AuthenticatedPrincipalID, login.ForwardAuthSourcePrefix+app.ID, tx.CompletedAMR,
 				payload.PasswordAuthAt, payload.MFAAuthAt, payload.WebAuthnAuthAt,
 				clientIP, r.UserAgent(), now,
 			)
@@ -89,14 +91,17 @@ func ForwardAuthHandler(
 				http.Error(w, "unable to establish session", http.StatusInternalServerError)
 				return
 			}
-			SetSessionCookie(w, cfg.IsHTTPS(), rawSess, int(cfg.Security.SessionMaxLifetime.Std().Seconds()))
+			SetNamedSessionCookie(w, ForwardAuthCookieName(cfg.IsHTTPS(), app.Slug), cfg.IsHTTPS(), rawSess, int(cfg.Security.SessionMaxLifetime.Std().Seconds()))
 			cleanURL := stripHandoffQuery(payload.ForwardURL)
 			http.Redirect(w, r, cleanURL, http.StatusFound)
 			return
 		}
 
-		sessToken := ReadCookie(r, SessionCookieName(cfg.IsHTTPS()))
-		sess, principal, sessErr := loginSvc.ValidateSession(ctx, sessToken, now)
+		sessToken := ReadCookie(r, ForwardAuthCookieName(cfg.IsHTTPS(), app.Slug))
+		if sessToken == "" {
+			sessToken = ReadCookie(r, SessionCookieName(cfg.IsHTTPS()))
+		}
+		sess, principal, effectiveAuthSource, sessErr := loginSvc.ValidateForwardAuthSession(ctx, sessToken, app.ID, now)
 
 		needsAuth := sessErr != nil
 		if !needsAuth {
@@ -134,7 +139,7 @@ func ForwardAuthHandler(
 			return
 		}
 
-		check, err := accessSvc.CheckAccess(ctx, principal.ID, app.ID, sess.AuthSource)
+		check, err := accessSvc.CheckAccess(ctx, principal.ID, app.ID, effectiveAuthSource)
 		if err != nil {
 			http.Error(w, "authorization error", http.StatusInternalServerError)
 			return

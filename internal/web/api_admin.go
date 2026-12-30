@@ -622,7 +622,24 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleAdminDeleteGrant(w http.ResponseWriter, r *http.Request) {
 	_, actor, _ := s.currentSession(r)
+	appID := chi.URLParam(r, "id")
 	grantID := chi.URLParam(r, "grantId")
+	grants, err := s.access.ListGrants(r.Context(), appID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load application grants")
+		return
+	}
+	found := false
+	for _, g := range grants {
+		if g.ID == grantID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeAPIError(w, http.StatusNotFound, "grant not found for application")
+		return
+	}
 	if err := s.access.DeleteGrant(r.Context(), grantID, actor.ID, ClientIP(r, s.cfg)); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "grant not found")

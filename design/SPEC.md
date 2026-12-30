@@ -160,7 +160,7 @@ notifications:
 
 ## 4. Storage Design & Canonical Data Model
 
-Timestamps are stored in UTC with millisecond or microsecond precision preserved across round trips. Identifiers use sortable 128-bit **UUIDv7** (stored natively as `UUID` in Postgres and 16-byte canonical `TEXT`/`BLOB` in DecentDB). All bearer secrets (authorization codes, refresh tokens, session tokens, invitations, recovery codes, client secrets) are stored **hashed** (SHA-256 for high-entropy random tokens; Argon2id for user passwords and formatted client secrets).
+Timestamps are stored in UTC with millisecond or microsecond precision preserved across round trips. Identifiers use sortable 128-bit **UUIDv7** (stored as canonical `TEXT` in both Postgres and DecentDB). All bearer secrets (authorization codes, refresh tokens, session tokens, invitations, recovery codes, client secrets) are stored **hashed** (SHA-256 for high-entropy random tokens; Argon2id for user passwords and formatted client secrets).
 
 ### 4.1 Core Tables
 
@@ -184,9 +184,10 @@ Timestamps are stored in UTC with millisecond or microsecond precision preserved
    * `principal_id` (PK FK), `argon2id_hash` (`TEXT`), `updated_at` (TIMESTAMP).
 5. **`credentials_webauthn`**
    * `id` (UUIDv7 PK), `principal_id` (FK), `name` (`TEXT`), `credential_id` (`BYTEA` UNIQUE), `public_key_cbor` (`BYTEA`), `aaguid` (`BYTEA`), `sign_count` (`BIGINT`), `discoverable` (`BOOL`), `backup_eligible` (`BOOL`), `backup_state` (`BOOL`), `transports` (`TEXT`), `last_used_at`, `created_at`.
-6. **`credentials_totp` & `credentials_recovery_codes`**
-   * `credentials_totp`: `principal_id` (PK FK), `secret_ciphertext` (`BYTEA` — AES-256-GCM encrypted with `principal_id` as AAD), `digits` (`INT`), `period` (`INT`), `verified_at`.
-   * `credentials_recovery_codes`: `id` (UUIDv7 PK), `principal_id` (FK), `code_sha256` (`BYTEA`), `consumed_at` (TIMESTAMP NULL).
+6. **`credentials_totp`, `credentials_recovery_codes` & `auth_lockouts`** *(Schema v2)*
+   * `credentials_totp`: `principal_id` (PK FK), `secret_ciphertext` (`BYTEA` — AES-256-GCM encrypted with `principal_id` as AAD), `digits` (`INT`), `period` (`INT`), `verified_at`, `last_used_step` (`BIGINT`/`INT64` — atomic CAS replay guard).
+   * `credentials_recovery_codes`: `id` (UUIDv7 PK), `principal_id` (FK), `code_sha256` (`BYTEA` — HKDF-derived `HMAC-SHA256` bound to `principal_id`, with legacy SHA-256 verification fallback for pre-v2 codes), `consumed_at` (TIMESTAMP NULL).
+   * `auth_lockouts`: `lock_key` (`TEXT` PK — keyed by `(scope, user/principal, client_ip)`), `failures`, `window_end`, `locked_until`, `lockout_count`, `last_seen`.
 7. **`groups` & `group_members`**
    * `groups`: `id` (UUIDv7 PK), `slug` (`TEXT UNIQUE`), `display_name` (`TEXT`), `description` (`TEXT`), `created_at`.
    * `group_members`: `group_id` (FK), `principal_id` (FK), `added_at`, `PRIMARY KEY (group_id, principal_id)`.
@@ -322,6 +323,7 @@ type CodeRedeemer interface {
 
 ### 7.2 Cookie & CSRF Contract
 * **Session Cookie (`__Host-lockpin_session`):** `Secure; HttpOnly; Path=/; SameSite=Lax`. Using the `__Host-` prefix forces HTTPS, forbids `Domain` widening, and locks `Path=/`. `SameSite=Lax` guarantees SSO session cookies are sent when Proxmox or Grafana redirects the user's browser to `GET /oidc/authorize`.
+* **App-Scoped Forward Auth Cookie (`__Host-lockpin_fa_<slug>`):** Issued on the protected application's host after exchanging a single-use, 60-second `forward_auth_handoff` token (`__lockpin_fa`). Scoped strictly to that application (`auth_source = "forward_auth:<app_id>"`) so it cannot access `/api/v1/account/*`, `/api/v1/admin/*`, or `/oidc/*`. Reverse proxies should strip `Cookie: __Host-lockpin_fa_*` before forwarding upstream when the protected app does not need it.
 * **Pending Transaction Cookie (`__Host-lockpin_tx`):** `Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`. Binds the browser to the `pending_auth_transactions` row; the React UI only sees an opaque `tx_id` state identifier and queries `GET /api/v1/auth/tx` to discover which step (`password`, `passkey`, `totp`, `consent`, or `redirect`) comes next.
 * **CSRF Protection:** All mutating `/api/v1/*` requests must:
   1. Present `Sec-Fetch-Site: same-origin` (if header is supplied by browser), **and**

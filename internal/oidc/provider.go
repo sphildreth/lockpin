@@ -13,6 +13,7 @@ import (
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -145,7 +146,8 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		redirectError(w, r, redirectURI, state, "unsupported_response_type", "only response_type=code is supported")
 		return
 	}
-	if client.RequirePKCE {
+	requirePKCE := client.RequirePKCE || client.ClientType == "public"
+	if requirePKCE {
 		if codeChallenge == "" || codeChallengeMeth != "S256" {
 			redirectError(w, r, redirectURI, state, "invalid_request", "S256 PKCE code_challenge is required")
 			return
@@ -153,6 +155,15 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	} else if codeChallenge != "" && codeChallengeMeth != "S256" {
 		redirectError(w, r, redirectURI, state, "invalid_request", "only S256 code_challenge_method is supported")
 		return
+	}
+	var maxAge *int
+	if rawMaxAge := strings.TrimSpace(q.Get("max_age")); rawMaxAge != "" {
+		v, err := strconv.Atoi(rawMaxAge)
+		if err != nil || v < 0 {
+			redirectError(w, r, redirectURI, state, "invalid_request", "invalid max_age parameter")
+			return
+		}
+		maxAge = &v
 	}
 	scopes := strings.Fields(scopeRaw)
 	if len(scopes) == 0 {
@@ -164,7 +175,21 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	sessToken := readCookie(r, p.sessions.SessionCookieName)
 	sess, principal, sessErr := p.login.ValidateSession(ctx, sessToken, now)
 
-	if sessErr == nil && prompt != "login" {
+	maxAgeSatisfied := true
+	if sessErr == nil && maxAge != nil {
+		authTime := sess.LastSeenAt
+		if sess.LastPasswordAt != nil {
+			authTime = *sess.LastPasswordAt
+		}
+		if sess.LastWebAuthnAt != nil && sess.LastWebAuthnAt.After(authTime) {
+			authTime = *sess.LastWebAuthnAt
+		}
+		if now.Sub(authTime) > time.Duration(*maxAge)*time.Second {
+			maxAgeSatisfied = false
+		}
+	}
+
+	if sessErr == nil && prompt != "login" && maxAgeSatisfied {
 		check, err := p.access.CheckAccess(ctx, principal.ID, app.ID, sess.AuthSource)
 		if err != nil {
 			writeOIDCError(w, http.StatusInternalServerError, "server_error", "authorization check failed")
@@ -210,6 +235,8 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMeth,
 		Prompt:              prompt,
+		CreatedAt:           &now,
+		MaxAge:              maxAge,
 		AppDisplayName:      app.DisplayName,
 		AppIconURL:          app.Icon,
 	}, now)
@@ -268,7 +295,25 @@ func (p *Provider) HandleAuthorizeResume(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, "/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
 		return
 	}
-	_ = p.store.ConsumePendingTx(ctx, tx.ID, now)
+	authTime := sess.LastSeenAt
+	if sess.LastPasswordAt != nil {
+		authTime = *sess.LastPasswordAt
+	}
+	if sess.LastWebAuthnAt != nil && sess.LastWebAuthnAt.After(authTime) {
+		authTime = *sess.LastWebAuthnAt
+	}
+	if payload.Prompt == "login" && payload.CreatedAt != nil && authTime.Before(*payload.CreatedAt) {
+		http.Redirect(w, r, "/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
+		return
+	}
+	if payload.MaxAge != nil && now.Sub(authTime) > time.Duration(*payload.MaxAge)*time.Second {
+		http.Redirect(w, r, "/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
+		return
+	}
+	if err := p.store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
+		writeOIDCError(w, http.StatusBadRequest, "invalid_request", "authorization transaction already consumed or expired")
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: p.sessions.TxCookieName, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, Secure: p.cfg.IsHTTPS(), SameSite: http.SameSiteLaxMode,
@@ -424,11 +469,14 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 		return
 	}
 
-	// Verify PKCE S256 if required or supplied.
-	if client.RequirePKCE || grant.CodeChallenge != "" {
+	// Verify PKCE S256 if required (always required for public clients) or supplied.
+	if client.RequirePKCE || client.ClientType == "public" || grant.CodeChallenge != "" {
 		if !verifyPKCES256(grant.CodeChallenge, verifier) {
 			if grant.GrantID != "" {
-				_ = p.store.RevokeGrant(ctx, grant.GrantID, now, grant.ActorPrincipalID, clientIP)
+				if revErr := p.store.RevokeGrant(ctx, grant.GrantID, now, grant.ActorPrincipalID, clientIP); revErr != nil {
+					writeOIDCError(w, http.StatusInternalServerError, "server_error", "PKCE verification failed and grant revocation errored")
+					return
+				}
 			}
 			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 			return

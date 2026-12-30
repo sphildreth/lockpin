@@ -191,6 +191,23 @@ func TestTokensAndRecoveryCodes(t *testing.T) {
 			t.Fatalf("normalized recovery code did not match hash for %q", c)
 		}
 	}
+
+	env, err := NewEnvelope(randomMasterKey(t))
+	if err != nil {
+		t.Fatal(err)
+	}
+	hmacA := env.HashRecoveryCode("principal-a", codes[0])
+	hmacB := env.HashRecoveryCode("principal-b", codes[0])
+	if EqualHash(hmacA, hmacB) {
+		t.Fatal("expected keyed recovery code HMAC to be bound to principal ID")
+	}
+	if EqualHash(hmacA, hashes[0]) {
+		t.Fatal("expected keyed recovery code HMAC to differ from legacy SHA-256")
+	}
+	lowerNoDash := strings.ToLower(strings.ReplaceAll(codes[0], "-", ""))
+	if !EqualHash(hmacA, env.HashRecoveryCode("principal-a", " "+lowerNoDash+" ")) {
+		t.Fatal("expected normalized keyed recovery code HMAC to match")
+	}
 }
 
 func TestGenerateSigningKeysAndEnvelopeRoundtrip(t *testing.T) {

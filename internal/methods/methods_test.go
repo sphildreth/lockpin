@@ -128,3 +128,85 @@ func TestWebAuthnStrictOriginConfig(t *testing.T) {
 		t.Fatalf("expected preferred user verification for broad passkey manager compatibility, got %q", creation.Response.AuthenticatorSelection.UserVerification)
 	}
 }
+
+func TestTOTPReplayPrevention(t *testing.T) {
+	s, p := newTestStore(t)
+	mk := make([]byte, crypto.MasterKeySize)
+	env, err := crypto.NewEnvelope(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(s, env, "LockPin")
+	enroll, err := svc.BeginEnrollment(p.Username)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	code, err := totp.GenerateCode(enroll.Secret, now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := svc.ConfirmEnrollment(context.Background(), p.ID, enroll.Secret, code, p.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	// First verification succeeds.
+	ok, err := svc.VerifyCode(context.Background(), p.ID, code)
+	if err != nil || !ok {
+		t.Fatalf("expected first TOTP verification to succeed, got ok=%v err=%v", ok, err)
+	}
+	// Immediate replay of the exact same code within the same 30s step MUST fail.
+	ok2, err := svc.VerifyCode(context.Background(), p.ID, code)
+	if err != nil {
+		t.Fatalf("unexpected error on TOTP replay: %v", err)
+	}
+	if ok2 {
+		t.Fatal("expected replayed TOTP code within the same step to be rejected")
+	}
+	// Replay MUST also fail on a freshly constructed TOTPService instance (DB-backed).
+	svc2 := NewTOTPService(s, env, "LockPin")
+	ok3, err := svc2.VerifyCode(context.Background(), p.ID, code)
+	if err != nil {
+		t.Fatalf("unexpected error on cross-instance TOTP replay: %v", err)
+	}
+	if ok3 {
+		t.Fatal("expected replayed TOTP code on fresh service instance to be rejected")
+	}
+}
+
+func TestRecoveryCodeKeyedHMACAndLegacyFallback(t *testing.T) {
+	ctx := context.Background()
+	s, p := newTestStore(t)
+	mk := make([]byte, crypto.MasterKeySize)
+	mk[0] = 0x42
+	env, err := crypto.NewEnvelope(mk)
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc := NewTOTPService(s, env, "LockPin")
+
+	// New codes are stored with keyed HMAC and redeem once.
+	plain, err := svc.RegenerateRecoveryCodes(ctx, p.ID, p.ID, "127.0.0.1")
+	if err != nil || len(plain) == 0 {
+		t.Fatalf("RegenerateRecoveryCodes failed: %v", err)
+	}
+	if err := svc.VerifyAndConsumeRecoveryCode(ctx, p.ID, plain[0], time.Now().UTC(), "127.0.0.1"); err != nil {
+		t.Fatalf("expected keyed recovery code to redeem: %v", err)
+	}
+	if err := svc.VerifyAndConsumeRecoveryCode(ctx, p.ID, plain[0], time.Now().UTC(), "127.0.0.1"); !errors.Is(err, storage.ErrRecoveryCodeConsumed) {
+		t.Fatalf("expected ErrRecoveryCodeConsumed on reused recovery code, got %v", err)
+	}
+
+	// Legacy unsalted SHA-256 recovery code must still redeem via fallback.
+	legacyCodes, legacyHashes, err := crypto.GenerateRecoveryCodes(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.ReplaceRecoveryCodes(ctx, p.ID, []storage.RecoveryCode{{
+		ID: crypto.NewUUIDv7(), PrincipalID: p.ID, CodeSHA256: legacyHashes[0],
+	}}, p.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	if err := svc.VerifyAndConsumeRecoveryCode(ctx, p.ID, legacyCodes[0], time.Now().UTC(), "127.0.0.1"); err != nil {
+		t.Fatalf("expected legacy SHA-256 recovery code fallback to succeed: %v", err)
+	}
+}

@@ -86,16 +86,15 @@ Release tags (`vX.Y.Z`, or `vX.Y.Z-rc.N` for pre-releases) drive
      `/oidc/*`, `/.well-known/*`, `/auth/forward`, and static asset paths must
      return native HTTP `4xx`/`5xx` responses.
 
-## Local build prerequisites (`decentdb-go` replace)
+## Local build prerequisites (`libdecentdb.so`)
 
-`go.mod` currently uses a local `replace` directive pointing at
-`../decentdb/bindings/go/decentdb-go` (and the default dual-engine build
-requires `libdecentdb.so`). On a fresh clone, either:
-
-- Check out `sphildreth/decentdb` as a sibling directory (`../decentdb`) with
-  `libdecentdb.so` available, **or**
-- Build and test the pure-Go PostgreSQL-only variant with `-tags nodecentdb`
-  (`CGO_ENABLED=0`) / `make build-postgres-only`.
+`github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3` is pinned to a tagged
+module version in `go.mod`/`go.sum` (no sibling Go checkout required). The
+default dual-engine build still links `libdecentdb.so` via CGO; if
+`libdecentdb.so` is not installed in `/usr/local/lib`, pass
+`DECENTDB_LIB_DIR=/path/to/dir` (or `CGO_LDFLAGS`) for dual-engine builds, or
+build and test the pure-Go PostgreSQL-only variant with `-tags nodecentdb`
+(`CGO_ENABLED=0`) / `make build-postgres-only`.
 
 ## Common commands
 

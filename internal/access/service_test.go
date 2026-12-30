@@ -155,6 +155,7 @@ func TestValidateApplicationSettings(t *testing.T) {
 		{"bad client type", func(_ *storage.Application, c *storage.OIDCClient) { c.ClientType = "confidental" }},
 		{"bad signing alg", func(_ *storage.Application, c *storage.OIDCClient) { c.SigningAlg = "HS256" }},
 		{"bad grant type", func(_ *storage.Application, c *storage.OIDCClient) { c.GrantTypes = []string{"implicit"} }},
+		{"public without pkce", func(_ *storage.Application, c *storage.OIDCClient) { c.ClientType = "public"; c.RequirePKCE = false }},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

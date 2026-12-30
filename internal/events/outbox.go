@@ -7,7 +7,9 @@ import (
 	"encoding/json"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/smtp"
+	"strconv"
 	"strings"
 	"time"
 
@@ -84,12 +86,41 @@ func (d *SMTPDispatcher) Dispatch(_ context.Context, msg storage.OutboxMessage) 
 	}
 	raw := fmt.Sprintf("From: %s\r\nTo: %s\r\nSubject: %s\r\nContent-Type: text/plain; charset=utf-8\r\n\r\n%s",
 		d.cfg.From, to, subject, body)
-	addr := fmt.Sprintf("%s:%d", d.cfg.Host, d.cfg.Port)
-	var auth smtp.Auth
-	if d.cfg.Username != "" {
-		auth = smtp.PlainAuth("", d.cfg.Username, d.password, d.cfg.Host)
+	addr := net.JoinHostPort(d.cfg.Host, strconv.Itoa(d.cfg.Port))
+	conn, err := net.DialTimeout("tcp", addr, 15*time.Second)
+	if err != nil {
+		return fmt.Errorf("smtp dial failed: %w", err)
 	}
-	return smtp.SendMail(addr, auth, d.cfg.From, []string{to}, []byte(raw))
+	_ = conn.SetDeadline(time.Now().Add(15 * time.Second))
+	c, err := smtp.NewClient(conn, d.cfg.Host)
+	if err != nil {
+		_ = conn.Close()
+		return fmt.Errorf("smtp client init failed: %w", err)
+	}
+	defer func() { _ = c.Close() }()
+	if d.cfg.Username != "" {
+		if err := c.Auth(smtp.PlainAuth("", d.cfg.Username, d.password, d.cfg.Host)); err != nil {
+			return fmt.Errorf("smtp auth failed: %w", err)
+		}
+	}
+	if err := c.Mail(d.cfg.From); err != nil {
+		return err
+	}
+	if err := c.Rcpt(to); err != nil {
+		return err
+	}
+	wc, err := c.Data()
+	if err != nil {
+		return err
+	}
+	if _, err := wc.Write([]byte(raw)); err != nil {
+		_ = wc.Close()
+		return err
+	}
+	if err := wc.Close(); err != nil {
+		return err
+	}
+	return c.Quit()
 }
 
 // TopicRouterDispatcher routes email.* topics to SMTPDispatcher and alert.* topics

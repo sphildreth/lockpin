@@ -119,9 +119,10 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
-	lockKey := "user:" + storage.NormalizeUsername(req.Username)
+	ip := ClientIP(r, s.cfg)
+	lockKey := "user:" + storage.NormalizeUsername(req.Username) + ":ip:" + ip
 	if s.lockouts != nil && req.Username != "" {
-		if locked, retryAfter := s.lockouts.Check(lockKey, now); locked {
+		if locked, retryAfter := s.lockouts.Check(r.Context(), lockKey, now); locked {
 			writeRateLimited(w, retryAfter, "too many failed sign-in attempts; try again later")
 			return
 		}
@@ -131,12 +132,12 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to initialize login")
 		return
 	}
-	res, err := s.login.AuthenticatePassword(r.Context(), rawTx, req.Username, req.Password, ClientIP(r, s.cfg), r.UserAgent(), now)
+	res, err := s.login.AuthenticatePassword(r.Context(), rawTx, req.Username, req.Password, ip, r.UserAgent(), now)
 	if err != nil {
 		switch {
 		case errors.Is(err, login.ErrInvalidCredentials):
 			if s.lockouts != nil && req.Username != "" {
-				if lockedNow, retryAfter := s.lockouts.RecordFailure(lockKey, now); lockedNow {
+				if lockedNow, retryAfter := s.lockouts.RecordFailure(r.Context(), lockKey, now); lockedNow {
 					subjectID := ""
 					if p, pErr := s.dir.GetPrincipalByUsername(r.Context(), req.Username); pErr == nil {
 						subjectID = p.ID
@@ -157,7 +158,7 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.lockouts != nil && req.Username != "" {
-		s.lockouts.Reset(lockKey)
+		s.lockouts.Reset(r.Context(), lockKey)
 	}
 	if res.SessionTokenRaw != "" {
 		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
@@ -177,25 +178,26 @@ func (s *Server) handleAuthTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
 	rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS()))
 	var mfaKey, mfaSubject string
 	if rawTx != "" {
 		if tx, tErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now); tErr == nil && tx.AuthenticatedPrincipalID != "" {
 			mfaSubject = tx.AuthenticatedPrincipalID
-			mfaKey = "mfa:" + mfaSubject
+			mfaKey = "mfa:" + mfaSubject + ":ip:" + ip
 		}
 	}
 	if s.lockouts != nil && mfaKey != "" {
-		if locked, retryAfter := s.lockouts.Check(mfaKey, now); locked {
+		if locked, retryAfter := s.lockouts.Check(r.Context(), mfaKey, now); locked {
 			writeRateLimited(w, retryAfter, "too many failed verification attempts; try again later")
 			return
 		}
 	}
-	res, err := s.login.VerifyTOTP(r.Context(), rawTx, req.Code, ClientIP(r, s.cfg), r.UserAgent(), now)
+	res, err := s.login.VerifyTOTP(r.Context(), rawTx, req.Code, ip, r.UserAgent(), now)
 	if err != nil {
 		if errors.Is(err, methods.ErrInvalidTOTPCode) {
 			if s.lockouts != nil && mfaKey != "" {
-				if lockedNow, retryAfter := s.lockouts.RecordFailure(mfaKey, now); lockedNow {
+				if lockedNow, retryAfter := s.lockouts.RecordFailure(r.Context(), mfaKey, now); lockedNow {
 					s.recordLockoutAudit(r, now, mfaSubject, "totp", retryAfter)
 					writeRateLimited(w, retryAfter, "too many failed verification attempts; try again later")
 					return
@@ -208,7 +210,7 @@ func (s *Server) handleAuthTOTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.lockouts != nil && mfaKey != "" {
-		s.lockouts.Reset(mfaKey)
+		s.lockouts.Reset(r.Context(), mfaKey)
 	}
 	if res.SessionTokenRaw != "" {
 		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
@@ -228,24 +230,25 @@ func (s *Server) handleAuthRecovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
 	rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS()))
 	var mfaKey, mfaSubject string
 	if rawTx != "" {
 		if tx, tErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now); tErr == nil && tx.AuthenticatedPrincipalID != "" {
 			mfaSubject = tx.AuthenticatedPrincipalID
-			mfaKey = "mfa:" + mfaSubject
+			mfaKey = "mfa:" + mfaSubject + ":ip:" + ip
 		}
 	}
 	if s.lockouts != nil && mfaKey != "" {
-		if locked, retryAfter := s.lockouts.Check(mfaKey, now); locked {
+		if locked, retryAfter := s.lockouts.Check(r.Context(), mfaKey, now); locked {
 			writeRateLimited(w, retryAfter, "too many failed recovery attempts; try again later")
 			return
 		}
 	}
-	res, err := s.login.VerifyRecoveryCode(r.Context(), rawTx, req.Code, ClientIP(r, s.cfg), r.UserAgent(), now)
+	res, err := s.login.VerifyRecoveryCode(r.Context(), rawTx, req.Code, ip, r.UserAgent(), now)
 	if err != nil {
 		if s.lockouts != nil && mfaKey != "" {
-			if lockedNow, retryAfter := s.lockouts.RecordFailure(mfaKey, now); lockedNow {
+			if lockedNow, retryAfter := s.lockouts.RecordFailure(r.Context(), mfaKey, now); lockedNow {
 				s.recordLockoutAudit(r, now, mfaSubject, "recovery", retryAfter)
 				writeRateLimited(w, retryAfter, "too many failed recovery attempts; try again later")
 				return
@@ -255,7 +258,7 @@ func (s *Server) handleAuthRecovery(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.lockouts != nil && mfaKey != "" {
-		s.lockouts.Reset(mfaKey)
+		s.lockouts.Reset(r.Context(), mfaKey)
 	}
 	if res.SessionTokenRaw != "" {
 		SetSessionCookie(w, s.cfg.IsHTTPS(), res.SessionTokenRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))

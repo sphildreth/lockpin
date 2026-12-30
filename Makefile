@@ -1,3 +1,6 @@
+DECENTDB_LIB_DIR ?= $(if $(wildcard ../decentdb/target/release/libdecentdb.so),$(abspath ../decentdb/target/release))
+DECENTDB_CGO_ENV := $(if $(DECENTDB_LIB_DIR),$(if $(strip $(CGO_LDFLAGS)),,CGO_LDFLAGS="-L$(DECENTDB_LIB_DIR) -Wl,-rpath,$(DECENTDB_LIB_DIR)") LD_LIBRARY_PATH="$(DECENTDB_LIB_DIR)$(if $(LD_LIBRARY_PATH),:$(LD_LIBRARY_PATH),)")
+
 .PHONY: ui-build build build-postgres-only notices verify-foss test vet prechecks prechecks-quick clean
 
 ui-build:
@@ -9,13 +12,13 @@ notices:
 verify-foss: notices
 
 build: ui-build
-	go build -o bin/lockpin ./cmd/lockpin
+	$(DECENTDB_CGO_ENV) go build -o bin/lockpin ./cmd/lockpin
 
 build-postgres-only: ui-build
 	CGO_ENABLED=0 go build -tags nodecentdb -o bin/lockpin-postgres ./cmd/lockpin
 
 test:
-	go test -race ./...
+	$(DECENTDB_CGO_ENV) go test -race ./...
 
 vet:
 	go vet ./...

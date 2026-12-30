@@ -16,7 +16,7 @@ func EvaluatePrincipalAccess(p Principal, app Application, authSource string, gr
 	if !containsString(app.AllowedPrincipalKinds, p.Kind) {
 		return AccessCheckResult{Allowed: false, Reason: "principal_kind_denied"}
 	}
-	if authSource != "" && !containsString(app.AllowedAuthSources, authSource) {
+	if authSource == "" || !containsString(app.AllowedAuthSources, authSource) {
 		return AccessCheckResult{Allowed: false, Reason: "auth_source_denied"}
 	}
 

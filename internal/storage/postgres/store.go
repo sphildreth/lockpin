@@ -23,6 +23,17 @@ import (
 //go:embed migrations/001_initial.sql
 var migration001SQL string
 
+//go:embed migrations/002_hardening.sql
+var migration002SQL string
+
+var migrations = []struct {
+	version int
+	sql     string
+}{
+	{version: 1, sql: migration001SQL},
+	{version: 2, sql: migration002SQL},
+}
+
 // Store implements storage.Provider backed by PostgreSQL.
 type Store struct {
 	db *sql.DB
@@ -90,25 +101,41 @@ func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	ver, err := s.SchemaVersion(ctx)
-	if err != nil {
-		return err
-	}
-	if ver >= storage.LatestSchemaVersion {
-		return nil
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, migration001SQL); err != nil {
-		return fmt.Errorf("apply postgres migration 001: %w", err)
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('lockpin_migrate'))`); err != nil {
+		return fmt.Errorf("acquire migrate lock: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
-		storage.LatestSchemaVersion, time.Now().UTC().Truncate(time.Microsecond)); err != nil {
-		return fmt.Errorf("record migration 001: %w", err)
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations')`).Scan(&exists); err != nil {
+		return err
+	}
+	var ver int
+	if exists {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&ver); err != nil {
+			return err
+		}
+		if ver >= storage.LatestSchemaVersion {
+			return tx.Commit()
+		}
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, m := range migrations {
+		if m.version <= ver {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("apply postgres migration %03d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
+			m.version, now); err != nil {
+			return fmt.Errorf("record migration %03d: %w", m.version, err)
+		}
 	}
 	return tx.Commit()
 }
@@ -524,7 +551,7 @@ func (s *Store) SetTOTPCredential(ctx context.Context, cred storage.TOTPCredenti
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_totp (principal_id, secret_ciphertext, digits, period, verified_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (principal_id) DO UPDATE SET secret_ciphertext=EXCLUDED.secret_ciphertext, digits=EXCLUDED.digits, period=EXCLUDED.period, verified_at=EXCLUDED.verified_at`,
+	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_totp (principal_id, secret_ciphertext, digits, period, verified_at, last_used_step) VALUES ($1,$2,$3,$4,$5,0) ON CONFLICT (principal_id) DO UPDATE SET secret_ciphertext=EXCLUDED.secret_ciphertext, digits=EXCLUDED.digits, period=EXCLUDED.period, verified_at=EXCLUDED.verified_at, last_used_step=0`,
 		cred.PrincipalID, cred.SecretCiphertext, cred.Digits, cred.Period, nullTime(cred.VerifiedAt)); err != nil {
 		return err
 	}
@@ -547,6 +574,18 @@ func (s *Store) GetTOTPCredential(ctx context.Context, principalID string) (stor
 	}
 	c.VerifiedAt = fromNullTime(vt)
 	return c, err
+}
+
+func (s *Store) RecordTOTPStepIfNewer(ctx context.Context, principalID string, step int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE credentials_totp SET last_used_step=$1 WHERE principal_id=$2 AND last_used_step < $1`, step, principalID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Store) DeleteTOTPCredential(ctx context.Context, principalID, actorID, clientIP string) error {
@@ -1233,8 +1272,19 @@ func (s *Store) UpdatePendingTx(ctx context.Context, t storage.PendingAuthTransa
 }
 
 func (s *Store) ConsumePendingTx(ctx context.Context, id string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET consumed_at=$1 WHERE id=$2 AND consumed_at IS NULL`, now.UTC().Truncate(time.Microsecond), id)
-	return err
+	ts := now.UTC().Truncate(time.Microsecond)
+	res, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET consumed_at=$1 WHERE id=$2 AND consumed_at IS NULL AND expires_at > $1`, ts, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
 }
 
 // --- OIDC Auth Codes & Refresh Token Families ---
@@ -1716,6 +1766,9 @@ func (s *Store) ConsumeInvitation(ctx context.Context, params storage.ConsumeInv
 	}
 	for _, gid := range inv.PresetGroups {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO group_members (group_id, principal_id, added_at) VALUES ($1,$2,$3) ON CONFLICT (group_id, principal_id) DO NOTHING`, gid, p.ID, now); err != nil {
+			if isForeignKeyViolation(err) {
+				return storage.ConsumeInvitationResult{}, fmt.Errorf("%w: preset group %s", storage.ErrNotFound, gid)
+			}
 			return storage.ConsumeInvitationResult{}, err
 		}
 	}
@@ -1960,9 +2013,113 @@ func scanApplication(row rowScanner) (storage.Application, error) {
 	return a, err
 }
 
+// --- Auth Lockouts ---
+
+func (s *Store) CheckAuthLockout(ctx context.Context, lockKey string, now time.Time) (bool, time.Duration, error) {
+	if lockKey == "" {
+		return false, 0, nil
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	var lockedUntil sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT locked_until FROM auth_lockouts WHERE lock_key=$1`, lockKey).Scan(&lockedUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if lockedUntil.Valid && now.Before(lockedUntil.Time) {
+		retry := lockedUntil.Time.Sub(now)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return true, retry, nil
+	}
+	return false, 0, nil
+}
+
+func (s *Store) RecordAuthFailure(ctx context.Context, params storage.AuthFailureParams) (bool, time.Duration, error) {
+	if params.Threshold <= 0 || params.LockKey == "" {
+		return false, 0, nil
+	}
+	now := params.Now.UTC().Truncate(time.Microsecond)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Ensure a row exists so FOR UPDATE serializes concurrent updates for this key.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_lockouts (lock_key, failures, window_end, locked_until, lockout_count, last_seen) VALUES ($1, 0, $2, NULL, 0, $3) ON CONFLICT (lock_key) DO NOTHING`,
+		params.LockKey, now.Add(params.Window), now); err != nil {
+		return false, 0, err
+	}
+
+	var failures, lockoutCount int64
+	var windowEnd time.Time
+	var lockedUntil sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT failures, window_end, locked_until, lockout_count FROM auth_lockouts WHERE lock_key=$1 FOR UPDATE`,
+		params.LockKey).Scan(&failures, &windowEnd, &lockedUntil, &lockoutCount); err != nil {
+		return false, 0, err
+	}
+
+	if now.After(windowEnd) && (!lockedUntil.Valid || now.After(lockedUntil.Time)) {
+		failures = 0
+		windowEnd = now.Add(params.Window)
+	}
+	failures++
+	lockedNow := false
+	var retryAfter time.Duration
+	newLockedUntil := lockedUntil
+	if int(failures) >= params.Threshold {
+		lockoutCount++
+		failures = 0
+		dur := params.BaseDuration
+		for i := int64(1); i < lockoutCount && dur < params.MaxDuration; i++ {
+			dur *= 2
+		}
+		if dur > params.MaxDuration {
+			dur = params.MaxDuration
+		}
+		if dur < time.Second {
+			dur = time.Second
+		}
+		lu := now.Add(dur)
+		newLockedUntil = sql.NullTime{Time: lu, Valid: true}
+		windowEnd = now.Add(params.Window + dur)
+		lockedNow = true
+		retryAfter = dur
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE auth_lockouts SET failures=$1, window_end=$2, locked_until=$3, lockout_count=$4, last_seen=$5 WHERE lock_key=$6`,
+		failures, windowEnd, newLockedUntil, lockoutCount, now, params.LockKey); err != nil {
+		return false, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, 0, err
+	}
+	return lockedNow, retryAfter, nil
+}
+
+func (s *Store) ResetAuthLockout(ctx context.Context, lockKey string) error {
+	if lockKey == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_lockouts WHERE lock_key=$1`, lockKey)
+	return err
+}
+
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return true
+	}
+	return false
+}
+
+func isForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 		return true
 	}
 	return false

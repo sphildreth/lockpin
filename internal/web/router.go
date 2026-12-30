@@ -68,6 +68,7 @@ type ServerDeps struct {
 	TOTP      *methods.TOTPService
 	WebAuthn  *methods.WebAuthnService
 	OIDC      OIDCAdapter
+	Envelope  *crypto.Envelope
 	Alerts    *events.AlertEnqueuer
 	Telegram  *events.TelegramDispatcher
 	Logger    *slog.Logger
@@ -75,8 +76,15 @@ type ServerDeps struct {
 
 // NewServer constructs a configured LockPin HTTP Server.
 func NewServer(deps ServerDeps) *Server {
-	csrfKey := make([]byte, 32)
-	_, _ = rand.Read(csrfKey)
+	var csrfKey []byte
+	if deps.Envelope != nil {
+		csrfKey = deps.Envelope.CSRFKey()
+	} else {
+		csrfKey = make([]byte, 32)
+		if _, err := rand.Read(csrfKey); err != nil {
+			panic("lockpin: crypto/rand failed for CSRF key: " + err.Error())
+		}
+	}
 	distSub, _ := fs.Sub(spaFS, "dist")
 	logger := deps.Logger
 	if logger == nil {
@@ -98,7 +106,7 @@ func NewServer(deps ServerDeps) *Server {
 		csrfKey:   csrfKey,
 		distFS:    distSub,
 		startedAt: time.Now().UTC(),
-		lockouts:  newAccountLockoutTracker(deps.Config.Security.RateLimit),
+		lockouts:  newAccountLockoutTracker(deps.Config.Security.RateLimit, deps.Store),
 	}
 }
 

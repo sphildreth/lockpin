@@ -147,7 +147,11 @@ func ValidateApplicationSettings(app storage.Application, client *storage.OIDCCl
 	}
 	if client != nil {
 		switch client.ClientType {
-		case "confidential", "public":
+		case "confidential":
+		case "public":
+			if !client.RequirePKCE {
+				return errors.New("public OIDC clients must require PKCE")
+			}
 		default:
 			return fmt.Errorf("invalid client_type %q (must be confidential or public)", client.ClientType)
 		}
@@ -323,6 +327,9 @@ func (s *Service) CreateApplication(ctx context.Context, in CreateAppInput) (Cre
 	if err := ValidateIconURL(app.Icon); err != nil {
 		return CreateAppResult{}, err
 	}
+	if err := ValidateLaunchURL(app.LaunchURL); err != nil {
+		return CreateAppResult{}, err
+	}
 
 	var client *storage.OIDCClient
 	var rawSecret string
@@ -450,6 +457,9 @@ func (s *Service) UpdateApplication(ctx context.Context, app storage.Application
 	if err := ValidateIconURL(app.Icon); err != nil {
 		return err
 	}
+	if err := ValidateLaunchURL(app.LaunchURL); err != nil {
+		return err
+	}
 	if app.AssurancePolicy == "" {
 		app.AssurancePolicy = storage.AssuranceStandard
 	}
@@ -523,4 +533,25 @@ func (s *Service) ListPortalApplications(ctx context.Context, principalID, authS
 		}
 	}
 	return out, nil
+}
+
+// ValidateLaunchURL restricts application launch_url values to empty, root-relative,
+// or http(s) URLs with a host (preventing unsafe schemes such as javascript:).
+func ValidateLaunchURL(raw string) error {
+	trimmed := strings.TrimSpace(raw)
+	if trimmed == "" {
+		return nil
+	}
+	if strings.HasPrefix(trimmed, "/") && !strings.HasPrefix(trimmed, "//") {
+		return nil
+	}
+	u, err := url.Parse(trimmed)
+	if err != nil || u.Host == "" {
+		return errors.New("launch_url must be a root-relative path or http(s) URL")
+	}
+	scheme := strings.ToLower(u.Scheme)
+	if scheme != "https" && scheme != "http" {
+		return errors.New("launch_url scheme must be http or https")
+	}
+	return nil
 }

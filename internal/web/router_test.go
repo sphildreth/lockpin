@@ -1087,28 +1087,40 @@ func TestBruteForceRateLimitingAndAccountLockout(t *testing.T) {
 		t.Fatalf("enroll failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// Default account_lockout_threshold is 5 across DIFFERENT client IPs.
+	// Default account_lockout_threshold is 5 per (user, IP).
 	for i := 1; i <= 4; i++ {
 		fw := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
 			"username": "alice", "password": "wrong password",
-		}, "203.0.113."+strconv.Itoa(i))
+		}, "203.0.113.10")
 		if fw.Code != http.StatusUnauthorized {
 			t.Fatalf("attempt %d: expected 401, got %d %s", i, fw.Code, fw.Body.String())
 		}
 	}
-	// 5th failure triggers account lockout -> 429 with Retry-After.
+	// 5th failure from the same IP triggers lockout -> 429 with Retry-After.
 	lockW := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
 		"username": "alice", "password": "wrong password",
-	}, "203.0.113.5")
+	}, "203.0.113.10")
 	if lockW.Code != http.StatusTooManyRequests || lockW.Header().Get("Retry-After") == "" {
 		t.Fatalf("expected 429 + Retry-After on lockout, got %d retry=%q %s", lockW.Code, lockW.Header().Get("Retry-After"), lockW.Body.String())
 	}
-	// Even with the CORRECT password from yet another IP, alice remains locked out.
+	// Even with the CORRECT password from the locked IP, alice remains locked out.
 	stillLocked := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
 		"username": "alice", "password": "alice secret password",
-	}, "203.0.113.6")
+	}, "203.0.113.10")
 	if stillLocked.Code != http.StatusTooManyRequests {
-		t.Fatalf("expected locked account to stay 429 from new IP, got %d", stillLocked.Code)
+		t.Fatalf("expected locked (user, IP) to stay 429, got %d", stillLocked.Code)
+	}
+	// A fresh tracker sharing the same store observes the persisted lockout.
+	restartedTracker := newAccountLockoutTracker(config.RateLimitConfig{}, store)
+	if locked, _ := restartedTracker.Check(context.Background(), "user:alice:ip:203.0.113.10", time.Now().UTC()); !locked {
+		t.Fatal("expected lockout state to persist across tracker restarts")
+	}
+	// A legitimate sign-in from a DIFFERENT IP is NOT blocked (prevents targeted DoS).
+	otherIP := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
+		"username": "alice", "password": "alice secret password",
+	}, "198.51.100.99")
+	if otherIP.Code != http.StatusOK {
+		t.Fatalf("expected legitimate sign-in from different IP to succeed, got %d %s", otherIP.Code, otherIP.Body.String())
 	}
 
 	// Verify per-IP credential rate limit (default 10/min) triggers 429 + Retry-After.
@@ -1294,11 +1306,11 @@ func TestTelegramAlertsAndTestEndpoint(t *testing.T) {
 		t.Fatalf("expected 403 for non-admin test alert, got %d", w.Code)
 	}
 
-	// Trigger account lockout for bob -> enqueues alert.security outbox message.
+	// Trigger (user, IP) lockout for bob -> enqueues alert.security outbox message.
 	for i := 1; i <= 5; i++ {
 		_ = doReq(h, http.MethodPost, "/api/v1/auth/password", map[string]string{
 			"username": "bob", "password": "wrong password",
-		}, "203.0.113."+strconv.Itoa(i))
+		}, "203.0.113.10")
 	}
 	msgs, err := s.ClaimOutboxMessages(ctx, 20, time.Now().UTC().Add(time.Second), time.Now().UTC().Add(time.Minute))
 	if err != nil {
@@ -1507,15 +1519,25 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	if wBeg.Code != http.StatusOK {
 		t.Fatalf("expected totp/begin 200 for fresh session, got %d %s", wBeg.Code, wBeg.Body.String())
 	}
+	var begTxCookie *http.Cookie
+	for _, c := range wBeg.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_tx") {
+			begTxCookie = c
+		}
+	}
 	var begResp struct{ Secret string }
 	_ = json.Unmarshal(wBeg.Body.Bytes(), &begResp)
 	code, err := totpCodeForNow(begResp.Secret)
 	if err != nil {
 		t.Fatal(err)
 	}
+	confirmCookies := []*http.Cookie{adminCookie}
+	if begTxCookie != nil {
+		confirmCookies = append(confirmCookies, begTxCookie)
+	}
 	wConf := doReq(http.MethodPost, "/api/v1/account/totp/confirm", map[string]string{
 		"secret": begResp.Secret, "code": code,
-	}, adminCookie)
+	}, confirmCookies...)
 	if wConf.Code != http.StatusOK {
 		t.Fatalf("expected totp/confirm 200, got %d %s", wConf.Code, wConf.Body.String())
 	}
@@ -1562,8 +1584,8 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 		t.Fatalf("expected 403 admin_mfa_step_up_required on stale group creation, got %d %s", wGrpStale.Code, wGrpStale.Body.String())
 	}
 
-	// Re-auth with password + TOTP refreshes LastMFAAt and restores sensitive actions.
-	reauthCode, err := totpCodeForNow(begResp.Secret)
+	// Re-auth with password + TOTP (step -1) refreshes LastMFAAt and restores sensitive actions.
+	reauthCode, err := totp.GenerateCode(begResp.Secret, time.Now().UTC().Add(-30*time.Second))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1607,8 +1629,8 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	if wUpPwdOnly.Code != http.StatusUnauthorized || !strings.Contains(wUpPwdOnly.Body.String(), "totp_required") {
 		t.Fatalf("expected 401 totp_required for password-only reauth when TOTP enrolled, got %d %s", wUpPwdOnly.Code, wUpPwdOnly.Body.String())
 	}
-	// Providing TOTP code upgrades the hwk session to MFA.
-	upCode, err := totpCodeForNow(begResp.Secret)
+	// Providing TOTP code (step 0, advancing past step -1) upgrades the hwk session to MFA.
+	upCode, err := totp.GenerateCode(begResp.Secret, time.Now().UTC())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -1651,7 +1673,7 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 		t.Fatal("expected tx cookie from /auth/forward")
 	}
 
-	// Complete login on auth host -> RedirectTo must carry single-use __lockpin_fa handoff token.
+	// Complete login on auth host -> password step stops at MFA (C1 regression check!).
 	loginFA := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
 		"username": "alice", "password": "alice secret password",
 	}, faTxCookie)
@@ -1663,19 +1685,29 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 		RedirectTo string `json:"redirect_to"`
 	}
 	_ = json.Unmarshal(loginFA.Body.Bytes(), &faState)
-	if faState.Step == login.StepMFA {
-		tc, _ := totpCodeForNow(begResp.Secret)
-		totpFA := doReq(http.MethodPost, "/api/v1/auth/totp", map[string]string{"code": tc}, faTxCookie)
-		if totpFA.Code != http.StatusOK {
-			t.Fatalf("forward auth totp step failed: %d %s", totpFA.Code, totpFA.Body.String())
-		}
-		_ = json.Unmarshal(totpFA.Body.Bytes(), &faState)
+	if faState.Step != login.StepMFA {
+		t.Fatalf("expected MFA step before handoff, got %+v", faState)
 	}
+	// C1 attack: passing the pre-MFA login tx cookie as __lockpin_fa MUST fail closed (401).
+	c1Req := httptest.NewRequest(http.MethodGet, "/auth/forward?app=dash&__lockpin_fa="+faTxCookie.Value, nil)
+	c1Req.Header.Set("Accept", "text/html")
+	c1W := httptest.NewRecorder()
+	h.ServeHTTP(c1W, c1Req)
+	if c1W.Code != http.StatusUnauthorized {
+		t.Fatalf("C1 MFA bypass regression: expected 401 when passing pre-MFA tx as __lockpin_fa, got %d %s", c1W.Code, c1W.Body.String())
+	}
+	// Complete MFA with next-step TOTP code (avoiding M1 same-step replay).
+	tc, _ := totp.GenerateCode(begResp.Secret, time.Now().UTC().Add(30*time.Second))
+	totpFA := doReq(http.MethodPost, "/api/v1/auth/totp", map[string]string{"code": tc}, faTxCookie)
+	if totpFA.Code != http.StatusOK {
+		t.Fatalf("forward auth totp step failed: %d %s", totpFA.Code, totpFA.Body.String())
+	}
+	_ = json.Unmarshal(totpFA.Body.Bytes(), &faState)
 	if faState.Step != login.StepComplete || !strings.Contains(faState.RedirectTo, "__lockpin_fa=") {
 		t.Fatalf("expected cross-host __lockpin_fa handoff redirect, got %+v", faState)
 	}
 
-	// Exchange handoff token on app host -> sets host-only session cookie & redirects cleanly without token.
+	// Exchange handoff token on app host -> sets app-scoped cookie & redirects cleanly without token.
 	exchReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=dash", nil)
 	exchReq.Header.Set("Accept", "text/html")
 	exchReq.URL.RawQuery = "app=dash&__lockpin_fa=" + strings.SplitN(faState.RedirectTo, "__lockpin_fa=", 2)[1]
@@ -1686,12 +1718,17 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	}
 	var appHostSess *http.Cookie
 	for _, c := range exchW.Result().Cookies() {
-		if strings.Contains(c.Name, "lockpin_session") {
+		if strings.Contains(c.Name, "lockpin_fa_dash") {
 			appHostSess = c
 		}
 	}
 	if appHostSess == nil {
-		t.Fatal("expected host-only session cookie minted on app host")
+		t.Fatal("expected app-scoped lockpin_fa_dash cookie minted on app host")
+	}
+	// H2 regression: app-scoped Forward Auth cookie MUST NOT work as an IdP session cookie.
+	faAsIdP := &http.Cookie{Name: SessionCookieName(true), Value: appHostSess.Value}
+	if wAcct := doReq(http.MethodGet, "/api/v1/account/overview", nil, faAsIdP); wAcct.Code != http.StatusUnauthorized {
+		t.Fatalf("H2 regression: expected app-scoped forward-auth cookie rejected on /api/v1/account/overview, got %d", wAcct.Code)
 	}
 	// Replay of handoff token must fail closed (401).
 	replayW := httptest.NewRecorder()

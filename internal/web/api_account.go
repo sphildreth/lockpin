@@ -15,6 +15,7 @@ import (
 
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/events"
+	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
 
@@ -348,10 +349,10 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	pwLockKey := "pwchange:" + p.ID
+	pwLockKey := "pwchange:" + p.ID + ":ip:" + ClientIP(r, s.cfg)
 	if _, err := s.store.GetPasswordCredential(ctx, p.ID); err == nil {
 		if s.lockouts != nil {
-			if locked, retryAfter := s.lockouts.Check(pwLockKey, now); locked {
+			if locked, retryAfter := s.lockouts.Check(ctx, pwLockKey, now); locked {
 				writeRateLimited(w, retryAfter, "too many failed password verification attempts; try again later")
 				return
 			}
@@ -363,7 +364,7 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 		ok, err := s.passwords.Verify(ctx, p.ID, req.CurrentPassword)
 		if err != nil || !ok {
 			if s.lockouts != nil {
-				if lockedNow, retryAfter := s.lockouts.RecordFailure(pwLockKey, now); lockedNow {
+				if lockedNow, retryAfter := s.lockouts.RecordFailure(ctx, pwLockKey, now); lockedNow {
 					s.recordLockoutAudit(r, now, p.ID, "password_change", retryAfter)
 					writeRateLimited(w, retryAfter, "too many failed password verification attempts; try again later")
 					return
@@ -373,7 +374,7 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 		if s.lockouts != nil {
-			s.lockouts.Reset(pwLockKey)
+			s.lockouts.Reset(ctx, pwLockKey)
 		}
 	} else if !errors.Is(err, storage.ErrNotFound) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to verify password state")
@@ -489,9 +490,9 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	reauthLockKey := "reauth:" + p.ID
+	reauthLockKey := "reauth:" + p.ID + ":ip:" + ip
 	if s.lockouts != nil {
-		if locked, retryAfter := s.lockouts.Check(reauthLockKey, now); locked {
+		if locked, retryAfter := s.lockouts.Check(ctx, reauthLockKey, now); locked {
 			writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
 			return
 		}
@@ -508,7 +509,7 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 			ReasonCode:         reason,
 		})
 		if s.lockouts != nil {
-			if lockedNow, retryAfter := s.lockouts.RecordFailure(reauthLockKey, now); lockedNow {
+			if lockedNow, retryAfter := s.lockouts.RecordFailure(ctx, reauthLockKey, now); lockedNow {
 				s.recordLockoutAudit(r, now, p.ID, "reauth", retryAfter)
 				writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
 				return
@@ -579,7 +580,7 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if s.lockouts != nil {
-		s.lockouts.Reset(reauthLockKey)
+		s.lockouts.Reset(ctx, reauthLockKey)
 	}
 
 	sess.LastSeenAt = now
@@ -662,7 +663,10 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 		writeAPIError(w, http.StatusUnauthorized, err.Error())
 		return
 	}
-	_ = s.store.ConsumePendingTx(ctx, tx.ID, now)
+	if err := s.store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "re-auth transaction already used or expired")
+		return
+	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
 
 	if !sessionContainsAMR(sess.AMR, "hwk") {
@@ -690,13 +694,29 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 
 func (s *Server) handleAccountTOTPBegin(w http.ResponseWriter, r *http.Request) {
 	sess, p, _ := s.currentSession(r)
-	if !s.requireFreshAccountAuth(w, r, sess, p, time.Now().UTC()) {
+	now := time.Now().UTC()
+	if !s.requireFreshAccountAuth(w, r, sess, p, now) {
 		return
 	}
 	enroll, err := s.totp.BeginEnrollment(p.Username)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to generate TOTP setup")
 		return
+	}
+	rawTx, err := s.ensureTxCookie(w, r, now)
+	if err == nil && rawTx != "" {
+		if tx, gErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now); gErr == nil {
+			var payload login.TxPayload
+			if tx.OIDCParamsJSON != "" {
+				_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
+			}
+			payload.PendingTOTPSecret = enroll.Secret
+			if b, mErr := json.Marshal(payload); mErr == nil {
+				tx.AuthenticatedPrincipalID = p.ID
+				tx.OIDCParamsJSON = string(b)
+				_ = s.store.UpdatePendingTx(r.Context(), tx)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"secret":        enroll.Secret,
@@ -719,8 +739,32 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	secret := req.Secret
+	if rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS())); rawTx != "" {
+		tx, err := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now)
+		if err != nil || tx.AuthenticatedPrincipalID != p.ID {
+			writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction expired")
+			return
+		}
+		var payload login.TxPayload
+		if tx.OIDCParamsJSON != "" {
+			_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
+		}
+		if payload.PendingTOTPSecret != "" {
+			if req.Secret != "" && req.Secret != payload.PendingTOTPSecret {
+				writeAPIError(w, http.StatusBadRequest, "TOTP secret does not match enrollment session")
+				return
+			}
+			secret = payload.PendingTOTPSecret
+		}
+		if err := s.store.ConsumePendingTx(r.Context(), tx.ID, now); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction already used")
+			return
+		}
+		ClearTxCookie(w, s.cfg.IsHTTPS())
+	}
 	ip := ClientIP(r, s.cfg)
-	codes, err := s.totp.ConfirmEnrollment(r.Context(), p.ID, req.Secret, req.Code, p.ID, ip)
+	codes, err := s.totp.ConfirmEnrollment(r.Context(), p.ID, secret, req.Code, p.ID, ip)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
@@ -858,7 +902,10 @@ func (s *Server) handleAccountWebAuthnFinish(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.store.ConsumePendingTx(r.Context(), tx.ID, now)
+	if err := s.store.ConsumePendingTx(r.Context(), tx.ID, now); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "registration transaction already used or expired")
+		return
+	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
 	s.revokeOtherSessions(r, p.ID, sess.ID, now)
 	s.alerts.Notify(r.Context(), events.AlertPayload{
