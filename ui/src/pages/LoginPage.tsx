@@ -15,6 +15,7 @@ import {
 import { IconAlertCircle, IconKey, IconLock, IconShieldLock } from '@tabler/icons-react';
 import { useNavigate } from 'react-router-dom';
 import { LockPinLogo } from '../components/LockPinLogo';
+import { PublicTrustFooter } from '../components/PublicTrustFooter';
 import {
   ApiError,
   apiRequest,
@@ -327,9 +328,7 @@ export function LoginPage() {
               </Stack>
             )}
 
-            <Text size="xs" c="dimmed" ta="center">
-              Self-hosted by LockPin · <a href="/notices">Licenses &amp; Notices</a>
-            </Text>
+            <PublicTrustFooter />
           </Stack>
         </Card>
       </Container>

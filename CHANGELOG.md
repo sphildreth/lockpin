@@ -21,6 +21,18 @@ date or duration estimates.
   / `LOCKPIN_DECENTDB_ENCRYPT=true`, using a domain-separated HKDF-SHA256 subkey
   (`lockpin-decentdb-tde-v1`) derived from `LOCKPIN_MASTER_KEY_FILE` (encrypting
   `.ddb`, WAL, and backups with XChaCha20-Poly1305).
+- Two-tier "About & Security Posture" transparency system enforcing a strict
+  Zero-Reconnaissance Policy via separate DTOs: Tier 1 unauthenticated footer
+  and modal (`GET /api/about/public`) on `/login`, `/consent`, `/enroll`, and
+  `/recover`, and Tier 2 authenticated `/about` ("Security & Trust") view
+  (`GET /api/about/posture`, `Cache-Control: no-store`, `Pragma: no-cache`)
+  displaying caller-scoped session posture, live computed runtime security
+  attestations, and the standards alignment matrix.
+- Expanded `lockpin doctor` (with optional `--strict` flag) to check all
+  runtime conditions that can surface as `Degraded` on `/about` ("Security &
+  Trust"): HTTPS/HSTS/`__Host-` cookies/WebAuthn HTTPS origin binding, explicit
+  `trusted_proxies` allowlist (empty or wildcard CIDR), Argon2id baseline, and
+  S256 PKCE across enabled OIDC clients.
 
 ### Changed
 

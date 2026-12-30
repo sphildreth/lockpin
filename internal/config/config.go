@@ -810,6 +810,20 @@ func (c *Config) IsTrustedProxy(addr netip.Addr) bool {
 	return false
 }
 
+// HasExplicitProxyAllowlist reports whether at least one non-wildcard CIDR
+// is configured in TrustedProxyPrefixes (no 0.0.0.0/0 or ::/0).
+func (c *Config) HasExplicitProxyAllowlist() bool {
+	if len(c.TrustedProxyPrefixes) == 0 {
+		return false
+	}
+	for _, p := range c.TrustedProxyPrefixes {
+		if p.Bits() == 0 {
+			return false
+		}
+	}
+	return true
+}
+
 // IssuerOrigin returns scheme://host for origin checks (WebAuthn, CSRF).
 func (c *Config) IssuerOrigin() string {
 	if c.issuerURL == nil {

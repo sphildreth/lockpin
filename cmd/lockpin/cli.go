@@ -109,17 +109,25 @@ prints the previous and current schema versions.`,
 		},
 		{
 			Name:    "doctor",
-			Summary: "Validate config, master key permissions, storage, and signing keys",
+			Summary: "Validate config, keys, storage, and Security & Trust posture",
 			Usage:   "lockpin doctor [flags]",
-			Description: `Runs non-destructive readiness diagnostics: validates configuration and HTTPS
-issuer alignment, checks master_key_file permissions (must be 0600 or 0400),
-verifies notifications.telegram.bot_token_file permissions and token resolution
-when Telegram alerts are enabled, verifies storage connectivity and schema
-version, and confirms active RS256 and EdDSA signing keys decrypt cleanly with
-the configured master key.`,
-			Flags: addCommonConfigFlags,
+			Description: `Runs non-destructive readiness and security posture diagnostics: validates
+configuration and HTTPS issuer alignment, checks master_key_file permissions
+(must be 0600 or 0400), verifies notifications.telegram.bot_token_file
+permissions and token resolution when Telegram alerts are enabled, verifies
+storage connectivity and schema version, confirms active RS256 and EdDSA
+signing keys decrypt cleanly with the configured master key, and checks every
+runtime condition that can surface as Degraded on the /about ("Security &
+Trust") page (HTTPS/HSTS/cookies/WebAuthn origin binding, explicit
+trusted_proxies allowlist, Argon2id baseline, and S256 PKCE across enabled
+OIDC clients). Pass --strict to exit non-zero on any posture warning.`,
+			Flags: func(fs *flag.FlagSet) {
+				addCommonConfigFlags(fs)
+				fs.Bool("strict", false, "exit non-zero if any Security & Trust posture check is degraded")
+			},
 			Examples: []string{
 				"lockpin doctor --config /etc/lockpin/lockpin.yaml",
+				"lockpin doctor --strict --config /etc/lockpin/lockpin.yaml",
 				"lockpin doctor --dev-insecure-localhost",
 			},
 			EnvVars: commonEnvVars,

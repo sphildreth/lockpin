@@ -75,7 +75,7 @@ lockpin/
 * `lockpin migrate [--config lockpin.yaml]` — Applies pending forward database schema migrations idempotently up to the binary's expected version and prints previous and current schema versions.
 * `lockpin backup [--config lockpin.yaml] --out <path>` — Produces a consistent **offline** backup for `decentdb` (`Checkpoint` + `SaveAs`; stop `lockpin serve` first due to the exclusive `flock`). For an online backup of a running DecentDB instance, use `POST /api/v1/admin/backup` (Admin → Overview). For `postgres`, checks `pg_dump` availability and prints the recommended command.
 * `lockpin verify-backup [--config lockpin.yaml] --file <path>` — Opens the backup (or configured PostgreSQL store) and verifies active `RS256` and `EdDSA` signing keys decrypt cleanly under the master key.
-* `lockpin doctor [--config lockpin.yaml]` — Validates configuration, TLS/issuer alignment, `master_key_file` permissions (`0600`/`0400`), `notifications.telegram.bot_token_file` permissions and token resolution when Telegram is enabled, database connectivity/schema version, and signing key decryption.
+* `lockpin doctor [--config lockpin.yaml] [--strict]` — Validates configuration, TLS/issuer alignment, `master_key_file` permissions (`0600`/`0400`), `notifications.telegram.bot_token_file` permissions and token resolution when Telegram is enabled, database connectivity/schema version, signing key decryption, and all runtime conditions that can surface as `Degraded` on `/about` ("Security & Trust"): HTTPS/HSTS/`__Host-` cookies/WebAuthn origin binding, explicit `trusted_proxies` allowlist, Argon2id baseline, and S256 PKCE across enabled OIDC clients. Pass `--strict` to exit non-zero on any posture warning.
 * `lockpin keygen [--out <path>] [--force]` — Generates a 32-byte (64-char hex) master encryption key (mode `0600` when written to `--out`, refusing to overwrite without `--force`).
 * `lockpin notices` — Prints the embedded third-party FOSS license notice archive (identical to `GET /notices`).
 * `lockpin version [--short]` — Prints LockPin's version, Go runtime, OS/arch, and compiled storage providers.
@@ -317,11 +317,13 @@ type CodeRedeemer interface {
 | `GET /.well-known/openid-configuration` | Public OIDC discovery | Native `404` JSON |
 | `/oidc/*` (`authorize`, `token`, `userinfo`, `jwks`, `end_session`) | OIDC protocol rules; tiered per-IP rate limiting on `POST /oidc/token` | Native `404` / OIDC JSON error |
 | `GET /auth/forward` | Browser session cookie -> group policy evaluation | Native `401` / `302` / `403` |
+| `/api/about/public` (alias `/api/v1/about/public`) | Public static-safe Tier 1 transparency DTO + general per-IP rate limiting (never reflects `Host`) | Native `404` JSON |
+| `/api/about/posture` (alias `/api/v1/about/posture`) | Valid session cookie (`401` if unauthenticated) + `Cache-Control: no-store` + `Pragma: no-cache` | Native `404` JSON |
 | `/api/v1/auth/*` | Transaction cookie + process-local tiered per-IP rate limiter + cross-IP per-account exponential lockout + CSRF check | Native `404` JSON |
 | `/api/v1/account/*` | Valid session cookie + CSRF check on mutating methods + credential rate limit/lockout on `POST /account/password` & `POST /account/reauth` + fresh re-auth window on credential mutations | Native `404` JSON |
 | `/api/v1/admin/*` | Valid session + `is_system_admin` + fresh MFA policy (`admin_require_mfa`, `admin_mfa_max_age`, route-level `admin_sensitive_mfa_max_age` on all mutating routes) + CSRF check + credential rate limit on `POST /notifications/test` | Native `404` JSON |
 | `/assets/*`, `/favicon.ico`, `/notices` | Embedded static files (`Cache-Control: immutable` on hashed assets) | **Native `404` text/plain** (never SPA HTML!) |
-| `/`, `/login`, `/enroll`, `/consent`, `/recover`, `/account/*`, `/admin/*` | Declared SPA routes only | Serve embedded `index.html` with strict CSP |
+| `/`, `/login`, `/enroll`, `/consent`, `/recover`, `/about`, `/account/*`, `/admin/*` | Declared SPA routes only | Serve embedded `index.html` with strict CSP, `Cache-Control: no-store`, and `Pragma: no-cache` |
 
 ### 7.2 Cookie & CSRF Contract
 * **Session Cookie (`__Host-lockpin_session`):** `Secure; HttpOnly; Path=/; SameSite=Lax`. Using the `__Host-` prefix forces HTTPS, forbids `Domain` widening, and locks `Path=/`. `SameSite=Lax` guarantees SSO session cookies are sent when Proxmox or Grafana redirects the user's browser to `GET /oidc/authorize`.

@@ -7,7 +7,10 @@ import { ConsentPage } from './pages/ConsentPage';
 import { RecoverPage } from './pages/RecoverPage';
 import { AccountPage } from './pages/AccountPage';
 
-// Lazy-load /admin/* so regular /login requests never download admin bundles.
+// Lazy-load /about and /admin/* so regular /login requests stay minimal.
+const AboutPage = lazy(() =>
+  import('./pages/AboutPage').then((m) => ({ default: m.AboutPage })),
+);
 const AdminPage = lazy(() =>
   import('./pages/AdminPage').then((m) => ({ default: m.AdminPage })),
 );
@@ -31,6 +34,14 @@ export function App() {
       <Route path="/enroll" element={<EnrollPage />} />
       <Route path="/consent" element={<ConsentPage />} />
       <Route path="/recover" element={<RecoverPage />} />
+      <Route
+        path="/about"
+        element={
+          <Suspense fallback={<Loading />}>
+            <AboutPage />
+          </Suspense>
+        }
+      />
       <Route path="/account/*" element={<AccountPage />} />
       <Route
         path="/admin/principals/:id"

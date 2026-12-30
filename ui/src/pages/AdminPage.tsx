@@ -906,14 +906,24 @@ export function AdminPage() {
             <LockPinLogo height={30} />
             <Badge color="cobalt">Admin</Badge>
           </Group>
-          <Button
-            variant="default"
-            size="xs"
-            leftSection={<IconArrowLeft size={14} />}
-            onClick={() => navigate('/account')}
-          >
-            Back to portal
-          </Button>
+          <Group gap="xs">
+            <Button
+              variant="subtle"
+              size="xs"
+              leftSection={<IconShieldCheck size={14} />}
+              onClick={() => navigate('/about')}
+            >
+              Security &amp; Trust
+            </Button>
+            <Button
+              variant="default"
+              size="xs"
+              leftSection={<IconArrowLeft size={14} />}
+              onClick={() => navigate('/account')}
+            >
+              Back to portal
+            </Button>
+          </Group>
         </Group>
       </AppShell.Header>
 

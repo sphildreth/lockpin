@@ -15,6 +15,7 @@ import (
 
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/storage"
 )
 
 func writeKeyFile(t *testing.T, dir string) (string, string) {
@@ -357,5 +358,117 @@ func TestLoadTelegramBotTokenEnforcesPermissions(t *testing.T) {
 	}
 	if _, err := loadTelegramBotToken(cfgEnabled); !errors.Is(err, crypto.ErrInsecureKeyFile) {
 		t.Fatalf("expected ErrInsecureKeyFile for 0644 telegram token file, got %v", err)
+	}
+}
+
+func TestCLIDoctorSecurityPostureChecks(t *testing.T) {
+	if strings.Contains(compiledProviders, "nodecentdb") {
+		t.Skip("decentdb disabled in this build")
+	}
+	clearLockPinEnv(t)
+	dir := t.TempDir()
+	keyPath, _ := writeKeyFile(t, dir)
+	dbPath := filepath.Join(dir, "lockpin.ddb")
+
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.lab.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", dbPath)
+	t.Setenv("LOCKPIN_MASTER_KEY_FILE", keyPath)
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"bootstrap"}, &out, &errBuf); err != nil {
+		t.Fatalf("bootstrap failed: %v", err)
+	}
+
+	// 1. All Enforced: HTTPS + explicit trusted_proxies allowlist + bootstrapped DB.
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "127.0.0.1/32")
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"doctor", "--strict"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected doctor --strict to pass when enforced, got %v\noutput:\n%s", err, out.String())
+	}
+	if !strings.Contains(out.String(), "[OK] Security & Trust posture: ENFORCED") {
+		t.Fatalf("expected ENFORCED summary, got:\n%s", out.String())
+	}
+
+	// 2. Empty trusted_proxies => WARN, non-strict exits 0, strict fails.
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "")
+	out.Reset()
+	errBuf.Reset()
+	if err := run([]string{"doctor"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected non-strict doctor to exit 0, got %v", err)
+	}
+	if !strings.Contains(out.String(), "[WARN] proxy trust degraded: trusted_proxies is empty") ||
+		!strings.Contains(out.String(), "[WARN] Security & Trust posture: DEGRADED") {
+		t.Fatalf("expected empty trusted_proxies warning, got:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"doctor", "--strict"}, &out, &errBuf); err == nil {
+		t.Fatal("expected doctor --strict to fail with empty trusted_proxies")
+	}
+
+	// 3. Wildcard CIDR in trusted_proxies => WARN, strict fails.
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "0.0.0.0/0")
+	out.Reset()
+	if err := run([]string{"doctor"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected non-strict doctor to exit 0, got %v", err)
+	}
+	if !strings.Contains(out.String(), "[WARN] proxy trust degraded: trusted_proxies contains a wildcard CIDR") {
+		t.Fatalf("expected wildcard CIDR warning, got:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"doctor", "--strict"}, &out, &errBuf); err == nil {
+		t.Fatal("expected doctor --strict to fail with wildcard trusted_proxies")
+	}
+
+	// 4. Dev-mode HTTP (--dev-insecure-localhost) => transport/cookies/WebAuthn WARN, strict fails.
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "127.0.0.1/32")
+	t.Setenv("LOCKPIN_ISSUER", "http://localhost:8080")
+	out.Reset()
+	if err := run([]string{"doctor", "--dev-insecure-localhost"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected non-strict dev doctor to exit 0, got %v", err)
+	}
+	if !strings.Contains(out.String(), "[WARN] transport/cookies/WebAuthn degraded") {
+		t.Fatalf("expected transport/cookies/WebAuthn degraded warning, got:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"doctor", "--dev-insecure-localhost", "--strict"}, &out, &errBuf); err == nil {
+		t.Fatal("expected doctor --dev-insecure-localhost --strict to fail")
+	}
+
+	// 5. Legacy non-PKCE enabled OIDC client => PKCE WARN naming client slug, strict fails.
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.lab.example.com")
+	cfg, err := config.Load("", config.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStorage(context.Background(), cfg, nil, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = store.CreateApplication(context.Background(), storage.Application{
+		ID: crypto.NewUUIDv7(), Slug: "legacy-pve", DisplayName: "Legacy Proxmox",
+		Mode: storage.AppModeOIDC, Preset: "proxmox", AssurancePolicy: storage.AssuranceStandard,
+		AllowedPrincipalKinds: []string{"human"}, AllowedAuthSources: []string{"local"}, Enabled: true,
+	}, &storage.OIDCClient{
+		ClientID: "legacy-pve-client", ClientType: "confidential",
+		RedirectURIs: []string{"https://pve.example.com/"},
+		GrantTypes:   []string{"authorization_code"}, RequirePKCE: false, SigningAlg: "RS256",
+	}, "", "127.0.0.1")
+	_ = store.Close()
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	out.Reset()
+	if err := run([]string{"doctor"}, &out, &errBuf); err != nil {
+		t.Fatalf("expected non-strict doctor to exit 0 with legacy PKCE client, got %v", err)
+	}
+	if !strings.Contains(out.String(), "[WARN] mandatory PKCE degraded") || !strings.Contains(out.String(), "legacy-pve") {
+		t.Fatalf("expected mandatory PKCE degraded warning naming legacy-pve, got:\n%s", out.String())
+	}
+	out.Reset()
+	if err := run([]string{"doctor", "--strict"}, &out, &errBuf); err == nil {
+		t.Fatal("expected doctor --strict to fail with legacy non-PKCE client")
 	}
 }

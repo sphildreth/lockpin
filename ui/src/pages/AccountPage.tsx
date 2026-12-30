@@ -347,6 +347,14 @@ export function AccountPage() {
             <Badge variant="light">{session?.principal?.username}</Badge>
           </Group>
           <Group gap="xs">
+            <Button
+              variant="subtle"
+              size="xs"
+              leftSection={<IconShieldCheck size={14} />}
+              onClick={() => navigate('/about')}
+            >
+              Security &amp; Trust
+            </Button>
             {session?.principal?.is_system_admin && (
               <Button
                 variant="light"

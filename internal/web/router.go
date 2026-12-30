@@ -168,12 +168,26 @@ func (s *Server) Handler() http.Handler {
 	// Reverse-proxy Forward Auth endpoint (T18)
 	r.Get("/auth/forward", ForwardAuthHandler(s.cfg, s.store, s.access, s.login))
 
+	// Two-tier About & Security Posture APIs (Zero-Reconnaissance DTOs)
+	r.Route("/api/about", func(ab chi.Router) {
+		ab.With(generalRL.middleware(s, "about_public")).Get("/public", s.handleAboutPublic)
+		ab.With(noStoreNoCache, s.requireSession).Get("/posture", s.handleAboutPosture)
+		ab.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+			writeAPIError(w, http.StatusNotFound, "unknown api endpoint")
+		})
+	})
+
 	// REST Management & Auth API (native 404 JSON on unknown /api/v1/*)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(s.RequireCSRF)
 
 		api.Get("/session", s.handleGetSession)
 		api.Post("/logout", s.handleLogout)
+
+		api.Route("/about", func(ab chi.Router) {
+			ab.With(generalRL.middleware(s, "about_public")).Get("/public", s.handleAboutPublic)
+			ab.With(noStoreNoCache, s.requireSession).Get("/posture", s.handleAboutPosture)
+		})
 
 		api.Route("/auth", func(ar chi.Router) {
 			ar.With(generalRL.middleware(s, "auth_tx")).Get("/tx", s.handleAuthTx)
@@ -267,7 +281,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	// Strict declared SPA routes ONLY.
-	for _, route := range []string{"/", "/login", "/enroll", "/consent", "/recover", "/account", "/admin"} {
+	for _, route := range []string{"/", "/login", "/enroll", "/consent", "/recover", "/about", "/account", "/admin"} {
 		r.Get(route, s.serveSPAIndex)
 	}
 	r.Get("/account/*", s.serveSPAIndex)
@@ -319,6 +333,7 @@ func (s *Server) serveSPAIndex(w http.ResponseWriter, _ *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }

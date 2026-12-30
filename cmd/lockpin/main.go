@@ -16,6 +16,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -550,7 +552,10 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdDoctor(args []string, stdout, stderr io.Writer) error {
-	cfg, shown, err := parseConfigFlags(specByName("doctor"), args, stdout, stderr, nil)
+	var strict bool
+	cfg, shown, err := parseConfigFlags(specByName("doctor"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.BoolVar(&strict, "strict", false, "exit non-zero if any Security & Trust posture check is degraded")
+	})
 	if err != nil || shown {
 		return err
 	}
@@ -604,5 +609,75 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("[FAIL] signing keys: %w", err)
 	}
 	fmt.Fprintf(stdout, "[OK] active RS256 and EdDSA signing keys decrypt cleanly\n")
+
+	// Security & Trust posture checks (mirrors /about live runtime attestations).
+	warnings := 0
+
+	if cfg.IsHTTPS() && !cfg.DevInsecureLocalhost && cfg.WebAuthnRPID() != "" && cfg.IssuerOrigin() != "" {
+		fmt.Fprintf(stdout, "[OK] transport, HSTS, __Host- cookies, and WebAuthn HTTPS origin binding enforced\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] transport/cookies/WebAuthn degraded: non-HTTPS issuer or --dev-insecure-localhost active (disables HTTPS enforcement, HSTS, __Host-/Secure cookies, and HTTPS WebAuthn origin binding; configure an https:// issuer without --dev-insecure-localhost for production)\n")
+	}
+
+	if cfg.HasExplicitProxyAllowlist() {
+		fmt.Fprintf(stdout, "[OK] proxy trust explicit allowlist enforced (%d CIDR(s))\n", len(cfg.TrustedProxyPrefixes))
+	} else if len(cfg.TrustedProxyPrefixes) == 0 {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies is empty (Security & Trust shows \"Degraded: Permissive\"; set trusted_proxies / LOCKPIN_TRUSTED_PROXIES to explicit reverse-proxy CIDRs such as 127.0.0.1/32)\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies contains a wildcard CIDR (0.0.0.0/0 or ::/0) (Security & Trust shows \"Degraded: Permissive\"; replace with explicit reverse-proxy CIDRs)\n")
+	}
+
+	if cfg.Security.Argon2MemoryKiB >= config.MinArgon2MemoryKiB &&
+		cfg.Security.Argon2Iterations >= config.MinArgon2Iterations &&
+		cfg.Security.Argon2Parallelism >= config.MinArgon2Parallelism {
+		fmt.Fprintf(stdout, "[OK] password KDF baseline enforced (Argon2id)\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] password KDF degraded: Argon2id parameters below hardened baseline\n")
+	}
+
+	apps, err := store.ListApplications(ctx)
+	if err != nil {
+		return fmt.Errorf("[FAIL] list applications for PKCE check: %w", err)
+	}
+	clients, err := store.ListOIDCClients(ctx)
+	if err != nil {
+		return fmt.Errorf("[FAIL] list OIDC clients for PKCE check: %w", err)
+	}
+	enabledOIDCSlug := make(map[string]string, len(apps))
+	for _, app := range apps {
+		if app.Enabled && app.Mode == storage.AppModeOIDC {
+			enabledOIDCSlug[app.ID] = app.Slug
+		}
+	}
+	var nonPKCE []string
+	for _, cl := range clients {
+		slug, ok := enabledOIDCSlug[cl.ApplicationID]
+		if !ok {
+			continue
+		}
+		if !cl.RequirePKCE && cl.ClientType != "public" {
+			nonPKCE = append(nonPKCE, slug)
+		}
+	}
+	sort.Strings(nonPKCE)
+	if len(nonPKCE) == 0 {
+		fmt.Fprintf(stdout, "[OK] mandatory S256 PKCE enforced across all enabled OIDC clients\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] mandatory PKCE degraded: %d enabled OIDC client(s) allow non-PKCE flows (%s) (enable require_pkce in Admin -> Applications if supported by the relying party)\n", len(nonPKCE), strings.Join(nonPKCE, ", "))
+	}
+
+	if warnings == 0 {
+		fmt.Fprintf(stdout, "[OK] Security & Trust posture: ENFORCED (all runtime attestations passing)\n")
+		return nil
+	}
+	fmt.Fprintf(stdout, "[WARN] Security & Trust posture: DEGRADED (%d warning(s) above will surface as Degraded on /about)\n", warnings)
+	if strict {
+		return fmt.Errorf("doctor --strict failed: %d security posture warning(s) detected", warnings)
+	}
 	return nil
 }
