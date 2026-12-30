@@ -113,6 +113,8 @@ type Provider interface {
 	// Audit & Outbox
 	WriteAuditEvent(ctx context.Context, ev AuditEvent) error
 	ListAuditEvents(ctx context.Context, filter AuditFilter) ([]AuditEvent, error)
+	ExportAuditEvents(ctx context.Context) ([]AuditEvent, error)
+	PurgeAuditEvents(ctx context.Context) (int64, error)
 	EnqueueOutbox(ctx context.Context, msg OutboxMessage) error
 	ClaimOutboxMessages(ctx context.Context, limit int, now, lockUntil time.Time) ([]OutboxMessage, error)
 	MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error

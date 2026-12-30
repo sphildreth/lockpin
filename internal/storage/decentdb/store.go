@@ -2210,6 +2210,47 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter storage.AuditFilter)
 	return out, rows.Err()
 }
 
+func (s *Store) ExportAuditEvents(ctx context.Context) ([]storage.AuditEvent, error) {
+	defer s.lockTx()()
+	rows, err := s.db.QueryContext(ctx, `SELECT id, occurred_at, event_type, actor_principal_id, subject_principal_id, application_id, ip_addr, outcome, reason_code, metadata_json FROM audit_events ORDER BY occurred_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.AuditEvent
+	for rows.Next() {
+		var ev storage.AuditEvent
+		var act, sub, app sql.NullString
+		if err := rows.Scan(&ev.ID, &ev.OccurredAt, &ev.EventType, &act, &sub, &app, &ev.IPAddr, &ev.Outcome, &ev.ReasonCode, &ev.MetadataJSON); err != nil {
+			return nil, err
+		}
+		ev.ActorPrincipalID = act.String
+		ev.SubjectPrincipalID = sub.String
+		ev.ApplicationID = app.String
+		ev.OccurredAt = ev.OccurredAt.UTC()
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) PurgeAuditEvents(ctx context.Context) (int64, error) {
+	defer s.lockTx()()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM audit_events`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (s *Store) EnqueueOutbox(ctx context.Context, msg storage.OutboxMessage) error {
 	defer s.lockTx()()
 	return insertOutboxTx(ctx, s.db, msg)

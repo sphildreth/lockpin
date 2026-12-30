@@ -257,6 +257,9 @@ export function AdminPage() {
   const [grantTargetType, setGrantTargetType] = useState<'group' | 'principal'>('group');
   const [grantTargetId, setGrantTargetId] = useState<string | null>(null);
   const [grantRoles, setGrantRoles] = useState('');
+  const [exportingAudit, setExportingAudit] = useState(false);
+  const [purgeAuditOpen, setPurgeAuditOpen] = useState(false);
+  const [purgingAudit, setPurgingAudit] = useState(false);
 
   useEffect(() => {
     void loadAll();
@@ -485,6 +488,73 @@ export function AdminPage() {
       setAudit(au || []);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load audit log');
+    }
+  }
+
+  async function onExportAudit() {
+    setError('');
+    setNotice('');
+    setExportingAudit(true);
+    try {
+      const res = await fetch('/api/v1/admin/audit/export', {
+        method: 'GET',
+        credentials: 'same-origin',
+      });
+      if (!res.ok) {
+        let msg = `Export failed (${res.status})`;
+        let code = '';
+        try {
+          const data = (await res.json()) as { error?: string; code?: string };
+          if (data.error) msg = data.error;
+          if (data.code) code = data.code;
+        } catch {
+          // ignore
+        }
+        if (code === 'admin_mfa_step_up_required') {
+          setReauthOpen(true);
+        }
+        setError(msg);
+        return;
+      }
+      const disp = res.headers.get('content-disposition') || '';
+      const match = disp.match(/filename="([^"]+)"/);
+      const filename = match ? match[1] : 'lockpin-audit.json';
+      const blob = await res.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = filename;
+      document.body.appendChild(a);
+      a.click();
+      a.remove();
+      URL.revokeObjectURL(url);
+      setNotice(`Audit log exported (${filename}).`);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to export audit log');
+    } finally {
+      setExportingAudit(false);
+    }
+  }
+
+  async function onPurgeAudit() {
+    setError('');
+    setNotice('');
+    setPurgingAudit(true);
+    try {
+      const res = await apiRequest<{ deleted: number }>('/api/v1/admin/audit', {
+        method: 'DELETE',
+      });
+      setPurgeAuditOpen(false);
+      await loadAll();
+      setNotice(`Purged ${res.deleted} audit log entr${res.deleted === 1 ? 'y' : 'ies'}.`);
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'admin_mfa_step_up_required') {
+        setPurgeAuditOpen(false);
+        setReauthOpen(true);
+      }
+      setError(err instanceof ApiError ? err.message : 'Failed to purge audit log');
+    } finally {
+      setPurgingAudit(false);
     }
   }
 
@@ -1588,6 +1658,24 @@ export function AdminPage() {
                         >
                           Refresh
                         </Button>
+                        <Button
+                          size="xs"
+                          variant="default"
+                          leftSection={<IconDownload size={14} />}
+                          loading={exportingAudit}
+                          onClick={() => void onExportAudit()}
+                        >
+                          Export
+                        </Button>
+                        <Button
+                          size="xs"
+                          color="red"
+                          variant="light"
+                          leftSection={<IconTrash size={14} />}
+                          onClick={() => setPurgeAuditOpen(true)}
+                        >
+                          Purge
+                        </Button>
                       </Group>
                     </Group>
 
@@ -2095,6 +2183,32 @@ export function AdminPage() {
               )}
             </Table.Tbody>
           </Table>
+        </Stack>
+      </Modal>
+
+      {/* Purge Audit Log Confirmation Modal */}
+      <Modal
+        opened={purgeAuditOpen}
+        onClose={() => setPurgeAuditOpen(false)}
+        title="Purge Audit Log"
+      >
+        <Stack gap="md">
+          <Alert icon={<IconAlertTriangle size={16} />} color="red" title="Permanent action">
+            This will permanently delete all audit log entries. This action cannot be undone.
+            Consider exporting a copy first.
+          </Alert>
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setPurgeAuditOpen(false)}>
+              Cancel
+            </Button>
+            <Button
+              color="red"
+              loading={purgingAudit}
+              onClick={() => void onPurgeAudit()}
+            >
+              Purge All Logs
+            </Button>
+          </Group>
         </Stack>
       </Modal>
     </AppShell>

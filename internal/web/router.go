@@ -216,6 +216,7 @@ func (s *Server) Handler() http.Handler {
 			adm.Get("/applications/{id}/grants", s.handleAdminListGrants)
 			adm.Get("/keys", s.handleAdminListKeys)
 			adm.Get("/audit", s.handleAdminListAudit)
+			adm.Get("/audit/export", s.handleAdminExportAudit)
 
 			adm.Group(func(mut chi.Router) {
 				mut.Use(s.requireSensitiveAdminMFA)
@@ -239,6 +240,7 @@ func (s *Server) Handler() http.Handler {
 				mut.Post("/applications/{id}/grants", s.handleAdminUpsertGrant)
 				mut.Delete("/applications/{id}/grants/{grantId}", s.handleAdminDeleteGrant)
 				mut.Post("/keys/rotate", s.handleAdminRotateKey)
+				mut.Delete("/audit", s.handleAdminPurgeAudit)
 			})
 		})
 

@@ -14,6 +14,9 @@ date or duration estimates.
 - `ES256` (ECDSA P-256) JWT signing key support alongside `EdDSA` and `RS256`
   (schema v3, `lockpin bootstrap`, Admin UI key rotation and client settings).
 - `GET /.well-known/jwks.json` alias serving the public JWKS alongside `/oidc/jwks`.
+- Audit Log **Export** (`GET /api/v1/admin/audit/export`) and **Purge**
+  (`DELETE /api/v1/admin/audit`, protected by CSRF and sensitive admin MFA)
+  buttons with a confirmation dialog in the Admin UI.
 
 ### Changed
 

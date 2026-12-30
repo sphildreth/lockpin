@@ -2103,3 +2103,133 @@ func TestSecurityInvariants_JWKS_CSRF_Lockout_Disabled(t *testing.T) {
 		t.Fatal("expected distributed multi-IP failures to trigger per-account 429 lockout")
 	}
 }
+
+func TestAdminAuditExportAndPurge(t *testing.T) {
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "audit_ep.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	mk := make([]byte, crypto.MasterKeySize)
+	_, _ = rand.Read(mk)
+	env, _ := crypto.NewEnvelope(mk)
+	kp, _ := crypto.GenerateSigningKey(crypto.AlgEdDSA)
+	ct, _ := env.EncryptJWK(kp.KID, string(kp.Alg), kp.PrivateKeyPEM)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := s.Bootstrap(ctx, []storage.SigningKey{{
+		KID: kp.KID, Alg: string(kp.Alg), Status: storage.KeyStatusActive,
+		PublicJWKJSON: kp.PublicJWKJSON, PrivateKeyCiphertext: ct, CreatedAt: now,
+	}}, storage.Invitation{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Issuer: "https://auth.lab.example.com",
+		Security: config.SecurityConfig{
+			MasterKey:               strings.Repeat("ab", 32),
+			SessionIdleTimeout:      config.Duration(12 * time.Hour),
+			SessionMaxLifetime:      config.Duration(168 * time.Hour),
+			AdminMFAMaxAge:          config.Duration(time.Hour),
+			AdminSensitiveMFAMaxAge: config.Duration(15 * time.Minute),
+			PasswordMinLength:       12,
+			Argon2MemoryKiB:         65536,
+			Argon2Iterations:        3,
+			Argon2Parallelism:       2,
+		},
+		Storage: config.StorageConfig{
+			Provider: config.ProviderDecentDB,
+			DecentDB: config.DecentDBConfig{Path: "/tmp/test.ddb"},
+		},
+		Logging: config.LoggingConfig{Level: "info", Format: "json"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	fastArgon := crypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1}
+	dir := directory.NewService(s, directory.Options{ArgonParams: fastArgon, MinPasswordLen: 12, Issuer: cfg.Issuer})
+	acc := access.NewService(s, cfg.Issuer, fastArgon)
+	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
+	loginSvc := login.NewService(s, dir, acc, pw, nil, nil, cfg)
+	h := NewServer(ServerDeps{
+		Config: cfg, Store: s, Directory: dir, Access: acc, Login: loginSvc, Passwords: pw, Envelope: env,
+	}).Handler()
+
+	admin, err := dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "admin", DisplayName: "Admin",
+		Email: "admin@example.com", Password: "admin secret password", IsSystemAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSess, _, err := loginSvc.CreateSession(ctx, admin.ID, "local", []string{"pwd", "otp"}, &now, &now, nil, "127.0.0.1", "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessCookie := &http.Cookie{Name: SessionCookieName(true), Value: rawSess}
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	// Export returns all events with attachment and no-store headers.
+	expReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/audit/export", nil)
+	expReq.AddCookie(sessCookie)
+	expW := httptest.NewRecorder()
+	h.ServeHTTP(expW, expReq)
+	if expW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on export, got %d %s", expW.Code, expW.Body.String())
+	}
+	if disp := expW.Header().Get("Content-Disposition"); !strings.HasPrefix(disp, `attachment; filename="lockpin-audit-`) {
+		t.Fatalf("unexpected Content-Disposition: %q", disp)
+	}
+	if expW.Header().Get("Cache-Control") != "no-store" || expW.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("expected no-store/no-cache headers on export, got cc=%q pragma=%q", expW.Header().Get("Cache-Control"), expW.Header().Get("Pragma"))
+	}
+	var expResp struct {
+		Count  int               `json:"count"`
+		Events []json.RawMessage `json:"events"`
+	}
+	if err := json.Unmarshal(expW.Body.Bytes(), &expResp); err != nil {
+		t.Fatalf("invalid export JSON: %v", err)
+	}
+	if expResp.Count == 0 || expResp.Count != len(expResp.Events) {
+		t.Fatalf("unexpected export payload: count=%d len=%d", expResp.Count, len(expResp.Events))
+	}
+
+	// Purge requires CSRF.
+	noCSRFReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/audit", nil)
+	noCSRFReq.AddCookie(sessCookie)
+	noCSRFW := httptest.NewRecorder()
+	h.ServeHTTP(noCSRFW, noCSRFReq)
+	if noCSRFW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on purge, got %d", noCSRFW.Code)
+	}
+
+	// Purge deletes all rows and returns count.
+	purgeReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/audit", nil)
+	purgeReq.AddCookie(sessCookie)
+	purgeReq.AddCookie(csrfCookie)
+	purgeReq.Header.Set("X-LockPin-CSRF", csrfTok)
+	purgeW := httptest.NewRecorder()
+	h.ServeHTTP(purgeW, purgeReq)
+	if purgeW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on purge, got %d %s", purgeW.Code, purgeW.Body.String())
+	}
+	var purgeResp struct {
+		Deleted int `json:"deleted"`
+	}
+	_ = json.Unmarshal(purgeW.Body.Bytes(), &purgeResp)
+	if purgeResp.Deleted != expResp.Count {
+		t.Fatalf("expected deleted=%d, got %d", expResp.Count, purgeResp.Deleted)
+	}
+
+	// Listing after purge returns [].
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/audit", nil)
+	listReq.AddCookie(sessCookie)
+	listW := httptest.NewRecorder()
+	h.ServeHTTP(listW, listReq)
+	if listW.Code != http.StatusOK || strings.TrimSpace(listW.Body.String()) != "[]" {
+		t.Fatalf("expected empty list after purge, got %d %s", listW.Code, listW.Body.String())
+	}
+}

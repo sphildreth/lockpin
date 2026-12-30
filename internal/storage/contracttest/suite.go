@@ -954,6 +954,52 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 			t.Fatalf("expected ErrRefreshRevoked for T3 after T1 replay, got %v", err)
 		}
 	})
+
+	t.Run("ExportAndPurgeAuditEvents", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		for i := 0; i < 3; i++ {
+			if err := s.WriteAuditEvent(ctx, storage.AuditEvent{
+				ID:           crypto.NewUUIDv7(),
+				OccurredAt:   now.Add(time.Duration(i) * time.Second),
+				EventType:    fmt.Sprintf("test.event.%d", i),
+				IPAddr:       "127.0.0.1",
+				Outcome:      storage.AuditOutcomeSuccess,
+				MetadataJSON: "{}",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exported, err := s.ExportAuditEvents(ctx)
+		if err != nil {
+			t.Fatalf("ExportAuditEvents failed: %v", err)
+		}
+		if len(exported) < 3 {
+			t.Fatalf("expected at least 3 exported audit events, got %d", len(exported))
+		}
+		if exported[0].OccurredAt.Before(exported[1].OccurredAt) {
+			t.Fatalf("expected exported audit events ordered newest first, got %v before %v", exported[0].OccurredAt, exported[1].OccurredAt)
+		}
+		deleted, err := s.PurgeAuditEvents(ctx)
+		if err != nil {
+			t.Fatalf("PurgeAuditEvents failed: %v", err)
+		}
+		if int(deleted) != len(exported) {
+			t.Fatalf("expected deleted count %d to match exported count %d", deleted, len(exported))
+		}
+		after, err := s.ExportAuditEvents(ctx)
+		if err != nil {
+			t.Fatalf("ExportAuditEvents after purge failed: %v", err)
+		}
+		if len(after) != 0 {
+			t.Fatalf("expected 0 audit events after purge, got %d", len(after))
+		}
+		listed, err := s.ListAuditEvents(ctx, storage.AuditFilter{Limit: 10})
+		if err != nil || len(listed) != 0 {
+			t.Fatalf("expected 0 listed audit events after purge, got %d err=%v", len(listed), err)
+		}
+	})
 }
 
 func testSigningKeys(t *testing.T) []storage.SigningKey {

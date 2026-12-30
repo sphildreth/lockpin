@@ -31,9 +31,11 @@ export async function ensureCSRF(): Promise<string> {
 
 export class ApiError extends Error {
   status: number;
-  constructor(status: number, message: string) {
+  code?: string;
+  constructor(status: number, message: string, code?: string) {
     super(message);
     this.status = status;
+    this.code = code;
   }
 }
 
@@ -62,15 +64,17 @@ export async function apiRequest<T = unknown>(
   const ct = res.headers.get('content-type') || '';
   if (!res.ok) {
     let msg = `Request failed (${res.status})`;
+    let code: string | undefined;
     if (ct.includes('application/json')) {
       try {
-        const body = (await res.json()) as { error?: string };
+        const body = (await res.json()) as { error?: string; code?: string };
         if (body.error) msg = body.error;
+        if (body.code) code = body.code;
       } catch {
         // ignore parse failure
       }
     }
-    throw new ApiError(res.status, msg);
+    throw new ApiError(res.status, msg, code);
   }
   if (ct.includes('application/json')) {
     const data = (await res.json()) as T & { csrf_token?: string };
