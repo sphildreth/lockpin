@@ -3,15 +3,239 @@
 package web
 
 import (
+	"context"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/events"
+	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
+
+func (s *Server) handleAccountOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	now := time.Now().UTC()
+	cutoff7d := now.Add(-7 * 24 * time.Hour)
+	currentSess, p, _ := s.currentSession(r)
+	currentIP := ClientIP(r, s.cfg)
+
+	apps, err := s.access.ListPortalApplications(ctx, p.ID, currentSess.AuthSource)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load applications")
+		return
+	}
+	sessions, err := s.store.ListPrincipalSessions(ctx, p.ID, now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load sessions")
+		return
+	}
+	passkeys, err := s.store.ListWebAuthnCredentials(ctx, p.ID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load passkeys")
+		return
+	}
+	recoveryRemaining, err := s.store.CountUnusedRecoveryCodes(ctx, p.ID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load recovery codes")
+		return
+	}
+	totpEnabled := false
+	if totp, err := s.store.GetTOTPCredential(ctx, p.ID); err == nil && totp.VerifiedAt != nil {
+		totpEnabled = true
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load TOTP state")
+		return
+	}
+
+	auditRows, err := s.store.ListAuditEvents(ctx, storage.AuditFilter{SubjectID: p.ID, Limit: 50})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load recent activity")
+		return
+	}
+	type activityDTO struct {
+		ID         string    `json:"id"`
+		OccurredAt time.Time `json:"occurred_at"`
+		EventType  string    `json:"event_type"`
+		Outcome    string    `json:"outcome"`
+		IPAddr     string    `json:"ip_addr"`
+		ReasonCode string    `json:"reason_code,omitempty"`
+	}
+	recentActivity := make([]activityDTO, 0, 10)
+	var latestLoginAt, prevLoginAt *time.Time
+	var prevLoginIP string
+	loginCount := 0
+	recentFailed7d := 0
+
+	for _, ev := range auditRows {
+		clean := events.SanitizeAuditEvent(ev)
+		if len(recentActivity) < 10 {
+			recentActivity = append(recentActivity, activityDTO{
+				ID:         clean.ID,
+				OccurredAt: clean.OccurredAt,
+				EventType:  clean.EventType,
+				Outcome:    clean.Outcome,
+				IPAddr:     clean.IPAddr,
+				ReasonCode: clean.ReasonCode,
+			})
+		}
+		if clean.EventType == "auth.login_succeeded" && clean.Outcome == storage.AuditOutcomeSuccess {
+			loginCount++
+			t := clean.OccurredAt
+			if loginCount == 1 {
+				latestLoginAt = &t
+			} else if loginCount == 2 {
+				prevLoginAt = &t
+				prevLoginIP = clean.IPAddr
+			}
+		}
+		if !clean.OccurredAt.Before(cutoff7d) &&
+			(clean.EventType == "auth.password_failed" || clean.EventType == "auth.totp_failed" || clean.EventType == "auth.webauthn_failed") {
+			recentFailed7d++
+		}
+	}
+
+	var lastAuthAt *time.Time
+	for _, cand := range []*time.Time{currentSess.LastPasswordAt, currentSess.LastMFAAt, currentSess.LastWebAuthnAt, latestLoginAt} {
+		if cand == nil {
+			continue
+		}
+		if lastAuthAt == nil || cand.After(*lastAuthAt) {
+			t := *cand
+			lastAuthAt = &t
+		}
+	}
+
+	ipChanged := false
+	if currentIP != "" {
+		if prevLoginIP != "" && prevLoginIP != currentIP {
+			ipChanged = true
+		} else if currentSess.IPAddr != "" && currentSess.IPAddr != currentIP {
+			ipChanged = true
+		}
+	}
+
+	type concernDTO struct {
+		Severity string `json:"severity"`
+		Code     string `json:"code"`
+		Title    string `json:"title"`
+		Detail   string `json:"detail"`
+	}
+	concerns := make([]concernDTO, 0)
+	if ipChanged {
+		fromIP := prevLoginIP
+		if currentSess.IPAddr != "" && currentSess.IPAddr != currentIP {
+			fromIP = currentSess.IPAddr
+		}
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "ip_changed",
+			Title:    "Sign-in IP differs from previous location",
+			Detail:   "Current IP is " + currentIP + "; previous IP was " + fromIP + ". Revoke unfamiliar sessions if this wasn't you.",
+		})
+	}
+	if !totpEnabled && len(passkeys) == 0 {
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "no_mfa",
+			Title:    "No MFA enrolled",
+			Detail:   "Add a passkey or TOTP authenticator under Security & Sessions to protect your account.",
+		})
+	}
+	if totpEnabled && recoveryRemaining <= 2 {
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "low_recovery_codes",
+			Title:    "Low recovery codes remaining",
+			Detail:   "Only " + intToStr(recoveryRemaining) + " unused recovery code(s) remain. Regenerate codes under Security & Sessions.",
+		})
+	}
+	if recentFailed7d > 0 {
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "recent_failed_logins",
+			Title:    intToStr(recentFailed7d) + " failed sign-in attempt(s) in the last 7 days",
+			Detail:   "Review Recent Activity below for details.",
+		})
+	}
+	if len(sessions) > 1 {
+		concerns = append(concerns, concernDTO{
+			Severity: "info",
+			Code:     "multiple_sessions",
+			Title:    intToStr(len(sessions)) + " active browser sessions",
+			Detail:   "Check Security & Sessions to confirm every signed-in device is yours.",
+		})
+	}
+	if p.Email == "" || !p.EmailVerified {
+		concerns = append(concerns, concernDTO{
+			Severity: "info",
+			Code:     "email_unverified",
+			Title:    "Email address missing or unverified",
+			Detail:   "Some OIDC applications require a verified email address.",
+		})
+	}
+
+	amr := currentSess.AMR
+	if amr == nil {
+		amr = []string{}
+	}
+	writeJSON(w, http.StatusOK, map[string]any{
+		"current_ip": currentIP,
+		"current_session": map[string]any{
+			"id":               currentSess.ID,
+			"ip_addr":          currentSess.IPAddr,
+			"user_agent":       currentSess.UserAgent,
+			"amr":              amr,
+			"last_seen_at":     currentSess.LastSeenAt,
+			"expires_at":       currentSess.ExpiresAt,
+			"last_password_at": currentSess.LastPasswordAt,
+			"last_mfa_at":      currentSess.LastMFAAt,
+			"last_webauthn_at": currentSess.LastWebAuthnAt,
+		},
+		"last_auth_at":      lastAuthAt,
+		"previous_login_at": prevLoginAt,
+		"previous_login_ip": prevLoginIP,
+		"ip_changed":        ipChanged,
+		"stats": map[string]any{
+			"active_sessions_count":    len(sessions),
+			"authorized_apps_count":    len(apps),
+			"passkeys_count":           len(passkeys),
+			"totp_enabled":             totpEnabled,
+			"recovery_codes_remaining": recoveryRemaining,
+			"recent_failed_logins_7d":  recentFailed7d,
+		},
+		"concerns":        concerns,
+		"recent_activity": recentActivity,
+	})
+}
+
+func intToStr(n int) string {
+	return string(appendInt(nil, n))
+}
+
+func appendInt(dst []byte, n int) []byte {
+	if n == 0 {
+		return append(dst, '0')
+	}
+	if n < 0 {
+		dst = append(dst, '-')
+		n = -n
+	}
+	var buf [20]byte
+	i := len(buf)
+	for n > 0 {
+		i--
+		buf[i] = byte('0' + n%10)
+		n /= 10
+	}
+	return append(dst, buf[i:]...)
+}
 
 func (s *Server) handleAccountApps(w http.ResponseWriter, r *http.Request) {
 	sess, p, _ := s.currentSession(r)
@@ -115,6 +339,7 @@ func (s *Server) handleAccountRevokeSession(w http.ResponseWriter, r *http.Reque
 
 func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
+	now := time.Now().UTC()
 	currentSess, p, _ := s.currentSession(r)
 	var req struct {
 		CurrentPassword string `json:"current_password"`
@@ -124,38 +349,374 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
+	pwLockKey := "pwchange:" + p.ID + ":ip:" + ClientIP(r, s.cfg)
 	if _, err := s.store.GetPasswordCredential(ctx, p.ID); err == nil {
+		if s.lockouts != nil {
+			if locked, retryAfter := s.lockouts.Check(ctx, pwLockKey, now); locked {
+				writeRateLimited(w, retryAfter, "too many failed password verification attempts; try again later")
+				return
+			}
+		}
 		if req.CurrentPassword == "" {
 			writeAPIError(w, http.StatusBadRequest, "current password is required")
 			return
 		}
 		ok, err := s.passwords.Verify(ctx, p.ID, req.CurrentPassword)
 		if err != nil || !ok {
+			if s.lockouts != nil {
+				if lockedNow, retryAfter := s.lockouts.RecordFailure(ctx, pwLockKey, now); lockedNow {
+					s.recordLockoutAudit(r, now, p.ID, "password_change", retryAfter)
+					writeRateLimited(w, retryAfter, "too many failed password verification attempts; try again later")
+					return
+				}
+			}
 			writeAPIError(w, http.StatusUnauthorized, "current password is incorrect")
 			return
 		}
+		if s.lockouts != nil {
+			s.lockouts.Reset(ctx, pwLockKey)
+		}
+	} else if !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to verify password state")
+		return
 	}
-	if err := s.passwords.Set(ctx, p.ID, req.NewPassword, p.ID, ClientIP(r, s.cfg)); err != nil {
+	// If the account has MFA enrolled, also require a fresh MFA session before changing the password.
+	hasMFA, err := s.principalHasMFA(ctx, p.ID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to verify MFA state")
+		return
+	}
+	if hasMFA {
+		if !s.requireFreshAccountAuth(w, r, currentSess, p, now) {
+			return
+		}
+	}
+	ip := ClientIP(r, s.cfg)
+	if err := s.passwords.Set(ctx, p.ID, req.NewPassword, p.ID, ip); err != nil {
+		writeAPIError(w, http.StatusBadRequest, err.Error())
+		return
+	}
+	s.revokeOtherSessions(r, p.ID, currentSess.ID, now)
+	s.alerts.Notify(ctx, events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "credential.changed",
+		Target:     p.Username,
+		IPAddr:     ip,
+		Detail:     "Account password changed; other sessions revoked.",
+		OccurredAt: now,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) principalHasMFA(ctx context.Context, principalID string) (bool, error) {
+	if totp, err := s.store.GetTOTPCredential(ctx, principalID); err == nil && totp.VerifiedAt != nil {
+		return true, nil
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		return false, err
+	}
+	pks, err := s.store.ListWebAuthnCredentials(ctx, principalID)
+	if err != nil {
+		return false, err
+	}
+	return len(pks) > 0, nil
+}
+
+func (s *Server) revokeOtherSessions(r *http.Request, principalID, keepSessionID string, now time.Time) {
+	sessions, err := s.store.ListPrincipalSessions(r.Context(), principalID, now)
+	if err != nil {
+		return
+	}
+	for _, sess := range sessions {
+		if sess.ID != keepSessionID {
+			_ = s.store.RevokeSession(r.Context(), sess.ID, now)
+		}
+	}
+}
+
+func (s *Server) requireFreshAccountAuth(w http.ResponseWriter, r *http.Request, sess storage.BrowserSession, p storage.Principal, now time.Time) bool {
+	window := s.cfg.Security.AccountReauthWindow.Std()
+	if window <= 0 {
+		return true
+	}
+	hasMFA := false
+	if totp, err := s.store.GetTOTPCredential(r.Context(), p.ID); err == nil && totp.VerifiedAt != nil {
+		hasMFA = true
+	}
+	if !hasMFA {
+		if pks, err := s.store.ListWebAuthnCredentials(r.Context(), p.ID); err == nil && len(pks) > 0 {
+			hasMFA = true
+		}
+	}
+
+	var latest *time.Time
+	if hasMFA {
+		latest = sessionMFATime(sess)
+	} else {
+		if sess.LastPasswordAt != nil {
+			t := *sess.LastPasswordAt
+			latest = &t
+		}
+		if sess.LastWebAuthnAt != nil && (latest == nil || sess.LastWebAuthnAt.After(*latest)) {
+			t := *sess.LastWebAuthnAt
+			latest = &t
+		}
+	}
+	if latest == nil || now.Sub(*latest) > window {
+		writeJSON(w, http.StatusForbidden, map[string]string{
+			"error": "Recent authentication required before modifying security credentials",
+			"code":  "reauth_required",
+		})
+		return false
+	}
+	return true
+}
+
+func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	sess, p, _ := s.currentSession(r)
+	var req struct {
+		Password string `json:"password"`
+		TOTPCode string `json:"totp_code"`
+	}
+	if err := decodeJSON(w, r, &req); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+
+	if strings.TrimSpace(req.Password) == "" && strings.TrimSpace(req.TOTPCode) == "" {
+		writeAPIError(w, http.StatusBadRequest, "password or totp_code is required")
+		return
+	}
+
+	reauthLockKey := "reauth:" + p.ID + ":ip:" + ip
+	if s.lockouts != nil {
+		if locked, retryAfter := s.lockouts.Check(ctx, reauthLockKey, now); locked {
+			writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+			return
+		}
+	}
+	recordReauthFailure := func(reason string, status int, msg string) {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID:                 crypto.NewUUIDv7(),
+			OccurredAt:         now,
+			EventType:          "account.reauth_failed",
+			ActorPrincipalID:   p.ID,
+			SubjectPrincipalID: p.ID,
+			IPAddr:             ip,
+			Outcome:            storage.AuditOutcomeDenied,
+			ReasonCode:         reason,
+		})
+		if s.lockouts != nil {
+			if lockedNow, retryAfter := s.lockouts.RecordFailure(ctx, reauthLockKey, now); lockedNow {
+				s.recordLockoutAudit(r, now, p.ID, "reauth", retryAfter)
+				writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+				return
+			}
+		}
+		writeAPIError(w, status, msg)
+	}
+
+	verifiedPwd := false
+	verifiedMFA := false
+
+	if req.Password != "" {
+		ok, err := s.passwords.Verify(ctx, p.ID, req.Password)
+		if err != nil || !ok {
+			recordReauthFailure("bad_password", http.StatusUnauthorized, "invalid credentials")
+			return
+		}
+		verifiedPwd = true
+		sess.LastPasswordAt = &now
+		if !sessionContainsAMR(sess.AMR, "pwd") {
+			sess.AMR = append(sess.AMR, "pwd")
+		}
+	}
+
+	hasTOTP := false
+	if totp, err := s.store.GetTOTPCredential(ctx, p.ID); err == nil && totp.VerifiedAt != nil {
+		hasTOTP = true
+	} else if err != nil && !errors.Is(err, storage.ErrNotFound) {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load TOTP state")
+		return
+	}
+	if req.TOTPCode != "" {
+		if !hasTOTP {
+			writeAPIError(w, http.StatusBadRequest, "TOTP is not enrolled on this account")
+			return
+		}
+		ok, err := s.totp.VerifyCode(ctx, p.ID, req.TOTPCode)
+		if err != nil || !ok {
+			recordReauthFailure("bad_totp", http.StatusUnauthorized, "invalid TOTP code")
+			return
+		}
+		verifiedMFA = true
+		sess.LastMFAAt = &now
+		if !sessionContainsAMR(sess.AMR, "otp") {
+			sess.AMR = append(sess.AMR, "otp")
+		}
+	}
+
+	hasHWK := sessionContainsAMR(sess.AMR, "hwk")
+	// Only allow password-only upgrade from a non-UV passkey session when TOTP is not enrolled
+	// and MFA has not previously been established on this session.
+	if verifiedPwd && hasHWK && !hasTOTP && sess.LastMFAAt == nil {
+		sess.LastMFAAt = &now
+		verifiedMFA = true
+	}
+
+	// If TOTP is enrolled and only password was sent, require TOTP as well to refresh MFA.
+	if hasTOTP && !verifiedMFA && verifiedPwd {
+		writeJSON(w, http.StatusUnauthorized, map[string]string{
+			"error": "TOTP code is required to complete re-authentication",
+			"code":  "totp_required",
+		})
+		return
+	}
+	// If only TOTP was sent and session has neither a passkey nor a password factor, require password alongside TOTP.
+	if verifiedMFA && !verifiedPwd && !hasHWK && !sessionContainsAMR(sess.AMR, "pwd") && sess.LastPasswordAt == nil {
+		writeAPIError(w, http.StatusUnauthorized, "password is required alongside TOTP")
+		return
+	}
+	if s.lockouts != nil {
+		s.lockouts.Reset(ctx, reauthLockKey)
+	}
+
+	sess.LastSeenAt = now
+	if err := s.store.UpdateSessionActivity(ctx, sess); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update session")
+		return
+	}
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID:                 crypto.NewUUIDv7(),
+		OccurredAt:         now,
+		EventType:          "account.reauth",
+		ActorPrincipalID:   p.ID,
+		SubjectPrincipalID: p.ID,
+		IPAddr:             ip,
+		Outcome:            storage.AuditOutcomeSuccess,
+	})
+	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) handleAccountReauthWebAuthnBegin(w http.ResponseWriter, r *http.Request) {
+	if s.webauthn == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "passkey support is not configured")
+		return
+	}
+	ctx := r.Context()
+	_, p, _ := s.currentSession(r)
+	assertion, sessJSON, err := s.webauthn.BeginLogin(ctx, p)
+	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
 	now := time.Now().UTC()
-	if sessions, err := s.store.ListPrincipalSessions(ctx, p.ID, now); err == nil {
-		for _, sess := range sessions {
-			if sess.ID != currentSess.ID {
-				_ = s.store.RevokeSession(ctx, sess.ID, now)
-			}
-		}
+	rawTx, err := s.ensureTxCookie(w, r, now)
+	if err != nil || rawTx == "" {
+		writeAPIError(w, http.StatusInternalServerError, "failed to initialize re-auth transaction")
+		return
 	}
-	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+	tx, err := s.store.GetPendingTxByRefHash(ctx, hashToken(rawTx), now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load re-auth transaction")
+		return
+	}
+	tx.AuthenticatedPrincipalID = p.ID
+	tx.WebAuthnSessionJSON = sessJSON
+	if err := s.store.UpdatePendingTx(ctx, tx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to save re-auth transaction")
+		return
+	}
+	writeJSON(w, http.StatusOK, assertion)
+}
+
+func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *http.Request) {
+	if s.webauthn == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "passkey support is not configured")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	ctx := r.Context()
+	sess, p, _ := s.currentSession(r)
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+
+	rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS()))
+	if rawTx == "" {
+		writeAPIError(w, http.StatusBadRequest, "missing re-auth transaction")
+		return
+	}
+	tx, err := s.store.GetPendingTxByRefHash(ctx, hashToken(rawTx), now)
+	if err != nil || tx.WebAuthnSessionJSON == "" || tx.AuthenticatedPrincipalID != p.ID {
+		writeAPIError(w, http.StatusBadRequest, "re-auth transaction expired")
+		return
+	}
+	_, userVerified, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r)
+	if err != nil {
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "account.reauth_failed",
+			ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: ip,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "webauthn_failed",
+		})
+		writeAPIError(w, http.StatusUnauthorized, err.Error())
+		return
+	}
+	if err := s.store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "re-auth transaction already used or expired")
+		return
+	}
+	ClearTxCookie(w, s.cfg.IsHTTPS())
+
+	if !sessionContainsAMR(sess.AMR, "hwk") {
+		sess.AMR = append(sess.AMR, "hwk")
+	}
+	if userVerified && !sessionContainsAMR(sess.AMR, "user") {
+		sess.AMR = append(sess.AMR, "user")
+	}
+	sess.LastWebAuthnAt = &now
+	if userVerified || sessionContainsAMR(sess.AMR, "pwd") {
+		sess.LastMFAAt = &now
+	}
+	sess.LastSeenAt = now
+	if err := s.store.UpdateSessionActivity(ctx, sess); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to update session")
+		return
+	}
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "account.reauth",
+		ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: ip,
+		Outcome: storage.AuditOutcomeSuccess, ReasonCode: "webauthn",
+	})
+	writeJSON(w, http.StatusOK, map[string]any{"ok": true, "user_verified": userVerified})
 }
 
 func (s *Server) handleAccountTOTPBegin(w http.ResponseWriter, r *http.Request) {
-	_, p, _ := s.currentSession(r)
+	sess, p, _ := s.currentSession(r)
+	now := time.Now().UTC()
+	if !s.requireFreshAccountAuth(w, r, sess, p, now) {
+		return
+	}
 	enroll, err := s.totp.BeginEnrollment(p.Username)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to generate TOTP setup")
 		return
+	}
+	rawTx, err := s.ensureTxCookie(w, r, now)
+	if err == nil && rawTx != "" {
+		if tx, gErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now); gErr == nil {
+			var payload login.TxPayload
+			if tx.OIDCParamsJSON != "" {
+				_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
+			}
+			payload.PendingTOTPSecret = enroll.Secret
+			if b, mErr := json.Marshal(payload); mErr == nil {
+				tx.AuthenticatedPrincipalID = p.ID
+				tx.OIDCParamsJSON = string(b)
+				_ = s.store.UpdatePendingTx(r.Context(), tx)
+			}
+		}
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"secret":        enroll.Secret,
@@ -165,7 +726,11 @@ func (s *Server) handleAccountTOTPBegin(w http.ResponseWriter, r *http.Request) 
 }
 
 func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request) {
-	_, p, _ := s.currentSession(r)
+	sess, p, _ := s.currentSession(r)
+	now := time.Now().UTC()
+	if !s.requireFreshAccountAuth(w, r, sess, p, now) {
+		return
+	}
 	var req struct {
 		Secret string `json:"secret"`
 		Code   string `json:"code"`
@@ -174,68 +739,183 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	codes, err := s.totp.ConfirmEnrollment(r.Context(), p.ID, req.Secret, req.Code, p.ID, ClientIP(r, s.cfg))
+	secret := req.Secret
+	if rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS())); rawTx != "" {
+		tx, err := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now)
+		if err != nil || tx.AuthenticatedPrincipalID != p.ID {
+			writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction expired")
+			return
+		}
+		var payload login.TxPayload
+		if tx.OIDCParamsJSON != "" {
+			_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
+		}
+		if payload.PendingTOTPSecret != "" {
+			if req.Secret != "" && req.Secret != payload.PendingTOTPSecret {
+				writeAPIError(w, http.StatusBadRequest, "TOTP secret does not match enrollment session")
+				return
+			}
+			secret = payload.PendingTOTPSecret
+		}
+		if err := s.store.ConsumePendingTx(r.Context(), tx.ID, now); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction already used")
+			return
+		}
+		ClearTxCookie(w, s.cfg.IsHTTPS())
+	}
+	ip := ClientIP(r, s.cfg)
+	codes, err := s.totp.ConfirmEnrollment(r.Context(), p.ID, secret, req.Code, p.ID, ip)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	sess.LastMFAAt = &now
+	if !sessionContainsAMR(sess.AMR, "otp") {
+		sess.AMR = append(sess.AMR, "otp")
+	}
+	_ = s.store.UpdateSessionActivity(r.Context(), sess)
+	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	s.alerts.Notify(r.Context(), events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "credential.changed",
+		Target:     p.Username,
+		IPAddr:     ip,
+		Detail:     "TOTP authenticator enrolled or replaced; other sessions revoked.",
+		OccurredAt: now,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 }
 
 func (s *Server) handleAccountRegenerateRecoveryCodes(w http.ResponseWriter, r *http.Request) {
-	_, p, _ := s.currentSession(r)
-	codes, err := s.totp.RegenerateRecoveryCodes(r.Context(), p.ID, p.ID, ClientIP(r, s.cfg))
+	sess, p, _ := s.currentSession(r)
+	now := time.Now().UTC()
+	if !s.requireFreshAccountAuth(w, r, sess, p, now) {
+		return
+	}
+	ip := ClientIP(r, s.cfg)
+	codes, err := s.totp.RegenerateRecoveryCodes(r.Context(), p.ID, p.ID, ip)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to regenerate recovery codes")
 		return
 	}
+	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	s.alerts.Notify(r.Context(), events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "credential.changed",
+		Target:     p.Username,
+		IPAddr:     ip,
+		Detail:     "Recovery codes regenerated; other sessions revoked.",
+		OccurredAt: now,
+	})
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
 }
 
 func (s *Server) handleAccountWebAuthnBegin(w http.ResponseWriter, r *http.Request) {
-	_, p, _ := s.currentSession(r)
+	if s.webauthn == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "passkey support is not configured")
+		return
+	}
+	sess, p, _ := s.currentSession(r)
+	if !s.requireFreshAccountAuth(w, r, sess, p, time.Now().UTC()) {
+		return
+	}
 	var req struct {
 		Discoverable bool `json:"discoverable"`
 	}
 	_ = json.NewDecoder(r.Body).Decode(&req)
 	creation, sessJSON, err := s.webauthn.BeginRegistration(r.Context(), p, req.Discoverable)
 	if err != nil {
+		s.logger.Warn("webauthn begin registration failed", "principal_id", p.ID, "error", err)
 		writeAPIError(w, http.StatusInternalServerError, "failed to begin passkey registration")
 		return
 	}
 	now := time.Now().UTC()
-	rawTx, _ := s.ensureTxCookie(w, r, now)
-	if rawTx != "" {
-		if tx, err := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now); err == nil {
-			tx.AuthenticatedPrincipalID = p.ID
-			tx.WebAuthnSessionJSON = sessJSON
-			_ = s.store.UpdatePendingTx(r.Context(), tx)
-		}
+	rawTx, err := s.ensureTxCookie(w, r, now)
+	if err != nil || rawTx == "" {
+		s.logger.Error("webauthn registration tx cookie failed", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to initialize passkey registration transaction")
+		return
+	}
+	tx, err := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now)
+	if err != nil {
+		s.logger.Error("webauthn registration tx lookup failed", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to load passkey registration transaction")
+		return
+	}
+	tx.AuthenticatedPrincipalID = p.ID
+	tx.WebAuthnSessionJSON = sessJSON
+	if err := s.store.UpdatePendingTx(r.Context(), tx); err != nil {
+		s.logger.Error("webauthn registration tx update failed", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to save passkey registration state")
+		return
 	}
 	writeJSON(w, http.StatusOK, creation)
 }
 
 func (s *Server) handleAccountWebAuthnFinish(w http.ResponseWriter, r *http.Request) {
-	_, p, _ := s.currentSession(r)
+	if s.webauthn == nil {
+		writeAPIError(w, http.StatusServiceUnavailable, "passkey support is not configured")
+		return
+	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+	sess, p, _ := s.currentSession(r)
+	now := time.Now().UTC()
+	if !s.requireFreshAccountAuth(w, r, sess, p, now) {
+		return
+	}
 	rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS()))
 	if rawTx == "" {
 		writeAPIError(w, http.StatusBadRequest, "missing registration transaction")
 		return
 	}
-	tx, err := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), time.Now().UTC())
+	tx, err := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now)
 	if err != nil || tx.WebAuthnSessionJSON == "" {
 		writeAPIError(w, http.StatusBadRequest, "registration transaction expired")
 		return
 	}
 	name := r.URL.Query().Get("name")
 	discoverable := r.URL.Query().Get("discoverable") == "true"
-	cred, err := s.webauthn.FinishRegistration(r.Context(), p, name, discoverable, tx.WebAuthnSessionJSON, r, p.ID, ClientIP(r, s.cfg))
+	ip := ClientIP(r, s.cfg)
+	cred, err := s.webauthn.FinishRegistration(r.Context(), p, name, discoverable, tx.WebAuthnSessionJSON, r, p.ID, ip)
 	if err != nil {
+		s.logger.Warn("webauthn registration failed", "principal_id", p.ID, "error", err)
+		_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
+			ID:                 crypto.NewUUIDv7(),
+			OccurredAt:         now,
+			EventType:          "credential.webauthn_failed",
+			ActorPrincipalID:   p.ID,
+			SubjectPrincipalID: p.ID,
+			IPAddr:             ip,
+			Outcome:            storage.AuditOutcomeError,
+			ReasonCode:         "registration_failed",
+			MetadataJSON:       mustMarshal(map[string]string{"error": err.Error()}),
+		})
+		s.alerts.Notify(r.Context(), events.AlertPayload{
+			Severity:   "warning",
+			EventType:  "credential.webauthn_failed",
+			ReasonCode: "registration_failed",
+			Target:     p.Username,
+			IPAddr:     ip,
+			Detail:     "WebAuthn passkey registration failed.",
+			OccurredAt: now,
+		})
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	_ = s.store.ConsumePendingTx(r.Context(), tx.ID, time.Now().UTC())
+	if err := s.store.ConsumePendingTx(r.Context(), tx.ID, now); err != nil {
+		writeAPIError(w, http.StatusBadRequest, "registration transaction already used or expired")
+		return
+	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
+	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	s.alerts.Notify(r.Context(), events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "credential.changed",
+		Target:     p.Username,
+		IPAddr:     ip,
+		Detail:     "New passkey registered; other sessions revoked.",
+		OccurredAt: now,
+	})
 	writeJSON(w, http.StatusCreated, map[string]any{
 		"id":         cred.ID,
 		"name":       cred.Name,
@@ -244,9 +924,14 @@ func (s *Server) handleAccountWebAuthnFinish(w http.ResponseWriter, r *http.Requ
 }
 
 func (s *Server) handleAccountWebAuthnDelete(w http.ResponseWriter, r *http.Request) {
-	_, p, _ := s.currentSession(r)
+	sess, p, _ := s.currentSession(r)
+	now := time.Now().UTC()
+	if !s.requireFreshAccountAuth(w, r, sess, p, now) {
+		return
+	}
 	id := chi.URLParam(r, "id")
-	if err := s.webauthn.DeleteCredential(r.Context(), p.ID, id, p.ID, ClientIP(r, s.cfg)); err != nil {
+	ip := ClientIP(r, s.cfg)
+	if err := s.webauthn.DeleteCredential(r.Context(), p.ID, id, p.ID, ip); err != nil {
 		if err == storage.ErrNotFound {
 			writeAPIError(w, http.StatusNotFound, "credential not found")
 			return
@@ -254,5 +939,14 @@ func (s *Server) handleAccountWebAuthnDelete(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, http.StatusInternalServerError, "failed to remove credential")
 		return
 	}
+	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	s.alerts.Notify(r.Context(), events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "credential.changed",
+		Target:     p.Username,
+		IPAddr:     ip,
+		Detail:     "Passkey removed; other sessions revoked.",
+		OccurredAt: now,
+	})
 	w.WriteHeader(http.StatusNoContent)
 }

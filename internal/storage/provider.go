@@ -9,7 +9,7 @@ import (
 
 // LatestSchemaVersion is the canonical schema version implemented by both
 // storage providers.
-const LatestSchemaVersion = 1
+const LatestSchemaVersion = 2
 
 // Provider exposes LockPin's outcome-oriented persistence operations.
 // Implementations MUST keep all database/sql and driver imports private,
@@ -46,6 +46,7 @@ type Provider interface {
 	DeleteWebAuthnCredential(ctx context.Context, principalID, credID, actorID, clientIP string) error
 	SetTOTPCredential(ctx context.Context, cred TOTPCredential, actorID, clientIP string) error
 	GetTOTPCredential(ctx context.Context, principalID string) (TOTPCredential, error)
+	RecordTOTPStepIfNewer(ctx context.Context, principalID string, step int64) (bool, error)
 	DeleteTOTPCredential(ctx context.Context, principalID, actorID, clientIP string) error
 	ReplaceRecoveryCodes(ctx context.Context, principalID string, codes []RecoveryCode, actorID, clientIP string) error
 	ConsumeRecoveryCode(ctx context.Context, principalID string, codeSHA256 []byte, now time.Time, clientIP string) error
@@ -116,4 +117,9 @@ type Provider interface {
 	ClaimOutboxMessages(ctx context.Context, limit int, now, lockUntil time.Time) ([]OutboxMessage, error)
 	MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error
 	MarkOutboxFailed(ctx context.Context, id string, attempts int, nextAttemptAt time.Time, lastErr string) error
+
+	// Auth Lockouts
+	CheckAuthLockout(ctx context.Context, lockKey string, now time.Time) (locked bool, retryAfter time.Duration, err error)
+	RecordAuthFailure(ctx context.Context, params AuthFailureParams) (lockedNow bool, retryAfter time.Duration, err error)
+	ResetAuthLockout(ctx context.Context, lockKey string) error
 }

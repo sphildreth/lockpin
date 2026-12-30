@@ -9,6 +9,8 @@ import {
   Container,
   Group,
   Image,
+  Modal,
+  Paper,
   PasswordInput,
   SimpleGrid,
   Stack,
@@ -19,8 +21,10 @@ import {
   Title,
 } from '@mantine/core';
 import {
+  IconAlertTriangle,
   IconApps,
   IconExternalLink,
+  IconInfoCircle,
   IconKey,
   IconLogout,
   IconSettings,
@@ -62,12 +66,43 @@ interface ActiveSession {
   last_seen_at: string;
 }
 
+interface AccountOverview {
+  current_ip: string;
+  last_auth_at?: string | null;
+  previous_login_at?: string | null;
+  previous_login_ip?: string;
+  ip_changed: boolean;
+  stats: {
+    active_sessions_count: number;
+    authorized_apps_count: number;
+    passkeys_count: number;
+    totp_enabled: boolean;
+    recovery_codes_remaining: number;
+    recent_failed_logins_7d: number;
+  };
+  concerns: Array<{
+    severity: 'warning' | 'info' | 'error';
+    code: string;
+    title: string;
+    detail: string;
+  }>;
+  recent_activity: Array<{
+    id: string;
+    occurred_at: string;
+    event_type: string;
+    outcome: string;
+    ip_addr: string;
+    reason_code?: string;
+  }>;
+}
+
 export function AccountPage() {
   const navigate = useNavigate();
   const location = useLocation();
   const activeTab = location.pathname.includes('/security') ? 'security' : 'apps';
 
   const [session, setSession] = useState<SessionInfo | null>(null);
+  const [overview, setOverview] = useState<AccountOverview | null>(null);
   const [apps, setApps] = useState<PortalApp[]>([]);
   const [creds, setCreds] = useState<CredInfo | null>(null);
   const [sessions, setSessions] = useState<ActiveSession[]>([]);
@@ -80,6 +115,81 @@ export function AccountPage() {
   const [totpSetup, setTotpSetup] = useState<{ secret: string; qr_png_base64: string } | null>(null);
   const [totpCode, setTotpCode] = useState('');
   const [recoveryCodes, setRecoveryCodes] = useState<string[] | null>(null);
+  const [reauthOpen, setReauthOpen] = useState(false);
+  const [reauthPassword, setReauthPassword] = useState('');
+  const [reauthTOTP, setReauthTOTP] = useState('');
+  const [reauthError, setReauthError] = useState('');
+
+  async function onPasskeyReauth() {
+    setReauthError('');
+    try {
+      const begin = await apiRequest<{ publicKey: Record<string, unknown> }>(
+        '/api/v1/account/reauth/webauthn/begin',
+        { method: 'POST' },
+      );
+      const pk = begin.publicKey as unknown as {
+        challenge: string;
+        allowCredentials?: Array<{ id: string; type: PublicKeyCredentialType }>;
+      };
+      const assertion = (await navigator.credentials.get({
+        publicKey: {
+          ...pk,
+          challenge: base64urlToBytes(pk.challenge),
+          allowCredentials: pk.allowCredentials?.map((c) => ({
+            ...c,
+            id: base64urlToBytes(c.id),
+          })),
+        },
+      })) as PublicKeyCredential | null;
+      if (!assertion) return;
+      const resp = assertion.response as AuthenticatorAssertionResponse;
+      await apiRequest('/api/v1/account/reauth/webauthn/finish', {
+        method: 'POST',
+        body: JSON.stringify({
+          id: assertion.id,
+          rawId: bytesToBase64url(assertion.rawId),
+          type: assertion.type,
+          authenticatorAttachment: assertion.authenticatorAttachment || undefined,
+          clientExtensionResults:
+            typeof assertion.getClientExtensionResults === 'function'
+              ? assertion.getClientExtensionResults()
+              : {},
+          response: {
+            authenticatorData: bytesToBase64url(resp.authenticatorData),
+            clientDataJSON: bytesToBase64url(resp.clientDataJSON),
+            signature: bytesToBase64url(resp.signature),
+            userHandle: resp.userHandle ? bytesToBase64url(resp.userHandle) : undefined,
+          },
+        }),
+      });
+      setReauthOpen(false);
+      setError('');
+      setMessage('Re-authenticated with passkey. You may now retry your security action.');
+    } catch (err) {
+      setReauthError(err instanceof Error ? err.message : 'Passkey verification failed');
+    }
+  }
+
+  async function onSubmitReauth(e: React.FormEvent) {
+    e.preventDefault();
+    setReauthError('');
+    try {
+      await apiRequest('/api/v1/account/reauth', {
+        method: 'POST',
+        body: JSON.stringify({
+          password: reauthPassword,
+          totp_code: reauthTOTP,
+        }),
+      });
+      setReauthOpen(false);
+      setReauthPassword('');
+      setReauthTOTP('');
+      setError('');
+      setMessage('Re-authenticated. You may now retry your security action.');
+    } catch (err) {
+      setReauthError(err instanceof Error ? err.message : 'Re-authentication failed');
+    }
+  }
 
   useEffect(() => {
     void loadAll();
@@ -93,11 +203,13 @@ export function AccountPage() {
         return;
       }
       setSession(s);
-      const [appList, credData, sessList] = await Promise.all([
+      const [ovData, appList, credData, sessList] = await Promise.all([
+        apiRequest<AccountOverview>('/api/v1/account/overview'),
         apiRequest<PortalApp[]>('/api/v1/account/apps'),
         apiRequest<CredInfo>('/api/v1/account/credentials'),
         apiRequest<ActiveSession[]>('/api/v1/account/sessions'),
       ]);
+      setOverview(ovData);
       setApps(appList || []);
       setCreds(credData);
       setSessions(sessList || []);
@@ -205,9 +317,15 @@ export function AccountPage() {
             id: created.id,
             rawId: bytesToBase64url(created.rawId),
             type: created.type,
+            authenticatorAttachment: created.authenticatorAttachment || undefined,
+            clientExtensionResults:
+              typeof created.getClientExtensionResults === 'function'
+                ? created.getClientExtensionResults()
+                : {},
             response: {
               attestationObject: bytesToBase64url(resp.attestationObject),
               clientDataJSON: bytesToBase64url(resp.clientDataJSON),
+              transports: typeof resp.getTransports === 'function' ? resp.getTransports() : undefined,
             },
           }),
         },
@@ -256,13 +374,124 @@ export function AccountPage() {
           <Stack gap="md">
             {error && (
               <Alert color="red" variant="light" role="alert">
-                {error}
+                <Stack gap="xs">
+                  <Text size="sm">{error}</Text>
+                  {error.toLowerCase().includes('recent authentication') && (
+                    <Group gap="xs">
+                      <Button size="compact-xs" variant="light" onClick={() => setReauthOpen(true)}>
+                        Re-authenticate now
+                      </Button>
+                    </Group>
+                  )}
+                </Stack>
               </Alert>
             )}
+            <Modal opened={reauthOpen} onClose={() => setReauthOpen(false)} title="Confirm your identity">
+              <form onSubmit={(e) => void onSubmitReauth(e)}>
+                <Stack gap="sm">
+                  {reauthError && (
+                    <Alert color="red" variant="light">{reauthError}</Alert>
+                  )}
+                  <PasswordInput
+                    label="Current password"
+                    placeholder={creds?.totp_enrolled ? 'Optional if verifying with TOTP after passkey' : undefined}
+                    value={reauthPassword}
+                    onChange={(e) => setReauthPassword(e.currentTarget.value)}
+                    required={!creds?.totp_enrolled}
+                  />
+                  {creds?.totp_enrolled && (
+                    <TextInput
+                      label="TOTP code"
+                      placeholder="123456"
+                      value={reauthTOTP}
+                      onChange={(e) => setReauthTOTP(e.currentTarget.value)}
+                    />
+                  )}
+                  <Group justify="space-between">
+                    {creds && creds.webauthn.length > 0 ? (
+                      <Button variant="light" onClick={() => void onPasskeyReauth()}>
+                        Verify with Passkey
+                      </Button>
+                    ) : <span />}
+                    <Button type="submit">Verify</Button>
+                  </Group>
+                </Stack>
+              </form>
+            </Modal>
             {message && (
               <Alert color="green" variant="light">
                 {message}
               </Alert>
+            )}
+
+            {overview && (
+              <Stack gap="sm">
+                {overview.concerns.map((c) => (
+                  <Alert
+                    key={c.code}
+                    color={c.severity === 'warning' || c.severity === 'error' ? 'yellow' : 'blue'}
+                    variant="light"
+                    icon={
+                      c.severity === 'warning' || c.severity === 'error' ? (
+                        <IconAlertTriangle size={16} />
+                      ) : (
+                        <IconInfoCircle size={16} />
+                      )
+                    }
+                    title={c.title}
+                  >
+                    {c.detail}
+                  </Alert>
+                ))}
+                <SimpleGrid cols={{ base: 1, sm: 2, md: 4 }} spacing="md">
+                  <Paper withBorder p="md" radius="md">
+                    <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Last Authenticated</Text>
+                    <Text fw={600} mt={4}>
+                      {overview.last_auth_at ? new Date(overview.last_auth_at).toLocaleString() : '—'}
+                    </Text>
+                    <Text size="xs" c="dimmed" mt={2}>
+                      {overview.previous_login_at
+                        ? `Previous: ${new Date(overview.previous_login_at).toLocaleString()}`
+                        : 'First recorded sign-in'}
+                    </Text>
+                  </Paper>
+                  <Paper withBorder p="md" radius="md">
+                    <Group justify="space-between" wrap="nowrap">
+                      <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Current IP</Text>
+                      {overview.ip_changed && (
+                        <Badge size="xs" color="yellow">Changed</Badge>
+                      )}
+                    </Group>
+                    <Code mt={4}>{overview.current_ip || '—'}</Code>
+                    <Text size="xs" c="dimmed" mt={4}>
+                      {overview.previous_login_ip
+                        ? `Previous: ${overview.previous_login_ip}`
+                        : 'No prior IP recorded'}
+                    </Text>
+                  </Paper>
+                  <Paper withBorder p="md" radius="md">
+                    <Text size="xs" c="dimmed" tt="uppercase" fw={600}>MFA Protection</Text>
+                    <Group gap={6} mt={6} wrap="wrap">
+                      <Badge size="xs" color={overview.stats.totp_enabled ? 'green' : 'gray'}>
+                        TOTP {overview.stats.totp_enabled ? 'On' : 'Off'}
+                      </Badge>
+                      <Badge size="xs" color={overview.stats.passkeys_count > 0 ? 'green' : 'gray'}>
+                        {overview.stats.passkeys_count} Passkey(s)
+                      </Badge>
+                    </Group>
+                    <Text size="xs" c="dimmed" mt={4}>
+                      {overview.stats.recovery_codes_remaining} recovery code(s) left
+                    </Text>
+                  </Paper>
+                  <Paper withBorder p="md" radius="md">
+                    <Text size="xs" c="dimmed" tt="uppercase" fw={600}>Active Sessions</Text>
+                    <Title order={3} mt={2}>{overview.stats.active_sessions_count}</Title>
+                    <Text size="xs" c="dimmed">
+                      {overview.stats.authorized_apps_count} app(s) assigned
+                    </Text>
+                  </Paper>
+                </SimpleGrid>
+              </Stack>
             )}
 
             <Tabs
@@ -516,6 +745,42 @@ export function AccountPage() {
                       </Table>
                     </Stack>
                   </Card>
+
+                  {overview && (
+                    <Card withBorder p="lg">
+                      <Stack gap="sm">
+                        <Title order={5}>Recent Activity</Title>
+                        {overview.recent_activity.length === 0 ? (
+                          <Text size="sm" c="dimmed">No recent security events recorded.</Text>
+                        ) : (
+                          <Table>
+                            <Table.Thead>
+                              <Table.Tr>
+                                <Table.Th>Time</Table.Th>
+                                <Table.Th>Event</Table.Th>
+                                <Table.Th>Outcome</Table.Th>
+                                <Table.Th>IP</Table.Th>
+                              </Table.Tr>
+                            </Table.Thead>
+                            <Table.Tbody>
+                              {overview.recent_activity.map((ev) => (
+                                <Table.Tr key={ev.id}>
+                                  <Table.Td>{new Date(ev.occurred_at).toLocaleString()}</Table.Td>
+                                  <Table.Td><Code>{ev.event_type}</Code></Table.Td>
+                                  <Table.Td>
+                                    <Badge color={ev.outcome === 'success' ? 'green' : ev.outcome === 'denied' ? 'orange' : 'red'}>
+                                      {ev.outcome}
+                                    </Badge>
+                                  </Table.Td>
+                                  <Table.Td>{ev.ip_addr || '—'}</Table.Td>
+                                </Table.Tr>
+                              ))}
+                            </Table.Tbody>
+                          </Table>
+                        )}
+                      </Stack>
+                    </Card>
+                  )}
                 </Stack>
               </Tabs.Panel>
             </Tabs>

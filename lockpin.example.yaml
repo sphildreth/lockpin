@@ -12,11 +12,24 @@ security:
   master_key_file: "/run/secrets/lockpin_master.key" # Raw 32-byte or 64-char hex key (mode 0600 or 0400)
   session_idle_timeout: "12h"
   session_max_lifetime: "168h"
+  admin_require_mfa: true                # Require MFA for all /api/v1/admin/* endpoints
+  admin_mfa_max_age: "1h"                # Maximum MFA freshness for general admin access
+  admin_sensitive_mfa_max_age: "15m"     # Tighter MFA freshness for key rotation, backup, admin/app edits
+  account_reauth_window: "10m"           # Fresh auth window before modifying TOTP, passkeys, or recovery codes
   personas_enabled: false                # Hard v1 kill-switch; reserved for v2 non-prod Persona Mode
   password_min_length: 12
   argon2_memory_kib: 65536
   argon2_iterations: 3
   argon2_parallelism: 2
+  rate_limit:
+    general_requests_per_window: 60      # Per-IP limit for /oidc/token, /auth/tx, /auth/webauthn/*
+    credential_requests_per_window: 10   # Per-IP limit for /password, /totp, /recovery, /enroll, /account/password
+    window: "1m"
+    max_tracked_keys: 4096
+    account_lockout_threshold: 5         # Consecutive failures before exponential cooldown
+    account_lockout_window: "15m"
+    account_lockout_base_duration: "1m"
+    account_lockout_max_duration: "15m"
 
 storage:
   provider: "decentdb"                   # Required: "decentdb" or "postgres" (never auto-switches)
@@ -37,3 +50,22 @@ smtp:                                    # Optional; required only for outbound 
   from: "LockPin <auth@lab.example.com>"
   username: ""
   password_file: ""
+
+notifications:
+  telegram:                              # Optional; security alerts via Telegram Bot API outbox
+    enabled: false
+    bot_token_file: ""                   # Path to bot token (mode 0600/0400) or LOCKPIN_TELEGRAM_BOT_TOKEN
+    chat_id: ""                          # User, group, or supergroup/channel chat ID
+    thread_id: 0                         # Optional forum topic ID for Telegram supergroups
+    api_base_url: "https://api.telegram.org"
+    timeout: "10s"
+    dedup_window: "5m"                   # Cooldown per (event_type, target, ip) to prevent alert storms
+    events:
+      - "auth.rate_limited"
+      - "oidc.refresh_reuse_detected"
+      - "admin.access_denied"
+      - "credential.webauthn_failed"
+      - "auth.webauthn_failed"
+      - "credential.changed"
+      - "admin.sessions.revoke_all"
+      - "signing_key.rotated"

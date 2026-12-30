@@ -6,6 +6,8 @@ package contracttest
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"sync"
@@ -50,6 +52,43 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		ver, err := s.SchemaVersion(ctx)
 		if err != nil || ver != storage.LatestSchemaVersion {
 			t.Fatalf("expected schema version %d, got %d (err=%v)", storage.LatestSchemaVersion, ver, err)
+		}
+	})
+
+	t.Run("DeleteApplicationCleanupParity", func(t *testing.T) {
+		runDeleteAppParity(t, newStore)
+	})
+
+	t.Run("ConcurrentConsumePendingTx", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		_, txHash, _ := crypto.GenerateToken(32)
+		txID := crypto.NewUUIDv7()
+		if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+			ID: txID, TxRefSHA256: txHash, OIDCParamsJSON: "{}", ExpiresAt: now.Add(time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		var wg sync.WaitGroup
+		var wins, misses atomic.Int32
+		for i := 0; i < 10; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				err := s.ConsumePendingTx(ctx, txID, now)
+				if err == nil {
+					wins.Add(1)
+				} else if errors.Is(err, storage.ErrNotFound) {
+					misses.Add(1)
+				} else {
+					t.Errorf("unexpected ConsumePendingTx error: %v", err)
+				}
+			}()
+		}
+		wg.Wait()
+		if wins.Load() != 1 || misses.Load() != 9 {
+			t.Fatalf("expected exactly 1 win and 9 ErrNotFound, got wins=%d misses=%d", wins.Load(), misses.Load())
 		}
 	})
 
@@ -224,6 +263,11 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		p := mustCreateUser(t, s, "alice", now)
 		app, client := mustCreateOIDCApp(t, s, "proxmox", "proxmox-ve", now)
 
+		// RFC 7636 Appendix B test vector (43-char verifier).
+		validVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		chSum := sha256.Sum256([]byte(validVerifier))
+		validChallenge := base64.RawURLEncoding.EncodeToString(chSum[:])
+
 		_, codeHash, _ := crypto.GenerateToken(32)
 		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
 			Code: storage.OIDCAuthCode{
@@ -237,7 +281,7 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 				Nonce:               "n1",
 				AMR:                 []string{"pwd"},
 				AuthTime:            now,
-				CodeChallenge:       "challenge",
+				CodeChallenge:       validChallenge,
 				CodeChallengeMethod: "S256",
 				ExpiresAt:           now.Add(60 * time.Second),
 			},
@@ -274,6 +318,8 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 					CodeSHA256:         codeHash,
 					ClientID:           client.ClientID,
 					RedirectURI:        client.RedirectURIs[0],
+					RequirePKCE:        true,
+					CodeVerifier:       validVerifier,
 					Now:                now,
 					InitialRefreshHash: refHash,
 					RefreshExpiresAt:   now.Add(24 * time.Hour),
@@ -579,6 +625,191 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 			t.Fatalf("expected %d delivered outbox messages, got %d", workers, delivered.Load())
 		}
 	})
+
+	t.Run("TOTPStepReplayCAS", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "totpcasuser", now)
+
+		if err := s.SetTOTPCredential(ctx, storage.TOTPCredential{
+			PrincipalID: p.ID, SecretCiphertext: []byte("ct"), Digits: 6, Period: 30, VerifiedAt: &now,
+		}, p.ID, "127.0.0.1"); err != nil {
+			t.Fatalf("SetTOTPCredential failed: %v", err)
+		}
+		ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 100)
+		if err != nil || !ok {
+			t.Fatalf("expected step 100 accepted, got ok=%v err=%v", ok, err)
+		}
+		// Same and older steps must be rejected.
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 100); err != nil || ok {
+			t.Fatalf("expected duplicate step 100 rejected, got ok=%v err=%v", ok, err)
+		}
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 99); err != nil || ok {
+			t.Fatalf("expected older step 99 rejected, got ok=%v err=%v", ok, err)
+		}
+		// Newer step succeeds.
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 101); err != nil || !ok {
+			t.Fatalf("expected newer step 101 accepted, got ok=%v err=%v", ok, err)
+		}
+		// Re-enrolling resets last_used_step to 0.
+		if err := s.SetTOTPCredential(ctx, storage.TOTPCredential{
+			PrincipalID: p.ID, SecretCiphertext: []byte("ct2"), Digits: 6, Period: 30, VerifiedAt: &now,
+		}, p.ID, "127.0.0.1"); err != nil {
+			t.Fatalf("SetTOTPCredential re-enroll failed: %v", err)
+		}
+		if ok, err := s.RecordTOTPStepIfNewer(ctx, p.ID, 50); err != nil || !ok {
+			t.Fatalf("expected step 50 accepted after re-enroll, got ok=%v err=%v", ok, err)
+		}
+	})
+
+	t.Run("AuthLockoutPersistence", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		key := "user:alice:ip:198.51.100.10"
+		otherKey := "user:alice:ip:198.51.100.11"
+
+		params := storage.AuthFailureParams{
+			LockKey:      key,
+			Now:          now,
+			Threshold:    3,
+			Window:       15 * time.Minute,
+			BaseDuration: time.Minute,
+			MaxDuration:  15 * time.Minute,
+		}
+		for i := 0; i < 2; i++ {
+			lockedNow, _, err := s.RecordAuthFailure(ctx, params)
+			if err != nil || lockedNow {
+				t.Fatalf("failure %d: expected not locked yet, got locked=%v err=%v", i+1, lockedNow, err)
+			}
+		}
+		lockedNow, retry, err := s.RecordAuthFailure(ctx, params)
+		if err != nil || !lockedNow || retry < time.Minute {
+			t.Fatalf("failure 3: expected lock >=1m, got locked=%v retry=%v err=%v", lockedNow, retry, err)
+		}
+		if locked, _, err := s.CheckAuthLockout(ctx, key, now.Add(10*time.Second)); err != nil || !locked {
+			t.Fatalf("expected locked at +10s, got locked=%v err=%v", locked, err)
+		}
+		if locked, _, err := s.CheckAuthLockout(ctx, otherKey, now.Add(10*time.Second)); err != nil || locked {
+			t.Fatalf("expected different IP not locked, got locked=%v err=%v", locked, err)
+		}
+		// After expiry, a second lockout doubles backoff to 2m.
+		params2 := params
+		params2.Now = now.Add(2 * time.Minute)
+		_, _, _ = s.RecordAuthFailure(ctx, params2)
+		_, _, _ = s.RecordAuthFailure(ctx, params2)
+		lockedNow, retry, err = s.RecordAuthFailure(ctx, params2)
+		if err != nil || !lockedNow || retry != 2*time.Minute {
+			t.Fatalf("expected exponential backoff 2m, got locked=%v retry=%v err=%v", lockedNow, retry, err)
+		}
+		if err := s.ResetAuthLockout(ctx, key); err != nil {
+			t.Fatalf("ResetAuthLockout failed: %v", err)
+		}
+		if locked, _, err := s.CheckAuthLockout(ctx, key, params2.Now.Add(10*time.Second)); err != nil || locked {
+			t.Fatalf("expected unlocked after reset, got locked=%v err=%v", locked, err)
+		}
+	})
+
+	t.Run("ConsumeInvitationDeletedPresetGroup", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		admin := mustCreateUser(t, s, "invadmin", now)
+
+		g, err := s.CreateGroup(ctx, storage.Group{
+			ID: crypto.NewUUIDv7(), Slug: "ephemeral-grp", DisplayName: "Ephemeral", CreatedAt: now,
+		}, admin.ID, "127.0.0.1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, tokHash, _ := crypto.GenerateToken(32)
+		if err := s.CreateInvitation(ctx, storage.Invitation{
+			ID: crypto.NewUUIDv7(), TokenSHA256: tokHash, PresetGroups: []string{g.ID},
+			CreatedBy: admin.ID, ExpiresAt: now.Add(time.Hour),
+		}, nil, admin.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.DeleteGroup(ctx, g.ID, admin.ID, "127.0.0.1"); err != nil {
+			t.Fatal(err)
+		}
+
+		_, err = s.ConsumeInvitation(ctx, storage.ConsumeInvitationParams{
+			TokenSHA256: tokHash,
+			Now:         now,
+			Principal: &storage.Principal{
+				ID: crypto.NewUUIDv7(), Kind: storage.PrincipalKindHuman,
+				Username: "ghostgrpuser", DisplayName: "Ghost", Email: "ghost@example.com",
+			},
+			PasswordHash: "hash",
+			ClientIP:     "127.0.0.1",
+		})
+		if !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected ErrNotFound for deleted preset group, got %v", err)
+		}
+		// Transaction must have rolled back: principal must not exist and invite remains unconsumed.
+		if _, err := s.GetPrincipalByUsername(ctx, "ghostgrpuser"); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected rolled-back principal not to exist, got %v", err)
+		}
+		inv, err := s.GetInvitationByTokenHash(ctx, tokHash)
+		if err != nil || inv.ConsumedAt != nil {
+			t.Fatalf("expected invitation to remain unconsumed, got inv=%+v err=%v", inv, err)
+		}
+	})
+
+	t.Run("RedeemCodePKCEBurnWithoutGrant", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "pkceuser", now)
+		app, client := mustCreateOIDCApp(t, s, "pkceapp", "pkce-client", now)
+
+		// RFC 7636 Appendix B test vector (43-char verifier).
+		validVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		sum := sha256.Sum256([]byte(validVerifier))
+		challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, refreshHash, _ := crypto.GenerateToken(32)
+		grantID := crypto.NewUUIDv7()
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				CodeChallenge: challenge, CodeChallengeMethod: "S256",
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Bad verifier must return ErrPKCEFailed and burn the code without inserting a grant row.
+		_, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: "wrong-verifier-that-is-at-least-43-characters-long",
+			Now: now, InitialRefreshHash: refreshHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: grantID, FamilyID: crypto.NewUUIDv7(),
+		})
+		if !errors.Is(err, storage.ErrPKCEFailed) {
+			t.Fatalf("expected ErrPKCEFailed, got %v", err)
+		}
+		if _, err := s.GetGrantByID(ctx, grantID); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected no grant row persisted on PKCE failure, got %v", err)
+		}
+		// Subsequent attempt with valid verifier must fail because the code was burned.
+		_, err = s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: validVerifier,
+			Now: now, InitialRefreshHash: refreshHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: crypto.NewUUIDv7(), FamilyID: crypto.NewUUIDv7(),
+		})
+		if !errors.Is(err, storage.ErrCodeAlreadyUsed) {
+			t.Fatalf("expected burned code to return ErrCodeAlreadyUsed, got %v", err)
+		}
+	})
 }
 
 func testSigningKeys(t *testing.T) []storage.SigningKey {
@@ -666,4 +897,64 @@ func mustCreateOIDCApp(t *testing.T, s storage.Provider, slug, clientID string, 
 		t.Fatalf("mustCreateOIDCApp(%s): %v", slug, err)
 	}
 	return created, client
+}
+
+func runDeleteAppParity(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	app, _ := mustCreateOIDCApp(t, s, "del-parity", "del-parity-client", now)
+	pid := crypto.NewUUIDv7()
+	p, err := s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+		Principal: storage.Principal{
+			ID: pid, Kind: storage.PrincipalKindHuman,
+			Username: "deluser", DisplayName: "Del User", Status: storage.PrincipalStatusActive,
+			CreatedAt: now, UpdatedAt: now,
+		},
+		Identity: storage.PrincipalIdentity{
+			ID: crypto.NewUUIDv7(), PrincipalID: pid, Provider: "local",
+			ExternalSubject: pid, LinkedAt: now,
+		},
+		ActorID:  pid,
+		ClientIP: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertApplicationGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: app.ID, PrincipalID: p.ID, AppRoles: []string{"user"},
+	}, p.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	_, txHash, _ := crypto.GenerateToken(32)
+	if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+		ID: crypto.NewUUIDv7(), TxRefSHA256: txHash, ApplicationID: app.ID,
+		OIDCParamsJSON: "{}", ExpiresAt: now.Add(time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, codeHash, _ := crypto.GenerateToken(32)
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: codeHash, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			RedirectURI: "https://rp.example.com/callback", Scopes: []string{"openid"},
+			AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DeleteApplication(ctx, app.ID, p.ID, "127.0.0.1"); err != nil {
+		t.Fatalf("DeleteApplication failed: %v", err)
+	}
+	if _, err := s.GetApplicationByID(ctx, app.ID); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound after DeleteApplication, got %v", err)
+	}
+	if grants, err := s.ListApplicationGrants(ctx, app.ID); err != nil || len(grants) != 0 {
+		t.Fatalf("expected grants cleaned up after DeleteApplication, got %v err=%v", grants, err)
+	}
+	if _, err := s.GetPendingTxByRefHash(ctx, txHash, now); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected pending tx cleaned up after DeleteApplication, got %v", err)
+	}
 }

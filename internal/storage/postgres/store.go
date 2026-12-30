@@ -23,6 +23,17 @@ import (
 //go:embed migrations/001_initial.sql
 var migration001SQL string
 
+//go:embed migrations/002_hardening.sql
+var migration002SQL string
+
+var migrations = []struct {
+	version int
+	sql     string
+}{
+	{version: 1, sql: migration001SQL},
+	{version: 2, sql: migration002SQL},
+}
+
 // Store implements storage.Provider backed by PostgreSQL.
 type Store struct {
 	db *sql.DB
@@ -90,25 +101,41 @@ func (s *Store) SchemaVersion(ctx context.Context) (int, error) {
 }
 
 func (s *Store) Migrate(ctx context.Context) error {
-	ver, err := s.SchemaVersion(ctx)
-	if err != nil {
-		return err
-	}
-	if ver >= storage.LatestSchemaVersion {
-		return nil
-	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if _, err := tx.ExecContext(ctx, migration001SQL); err != nil {
-		return fmt.Errorf("apply postgres migration 001: %w", err)
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('lockpin_migrate'))`); err != nil {
+		return fmt.Errorf("acquire migrate lock: %w", err)
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
-		storage.LatestSchemaVersion, time.Now().UTC().Truncate(time.Microsecond)); err != nil {
-		return fmt.Errorf("record migration 001: %w", err)
+	var exists bool
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM information_schema.tables WHERE table_schema = current_schema() AND table_name = 'schema_migrations')`).Scan(&exists); err != nil {
+		return err
+	}
+	var ver int
+	if exists {
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(MAX(version), 0) FROM schema_migrations`).Scan(&ver); err != nil {
+			return err
+		}
+		if ver >= storage.LatestSchemaVersion {
+			return tx.Commit()
+		}
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, m := range migrations {
+		if m.version <= ver {
+			continue
+		}
+		if _, err := tx.ExecContext(ctx, m.sql); err != nil {
+			return fmt.Errorf("apply postgres migration %03d: %w", m.version, err)
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2) ON CONFLICT (version) DO NOTHING`,
+			m.version, now); err != nil {
+			return fmt.Errorf("record migration %03d: %w", m.version, err)
+		}
 	}
 	return tx.Commit()
 }
@@ -135,16 +162,6 @@ func (s *Store) VerifyInitialized(ctx context.Context) error {
 }
 
 func (s *Store) Bootstrap(ctx context.Context, keys []storage.SigningKey, adminInvite storage.Invitation) error {
-	ver, err := s.SchemaVersion(ctx)
-	if err != nil {
-		return err
-	}
-	if ver > 0 {
-		var keyCount int
-		if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM signing_keys`).Scan(&keyCount); err == nil && keyCount > 0 {
-			return storage.ErrAlreadyInitialized
-		}
-	}
 	if err := s.Migrate(ctx); err != nil {
 		return err
 	}
@@ -154,6 +171,18 @@ func (s *Store) Bootstrap(ctx context.Context, keys []storage.SigningKey, adminI
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+
+	// Serialize concurrent bootstrap attempts across replicas at the DB level.
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('lockpin_bootstrap'))`); err != nil {
+		return fmt.Errorf("acquire bootstrap lock: %w", err)
+	}
+	var keyCount int
+	if err := tx.QueryRowContext(ctx, `SELECT COUNT(*) FROM signing_keys`).Scan(&keyCount); err != nil {
+		return err
+	}
+	if keyCount > 0 {
+		return storage.ErrAlreadyInitialized
+	}
 
 	for _, k := range keys {
 		created := k.CreatedAt.UTC().Truncate(time.Microsecond)
@@ -522,7 +551,7 @@ func (s *Store) SetTOTPCredential(ctx context.Context, cred storage.TOTPCredenti
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_totp (principal_id, secret_ciphertext, digits, period, verified_at) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (principal_id) DO UPDATE SET secret_ciphertext=EXCLUDED.secret_ciphertext, digits=EXCLUDED.digits, period=EXCLUDED.period, verified_at=EXCLUDED.verified_at`,
+	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_totp (principal_id, secret_ciphertext, digits, period, verified_at, last_used_step) VALUES ($1,$2,$3,$4,$5,0) ON CONFLICT (principal_id) DO UPDATE SET secret_ciphertext=EXCLUDED.secret_ciphertext, digits=EXCLUDED.digits, period=EXCLUDED.period, verified_at=EXCLUDED.verified_at, last_used_step=0`,
 		cred.PrincipalID, cred.SecretCiphertext, cred.Digits, cred.Period, nullTime(cred.VerifiedAt)); err != nil {
 		return err
 	}
@@ -545,6 +574,18 @@ func (s *Store) GetTOTPCredential(ctx context.Context, principalID string) (stor
 	}
 	c.VerifiedAt = fromNullTime(vt)
 	return c, err
+}
+
+func (s *Store) RecordTOTPStepIfNewer(ctx context.Context, principalID string, step int64) (bool, error) {
+	res, err := s.db.ExecContext(ctx, `UPDATE credentials_totp SET last_used_step=$1 WHERE principal_id=$2 AND last_used_step < $1`, step, principalID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Store) DeleteTOTPCredential(ctx context.Context, principalID, actorID, clientIP string) error {
@@ -1067,63 +1108,19 @@ func (s *Store) CheckPrincipalApplicationAccess(ctx context.Context, principalID
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	if p.Status != storage.PrincipalStatusActive {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_disabled"}, nil
-	}
 	app, err := s.GetApplicationByID(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
-	}
-	if !app.Enabled {
-		return storage.AccessCheckResult{Allowed: false, Reason: "application_disabled"}, nil
-	}
-	if !containsStr(app.AllowedPrincipalKinds, p.Kind) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_kind_denied"}, nil
-	}
-	if authSource != "" && !containsStr(app.AllowedAuthSources, authSource) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "auth_source_denied"}, nil
 	}
 	groups, err := s.ListPrincipalGroups(ctx, principalID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	groupIDs := make(map[string]struct{}, len(groups))
-	groupSlugs := make([]string, 0, len(groups))
-	for _, g := range groups {
-		groupIDs[g.ID] = struct{}{}
-		groupSlugs = append(groupSlugs, g.Slug)
-	}
 	grants, err := s.ListApplicationGrants(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	allowed := false
-	roleSet := make(map[string]struct{})
-	for _, gr := range grants {
-		matched := false
-		if gr.PrincipalID != "" && gr.PrincipalID == principalID {
-			matched = true
-		}
-		if gr.GroupID != "" {
-			if _, ok := groupIDs[gr.GroupID]; ok {
-				matched = true
-			}
-		}
-		if matched {
-			allowed = true
-			for _, r := range gr.AppRoles {
-				roleSet[r] = struct{}{}
-			}
-		}
-	}
-	if !allowed {
-		return storage.AccessCheckResult{Allowed: false, Reason: "no_matching_grant", Groups: groupSlugs}, nil
-	}
-	roles := make([]string, 0, len(roleSet))
-	for r := range roleSet {
-		roles = append(roles, r)
-	}
-	return storage.AccessCheckResult{Allowed: true, AppRoles: roles, Groups: groupSlugs}, nil
+	return storage.EvaluatePrincipalAccess(p, app, authSource, groups, grants), nil
 }
 
 func (s *Store) ListAuthorizedApplications(ctx context.Context, principalID, authSource string) ([]storage.Application, error) {
@@ -1265,14 +1262,29 @@ func (s *Store) GetPendingTxByRefHash(ctx context.Context, refSHA256 []byte, now
 }
 
 func (s *Store) UpdatePendingTx(ctx context.Context, t storage.PendingAuthTransaction) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET webauthn_session_json=$1, authenticated_principal_id=$2, completed_amr=$3 WHERE id=$4`,
-		nullString(t.WebAuthnSessionJSON), nullString(t.AuthenticatedPrincipalID), mustJSON(t.CompletedAMR, "[]"), t.ID)
+	paramsJSON := t.OIDCParamsJSON
+	if paramsJSON == "" {
+		paramsJSON = "{}"
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET webauthn_session_json=$1, authenticated_principal_id=$2, completed_amr=$3, oidc_params_json=$4 WHERE id=$5`,
+		nullString(t.WebAuthnSessionJSON), nullString(t.AuthenticatedPrincipalID), mustJSON(t.CompletedAMR, "[]"), paramsJSON, t.ID)
 	return err
 }
 
 func (s *Store) ConsumePendingTx(ctx context.Context, id string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET consumed_at=$1 WHERE id=$2 AND consumed_at IS NULL`, now.UTC().Truncate(time.Microsecond), id)
-	return err
+	ts := now.UTC().Truncate(time.Microsecond)
+	res, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET consumed_at=$1 WHERE id=$2 AND consumed_at IS NULL AND expires_at > $1`, ts, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
 }
 
 // --- OIDC Auth Codes & Refresh Token Families ---
@@ -1338,6 +1350,22 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return storage.RedeemedGrant{}, storage.ErrCodeAlreadyUsed
+	}
+	if params.RequirePKCE || c.CodeChallenge != "" {
+		if !storage.VerifyPKCES256(c.CodeChallenge, params.CodeVerifier) {
+			if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+				ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_redeemed",
+				ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+				ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+				Outcome: storage.AuditOutcomeDenied, ReasonCode: "pkce_failed", MetadataJSON: "{}",
+			}); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			return storage.RedeemedGrant{}, storage.ErrPKCEFailed
+		}
 	}
 
 	var scopes, amr []string
@@ -1754,6 +1782,9 @@ func (s *Store) ConsumeInvitation(ctx context.Context, params storage.ConsumeInv
 	}
 	for _, gid := range inv.PresetGroups {
 		if _, err := tx.ExecContext(ctx, `INSERT INTO group_members (group_id, principal_id, added_at) VALUES ($1,$2,$3) ON CONFLICT (group_id, principal_id) DO NOTHING`, gid, p.ID, now); err != nil {
+			if isForeignKeyViolation(err) {
+				return storage.ConsumeInvitationResult{}, fmt.Errorf("%w: preset group %s", storage.ErrNotFound, gid)
+			}
 			return storage.ConsumeInvitationResult{}, err
 		}
 	}
@@ -1802,13 +1833,27 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter storage.AuditFilter)
 	add("subject_principal_id", filter.SubjectID)
 	add("application_id", filter.ApplicationID)
 	add("outcome", filter.Outcome)
+	if qStr := strings.ToLower(strings.TrimSpace(filter.Query)); qStr != "" {
+		args = append(args, "%"+escapeLike(qStr)+"%")
+		p := len(args)
+		clauses = append(clauses, fmt.Sprintf("(LOWER(event_type) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(reason_code, '')) LIKE $%d ESCAPE '\\' OR LOWER(outcome) LIKE $%d ESCAPE '\\' OR LOWER(ip_addr) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(actor_principal_id::text, '')) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(subject_principal_id::text, '')) LIKE $%d ESCAPE '\\' OR LOWER(COALESCE(application_id::text, '')) LIKE $%d ESCAPE '\\')", p, p, p, p, p, p, p))
+	}
 
 	q := `SELECT id, occurred_at, event_type, actor_principal_id, subject_principal_id, application_id, ip_addr, outcome, reason_code, metadata_json FROM audit_events`
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
+	sortCol := "occurred_at"
+	switch filter.SortBy {
+	case "event_type", "outcome", "reason_code", "ip_addr", "occurred_at":
+		sortCol = filter.SortBy
+	}
+	sortDir := "DESC"
+	if strings.EqualFold(filter.SortDir, "asc") {
+		sortDir = "ASC"
+	}
 	args = append(args, limit, offset)
-	q += fmt.Sprintf(" ORDER BY occurred_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	q += fmt.Sprintf(" ORDER BY %s %s, id DESC LIMIT $%d OFFSET $%d", sortCol, sortDir, len(args)-1, len(args))
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -1880,7 +1925,7 @@ func (s *Store) ClaimOutboxMessages(ctx context.Context, limit int, now, lockUnt
 }
 
 func (s *Store) MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox_messages SET delivered_at=$1, locked_until=NULL WHERE id=$2`, deliveredAt.UTC().Truncate(time.Microsecond), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE outbox_messages SET delivered_at=$1, locked_until=NULL, payload_json='{}' WHERE id=$2`, deliveredAt.UTC().Truncate(time.Microsecond), id)
 	return err
 }
 
@@ -1984,9 +2029,113 @@ func scanApplication(row rowScanner) (storage.Application, error) {
 	return a, err
 }
 
+// --- Auth Lockouts ---
+
+func (s *Store) CheckAuthLockout(ctx context.Context, lockKey string, now time.Time) (bool, time.Duration, error) {
+	if lockKey == "" {
+		return false, 0, nil
+	}
+	now = now.UTC().Truncate(time.Microsecond)
+	var lockedUntil sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT locked_until FROM auth_lockouts WHERE lock_key=$1`, lockKey).Scan(&lockedUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if lockedUntil.Valid && now.Before(lockedUntil.Time) {
+		retry := lockedUntil.Time.Sub(now)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return true, retry, nil
+	}
+	return false, 0, nil
+}
+
+func (s *Store) RecordAuthFailure(ctx context.Context, params storage.AuthFailureParams) (bool, time.Duration, error) {
+	if params.Threshold <= 0 || params.LockKey == "" {
+		return false, 0, nil
+	}
+	now := params.Now.UTC().Truncate(time.Microsecond)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	// Ensure a row exists so FOR UPDATE serializes concurrent updates for this key.
+	if _, err := tx.ExecContext(ctx, `INSERT INTO auth_lockouts (lock_key, failures, window_end, locked_until, lockout_count, last_seen) VALUES ($1, 0, $2, NULL, 0, $3) ON CONFLICT (lock_key) DO NOTHING`,
+		params.LockKey, now.Add(params.Window), now); err != nil {
+		return false, 0, err
+	}
+
+	var failures, lockoutCount int64
+	var windowEnd time.Time
+	var lockedUntil sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT failures, window_end, locked_until, lockout_count FROM auth_lockouts WHERE lock_key=$1 FOR UPDATE`,
+		params.LockKey).Scan(&failures, &windowEnd, &lockedUntil, &lockoutCount); err != nil {
+		return false, 0, err
+	}
+
+	if now.After(windowEnd) && (!lockedUntil.Valid || now.After(lockedUntil.Time)) {
+		failures = 0
+		windowEnd = now.Add(params.Window)
+	}
+	failures++
+	lockedNow := false
+	var retryAfter time.Duration
+	newLockedUntil := lockedUntil
+	if int(failures) >= params.Threshold {
+		lockoutCount++
+		failures = 0
+		dur := params.BaseDuration
+		for i := int64(1); i < lockoutCount && dur < params.MaxDuration; i++ {
+			dur *= 2
+		}
+		if dur > params.MaxDuration {
+			dur = params.MaxDuration
+		}
+		if dur < time.Second {
+			dur = time.Second
+		}
+		lu := now.Add(dur)
+		newLockedUntil = sql.NullTime{Time: lu, Valid: true}
+		windowEnd = now.Add(params.Window + dur)
+		lockedNow = true
+		retryAfter = dur
+	}
+
+	if _, err := tx.ExecContext(ctx, `UPDATE auth_lockouts SET failures=$1, window_end=$2, locked_until=$3, lockout_count=$4, last_seen=$5 WHERE lock_key=$6`,
+		failures, windowEnd, newLockedUntil, lockoutCount, now, params.LockKey); err != nil {
+		return false, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return false, 0, err
+	}
+	return lockedNow, retryAfter, nil
+}
+
+func (s *Store) ResetAuthLockout(ctx context.Context, lockKey string) error {
+	if lockKey == "" {
+		return nil
+	}
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_lockouts WHERE lock_key=$1`, lockKey)
+	return err
+}
+
 func isUniqueViolation(err error) bool {
 	var pgErr *pgconn.PgError
 	if errors.As(err, &pgErr) && pgErr.Code == "23505" {
+		return true
+	}
+	return false
+}
+
+func isForeignKeyViolation(err error) bool {
+	var pgErr *pgconn.PgError
+	if errors.As(err, &pgErr) && pgErr.Code == "23503" {
 		return true
 	}
 	return false
@@ -2036,4 +2185,11 @@ func containsStr(slice []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func escapeLike(s string) string {
+	s = strings.ReplaceAll(s, `\`, `\\`)
+	s = strings.ReplaceAll(s, `%`, `\%`)
+	s = strings.ReplaceAll(s, `_`, `\_`)
+	return s
 }

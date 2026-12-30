@@ -20,7 +20,7 @@ import (
 	"sync"
 	"time"
 
-	decentdbdrv "github.com/sphildreth/decentdb/bindings/go/decentdb-go"
+	decentdbdrv "github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3"
 
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/storage"
@@ -28,6 +28,17 @@ import (
 
 //go:embed migrations/001_initial.sql
 var migration001SQL string
+
+//go:embed migrations/002_hardening.sql
+var migration002SQL string
+
+var migrations = []struct {
+	version int
+	sql     string
+}{
+	{version: 1, sql: migration001SQL},
+	{version: 2, sql: migration002SQL},
+}
 
 // Store implements storage.Provider backed by DecentDB.
 type Store struct {
@@ -156,23 +167,32 @@ func (s *Store) migrateLocked(ctx context.Context) error {
 	if ver >= storage.LatestSchemaVersion {
 		return nil
 	}
-	stmts := splitSQLStatements(migration001SQL)
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return err
-	}
-	defer func() { _ = tx.Rollback() }()
-
-	for _, stmt := range stmts {
-		if _, err := tx.ExecContext(ctx, stmt); err != nil {
-			return fmt.Errorf("apply decentdb migration statement %q: %w", truncSQL(stmt), err)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	for _, m := range migrations {
+		if m.version <= ver {
+			continue
+		}
+		stmts := splitSQLStatements(m.sql)
+		tx, err := s.db.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		for _, stmt := range stmts {
+			if _, err := tx.ExecContext(ctx, stmt); err != nil {
+				_ = tx.Rollback()
+				return fmt.Errorf("apply decentdb migration %03d statement %q: %w", m.version, truncSQL(stmt), err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)`,
+			m.version, now); err != nil {
+			_ = tx.Rollback()
+			return fmt.Errorf("record decentdb migration %03d: %w", m.version, err)
+		}
+		if err := tx.Commit(); err != nil {
+			return fmt.Errorf("commit decentdb migration %03d: %w", m.version, err)
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO schema_migrations (version, applied_at) VALUES ($1, $2)`,
-		storage.LatestSchemaVersion, time.Now().UTC().Truncate(time.Microsecond)); err != nil {
-		return fmt.Errorf("record decentdb migration 001: %w", err)
-	}
-	return tx.Commit()
+	return nil
 }
 
 func (s *Store) VerifyInitialized(ctx context.Context) error {
@@ -276,8 +296,7 @@ func (s *Store) Backup(_ context.Context, destPath string) error {
 		}
 		_ = direct.Close()
 	} else {
-		// Fallback to direct file copy when no WAL changes remain.
-		backupErr = copyFile(s.path, destPath)
+		backupErr = fmt.Errorf("open decentdb for consistent backup: %w", err)
 	}
 
 	reopen, reopenErr := sql.Open("decentdb", s.path)
@@ -665,12 +684,12 @@ func (s *Store) SetTOTPCredential(ctx context.Context, cred storage.TOTPCredenti
 	var existing string
 	qerr := tx.QueryRowContext(ctx, `SELECT principal_id FROM credentials_totp WHERE principal_id=$1`, cred.PrincipalID).Scan(&existing)
 	if errors.Is(qerr, sql.ErrNoRows) {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_totp (principal_id, secret_ciphertext, digits, period, verified_at) VALUES ($1,$2,$3,$4,$5)`,
+		if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_totp (principal_id, secret_ciphertext, digits, period, verified_at, last_used_step) VALUES ($1,$2,$3,$4,$5,0)`,
 			cred.PrincipalID, cred.SecretCiphertext, int64(cred.Digits), int64(cred.Period), nullTime(cred.VerifiedAt)); err != nil {
 			return err
 		}
 	} else if qerr == nil {
-		if _, err := tx.ExecContext(ctx, `UPDATE credentials_totp SET secret_ciphertext=$1, digits=$2, period=$3, verified_at=$4 WHERE principal_id=$5`,
+		if _, err := tx.ExecContext(ctx, `UPDATE credentials_totp SET secret_ciphertext=$1, digits=$2, period=$3, verified_at=$4, last_used_step=0 WHERE principal_id=$5`,
 			cred.SecretCiphertext, int64(cred.Digits), int64(cred.Period), nullTime(cred.VerifiedAt), cred.PrincipalID); err != nil {
 			return err
 		}
@@ -700,6 +719,19 @@ func (s *Store) GetTOTPCredential(ctx context.Context, principalID string) (stor
 	c.Period = int(period)
 	c.VerifiedAt = fromNullTime(vt)
 	return c, err
+}
+
+func (s *Store) RecordTOTPStepIfNewer(ctx context.Context, principalID string, step int64) (bool, error) {
+	defer s.lockTx()()
+	res, err := s.db.ExecContext(ctx, `UPDATE credentials_totp SET last_used_step=$1 WHERE principal_id=$2 AND (last_used_step IS NULL OR last_used_step < $1)`, step, principalID)
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Store) DeleteTOTPCredential(ctx context.Context, principalID, actorID, clientIP string) error {
@@ -867,8 +899,12 @@ func (s *Store) DeleteGroup(ctx context.Context, id, actorID, clientIP string) e
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, _ = tx.ExecContext(ctx, `DELETE FROM group_members WHERE group_id=$1`, id)
-	_, _ = tx.ExecContext(ctx, `DELETE FROM application_grants WHERE group_id=$1`, id)
+	if _, err := tx.ExecContext(ctx, `DELETE FROM group_members WHERE group_id=$1`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM application_grants WHERE group_id=$1`, id); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM groups WHERE id=$1`, id)
 	if err != nil {
 		return err
@@ -1199,8 +1235,17 @@ func (s *Store) DeleteApplication(ctx context.Context, id, actorID, clientIP str
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	_, _ = tx.ExecContext(ctx, `DELETE FROM oidc_clients WHERE application_id=$1`, id)
-	_, _ = tx.ExecContext(ctx, `DELETE FROM application_grants WHERE application_id=$1`, id)
+	for _, q := range []string{
+		`DELETE FROM oidc_auth_codes WHERE application_id=$1`,
+		`DELETE FROM oidc_grants WHERE application_id=$1`,
+		`DELETE FROM pending_auth_transactions WHERE application_id=$1`,
+		`DELETE FROM oidc_clients WHERE application_id=$1`,
+		`DELETE FROM application_grants WHERE application_id=$1`,
+	} {
+		if _, err := tx.ExecContext(ctx, q, id); err != nil {
+			return err
+		}
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM applications WHERE id=$1`, id)
 	if err != nil {
 		return err
@@ -1315,63 +1360,19 @@ func (s *Store) checkAccessLocked(ctx context.Context, principalID, applicationI
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	if p.Status != storage.PrincipalStatusActive {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_disabled"}, nil
-	}
 	app, err := s.getApplicationByIDLocked(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
-	}
-	if !app.Enabled {
-		return storage.AccessCheckResult{Allowed: false, Reason: "application_disabled"}, nil
-	}
-	if !containsStr(app.AllowedPrincipalKinds, p.Kind) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "principal_kind_denied"}, nil
-	}
-	if authSource != "" && !containsStr(app.AllowedAuthSources, authSource) {
-		return storage.AccessCheckResult{Allowed: false, Reason: "auth_source_denied"}, nil
 	}
 	groups, err := s.listPrincipalGroupsLocked(ctx, principalID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	groupIDs := make(map[string]struct{}, len(groups))
-	groupSlugs := make([]string, 0, len(groups))
-	for _, g := range groups {
-		groupIDs[g.ID] = struct{}{}
-		groupSlugs = append(groupSlugs, g.Slug)
-	}
 	grants, err := s.listApplicationGrantsLocked(ctx, applicationID)
 	if err != nil {
 		return storage.AccessCheckResult{}, err
 	}
-	allowed := false
-	roleSet := make(map[string]struct{})
-	for _, gr := range grants {
-		matched := false
-		if gr.PrincipalID != "" && gr.PrincipalID == principalID {
-			matched = true
-		}
-		if gr.GroupID != "" {
-			if _, ok := groupIDs[gr.GroupID]; ok {
-				matched = true
-			}
-		}
-		if matched {
-			allowed = true
-			for _, r := range gr.AppRoles {
-				roleSet[r] = struct{}{}
-			}
-		}
-	}
-	if !allowed {
-		return storage.AccessCheckResult{Allowed: false, Reason: "no_matching_grant", Groups: groupSlugs}, nil
-	}
-	roles := make([]string, 0, len(roleSet))
-	for r := range roleSet {
-		roles = append(roles, r)
-	}
-	return storage.AccessCheckResult{Allowed: true, AppRoles: roles, Groups: groupSlugs}, nil
+	return storage.EvaluatePrincipalAccess(p, app, authSource, groups, grants), nil
 }
 
 func (s *Store) ListAuthorizedApplications(ctx context.Context, principalID, authSource string) ([]storage.Application, error) {
@@ -1523,15 +1524,30 @@ func (s *Store) GetPendingTxByRefHash(ctx context.Context, refSHA256 []byte, now
 
 func (s *Store) UpdatePendingTx(ctx context.Context, t storage.PendingAuthTransaction) error {
 	defer s.lockTx()()
-	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET webauthn_session_json=$1, authenticated_principal_id=$2, completed_amr=$3 WHERE id=$4`,
-		nullString(t.WebAuthnSessionJSON), nullString(t.AuthenticatedPrincipalID), mustJSON(t.CompletedAMR, "[]"), t.ID)
+	paramsJSON := t.OIDCParamsJSON
+	if paramsJSON == "" {
+		paramsJSON = "{}"
+	}
+	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET webauthn_session_json=$1, authenticated_principal_id=$2, completed_amr=$3, oidc_params_json=$4 WHERE id=$5`,
+		nullString(t.WebAuthnSessionJSON), nullString(t.AuthenticatedPrincipalID), mustJSON(t.CompletedAMR, "[]"), paramsJSON, t.ID)
 	return err
 }
 
 func (s *Store) ConsumePendingTx(ctx context.Context, id string, now time.Time) error {
 	defer s.lockTx()()
-	_, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET consumed_at=$1 WHERE id=$2 AND consumed_at IS NULL`, now.UTC().Truncate(time.Microsecond), id)
-	return err
+	ts := now.UTC().Truncate(time.Microsecond)
+	res, err := s.db.ExecContext(ctx, `UPDATE pending_auth_transactions SET consumed_at=$1 WHERE id=$2 AND consumed_at IS NULL AND expires_at > $1`, ts, id)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n == 0 {
+		return storage.ErrNotFound
+	}
+	return nil
 }
 
 // --- OIDC Auth Codes & Refresh Token Families ---
@@ -1595,6 +1611,22 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 
 	if _, err := tx.ExecContext(ctx, `UPDATE oidc_auth_codes SET consumed_at=$1 WHERE code_sha256=$2 AND consumed_at IS NULL`, now, params.CodeSHA256); err != nil {
 		return storage.RedeemedGrant{}, err
+	}
+	if params.RequirePKCE || c.CodeChallenge != "" {
+		if !storage.VerifyPKCES256(c.CodeChallenge, params.CodeVerifier) {
+			if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+				ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_redeemed",
+				ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+				ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+				Outcome: storage.AuditOutcomeDenied, ReasonCode: "pkce_failed", MetadataJSON: "{}",
+			}); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			return storage.RedeemedGrant{}, storage.ErrPKCEFailed
+		}
 	}
 
 	var scopes, amr []string
@@ -2023,6 +2055,14 @@ func (s *Store) ConsumeInvitation(ctx context.Context, params storage.ConsumeInv
 		}
 	}
 	for _, gid := range inv.PresetGroups {
+		var groupExists string
+		gErr := tx.QueryRowContext(ctx, `SELECT id FROM groups WHERE id=$1`, gid).Scan(&groupExists)
+		if errors.Is(gErr, sql.ErrNoRows) {
+			return storage.ConsumeInvitationResult{}, fmt.Errorf("%w: preset group %s", storage.ErrNotFound, gid)
+		}
+		if gErr != nil {
+			return storage.ConsumeInvitationResult{}, gErr
+		}
 		var existing string
 		qerr := tx.QueryRowContext(ctx, `SELECT group_id FROM group_members WHERE group_id=$1 AND principal_id=$2`, gid, p.ID).Scan(&existing)
 		if errors.Is(qerr, sql.ErrNoRows) {
@@ -2078,13 +2118,27 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter storage.AuditFilter)
 	add("subject_principal_id", filter.SubjectID)
 	add("application_id", filter.ApplicationID)
 	add("outcome", filter.Outcome)
+	if qStr := strings.ToLower(strings.TrimSpace(filter.Query)); qStr != "" {
+		args = append(args, "%"+qStr+"%")
+		p := len(args)
+		clauses = append(clauses, fmt.Sprintf("(LOWER(event_type) LIKE $%d OR LOWER(COALESCE(reason_code, '')) LIKE $%d OR LOWER(outcome) LIKE $%d OR LOWER(ip_addr) LIKE $%d OR LOWER(COALESCE(actor_principal_id, '')) LIKE $%d OR LOWER(COALESCE(subject_principal_id, '')) LIKE $%d OR LOWER(COALESCE(application_id, '')) LIKE $%d)", p, p, p, p, p, p, p))
+	}
 
 	q := `SELECT id, occurred_at, event_type, actor_principal_id, subject_principal_id, application_id, ip_addr, outcome, reason_code, metadata_json FROM audit_events`
 	if len(clauses) > 0 {
 		q += " WHERE " + strings.Join(clauses, " AND ")
 	}
+	sortCol := "occurred_at"
+	switch filter.SortBy {
+	case "event_type", "outcome", "reason_code", "ip_addr", "occurred_at":
+		sortCol = filter.SortBy
+	}
+	sortDir := "DESC"
+	if strings.EqualFold(filter.SortDir, "asc") {
+		sortDir = "ASC"
+	}
 	args = append(args, int64(limit), int64(offset))
-	q += fmt.Sprintf(" ORDER BY occurred_at DESC LIMIT $%d OFFSET $%d", len(args)-1, len(args))
+	q += fmt.Sprintf(" ORDER BY %s %s, id DESC LIMIT $%d OFFSET $%d", sortCol, sortDir, len(args)-1, len(args))
 
 	rows, err := s.db.QueryContext(ctx, q, args...)
 	if err != nil {
@@ -2161,7 +2215,7 @@ func (s *Store) ClaimOutboxMessages(ctx context.Context, limit int, now, lockUnt
 
 func (s *Store) MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error {
 	defer s.lockTx()()
-	_, err := s.db.ExecContext(ctx, `UPDATE outbox_messages SET delivered_at=$1, locked_until=NULL WHERE id=$2`, deliveredAt.UTC().Truncate(time.Microsecond), id)
+	_, err := s.db.ExecContext(ctx, `UPDATE outbox_messages SET delivered_at=$1, locked_until=NULL, payload_json='{}' WHERE id=$2`, deliveredAt.UTC().Truncate(time.Microsecond), id)
 	return err
 }
 
@@ -2269,12 +2323,10 @@ func scanApplication(row rowScanner) (storage.Application, error) {
 func isUniqueViolation(err error) bool {
 	var dErr *decentdbdrv.DecentDBError
 	if errors.As(err, &dErr) {
-		if dErr.SQLState == "23505" || dErr.Code == 3 {
-			return true
-		}
+		return dErr.SQLState == "23505" || dErr.Code == 3
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate") || strings.Contains(msg, "constraint")
+	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate")
 }
 
 func splitSQLStatements(sqlText string) []string {
@@ -2342,6 +2394,111 @@ func mustJSON(v any, fallback string) string {
 		return fallback
 	}
 	return string(b)
+}
+
+// --- Auth Lockouts ---
+
+func (s *Store) CheckAuthLockout(ctx context.Context, lockKey string, now time.Time) (bool, time.Duration, error) {
+	if lockKey == "" {
+		return false, 0, nil
+	}
+	defer s.lockTx()()
+	now = now.UTC().Truncate(time.Microsecond)
+	var lockedUntil sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT locked_until FROM auth_lockouts WHERE lock_key=$1`, lockKey).Scan(&lockedUntil)
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, 0, nil
+	}
+	if err != nil {
+		return false, 0, err
+	}
+	if lockedUntil.Valid && now.Before(lockedUntil.Time) {
+		retry := lockedUntil.Time.Sub(now)
+		if retry < time.Second {
+			retry = time.Second
+		}
+		return true, retry, nil
+	}
+	return false, 0, nil
+}
+
+func (s *Store) RecordAuthFailure(ctx context.Context, params storage.AuthFailureParams) (bool, time.Duration, error) {
+	if params.Threshold <= 0 || params.LockKey == "" {
+		return false, 0, nil
+	}
+	defer s.lockTx()()
+	now := params.Now.UTC().Truncate(time.Microsecond)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return false, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	var failures, lockoutCount int64
+	var windowEnd time.Time
+	var lockedUntil sql.NullTime
+	exists := true
+	err = tx.QueryRowContext(ctx, `SELECT failures, window_end, locked_until, lockout_count FROM auth_lockouts WHERE lock_key=$1`,
+		params.LockKey).Scan(&failures, &windowEnd, &lockedUntil, &lockoutCount)
+	if errors.Is(err, sql.ErrNoRows) {
+		exists = false
+		windowEnd = now.Add(params.Window)
+	} else if err != nil {
+		return false, 0, err
+	}
+
+	if exists && now.After(windowEnd) && (!lockedUntil.Valid || now.After(lockedUntil.Time)) {
+		failures = 0
+		windowEnd = now.Add(params.Window)
+	}
+	failures++
+	lockedNow := false
+	var retryAfter time.Duration
+	newLockedUntil := lockedUntil
+	if int(failures) >= params.Threshold {
+		lockoutCount++
+		failures = 0
+		dur := params.BaseDuration
+		for i := int64(1); i < lockoutCount && dur < params.MaxDuration; i++ {
+			dur *= 2
+		}
+		if dur > params.MaxDuration {
+			dur = params.MaxDuration
+		}
+		if dur < time.Second {
+			dur = time.Second
+		}
+		lu := now.Add(dur)
+		newLockedUntil = sql.NullTime{Time: lu, Valid: true}
+		windowEnd = now.Add(params.Window + dur)
+		lockedNow = true
+		retryAfter = dur
+	}
+
+	if !exists {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO auth_lockouts (lock_key, failures, window_end, locked_until, lockout_count, last_seen) VALUES ($1,$2,$3,$4,$5,$6)`,
+			params.LockKey, failures, windowEnd, newLockedUntil, lockoutCount, now); err != nil {
+			return false, 0, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE auth_lockouts SET failures=$1, window_end=$2, locked_until=$3, lockout_count=$4, last_seen=$5 WHERE lock_key=$6`,
+			failures, windowEnd, newLockedUntil, lockoutCount, now, params.LockKey); err != nil {
+			return false, 0, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return false, 0, err
+	}
+	return lockedNow, retryAfter, nil
+}
+
+func (s *Store) ResetAuthLockout(ctx context.Context, lockKey string) error {
+	if lockKey == "" {
+		return nil
+	}
+	defer s.lockTx()()
+	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_lockouts WHERE lock_key=$1`, lockKey)
+	return err
 }
 
 func containsStr(slice []string, target string) bool {

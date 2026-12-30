@@ -21,17 +21,32 @@ const (
 	ProviderDecentDB = "decentdb"
 	ProviderPostgres = "postgres"
 
-	DefaultListenAddr         = "0.0.0.0:8080"
-	DefaultSessionIdleTimeout = 12 * time.Hour
-	DefaultSessionMaxLifetime = 168 * time.Hour
-	DefaultPasswordMinLength  = 12
-	DefaultArgon2MemoryKiB    = 65536
-	DefaultArgon2Iterations   = 3
-	DefaultArgon2Parallelism  = 2
-	DefaultPostgresMaxConns   = 15
-	DefaultLogLevel           = "info"
-	DefaultLogFormat          = "json"
-	DefaultSMTPPort           = 587
+	DefaultListenAddr              = "0.0.0.0:8080"
+	DefaultSessionIdleTimeout      = 12 * time.Hour
+	DefaultSessionMaxLifetime      = 168 * time.Hour
+	DefaultAdminMFAMaxAge          = 1 * time.Hour
+	DefaultAdminSensitiveMFAMaxAge = 15 * time.Minute
+	DefaultAccountReauthWindow     = 10 * time.Minute
+	DefaultPasswordMinLength       = 12
+	DefaultArgon2MemoryKiB         = 65536
+	DefaultArgon2Iterations        = 3
+	DefaultArgon2Parallelism       = 2
+	DefaultPostgresMaxConns        = 15
+	DefaultLogLevel                = "info"
+	DefaultLogFormat               = "json"
+	DefaultSMTPPort                = 587
+	DefaultTelegramAPIBaseURL      = "https://api.telegram.org"
+	DefaultTelegramTimeout         = 10 * time.Second
+	DefaultTelegramDedupWindow     = 5 * time.Minute
+
+	DefaultRateLimitGeneralRequests    = 60
+	DefaultRateLimitCredentialRequests = 10
+	DefaultRateLimitWindow             = time.Minute
+	DefaultRateLimitMaxTrackedKeys     = 4096
+	DefaultAccountLockoutThreshold     = 5
+	DefaultAccountLockoutWindow        = 15 * time.Minute
+	DefaultAccountLockoutBaseDuration  = time.Minute
+	DefaultAccountLockoutMaxDuration   = 15 * time.Minute
 
 	// RFC 9106 second recommendation floors.
 	MinArgon2MemoryKiB   = 19456
@@ -72,15 +87,30 @@ type LoadOptions struct {
 	DevInsecureLocalhost bool
 }
 
+// DefaultTelegramEvents returns the default allowlist of alertable security events.
+func DefaultTelegramEvents() []string {
+	return []string{
+		"auth.rate_limited",
+		"oidc.refresh_reuse_detected",
+		"admin.access_denied",
+		"credential.webauthn_failed",
+		"auth.webauthn_failed",
+		"credential.changed",
+		"admin.sessions.revoke_all",
+		"signing_key.rotated",
+	}
+}
+
 // Config is the validated runtime configuration for LockPin.
 type Config struct {
-	Issuer         string         `yaml:"issuer"`
-	ListenAddr     string         `yaml:"listen_addr"`
-	TrustedProxies []string       `yaml:"trusted_proxies"`
-	Security       SecurityConfig `yaml:"security"`
-	Storage        StorageConfig  `yaml:"storage"`
-	Logging        LoggingConfig  `yaml:"logging"`
-	SMTP           SMTPConfig     `yaml:"smtp"`
+	Issuer         string              `yaml:"issuer"`
+	ListenAddr     string              `yaml:"listen_addr"`
+	TrustedProxies []string            `yaml:"trusted_proxies"`
+	Security       SecurityConfig      `yaml:"security"`
+	Storage        StorageConfig       `yaml:"storage"`
+	Logging        LoggingConfig       `yaml:"logging"`
+	SMTP           SMTPConfig          `yaml:"smtp"`
+	Notifications  NotificationsConfig `yaml:"notifications"`
 
 	// Derived / runtime-only fields (never deserialized from YAML).
 	DevInsecureLocalhost bool           `yaml:"-"`
@@ -88,17 +118,89 @@ type Config struct {
 	issuerURL            *url.URL
 }
 
+// NotificationsConfig configures optional outbound system/security alert channels.
+type NotificationsConfig struct {
+	Telegram TelegramConfig `yaml:"telegram"`
+}
+
+// TelegramConfig configures optional Telegram Bot API security alert delivery.
+type TelegramConfig struct {
+	Enabled      bool     `yaml:"enabled"`
+	BotTokenFile string   `yaml:"bot_token_file"`
+	BotToken     string   `yaml:"-"` // env-only: LOCKPIN_TELEGRAM_BOT_TOKEN
+	ChatID       string   `yaml:"chat_id"`
+	ThreadID     int64    `yaml:"thread_id"`
+	APIBaseURL   string   `yaml:"api_base_url"`
+	Timeout      Duration `yaml:"timeout"`
+	DedupWindow  Duration `yaml:"dedup_window"`
+	Events       []string `yaml:"events"`
+}
+
 // SecurityConfig controls cryptography, sessions, and authentication defaults.
 type SecurityConfig struct {
-	MasterKeyFile      string   `yaml:"master_key_file"`
-	MasterKey          string   `yaml:"-"` // env-only: LOCKPIN_MASTER_KEY
-	SessionIdleTimeout Duration `yaml:"session_idle_timeout"`
-	SessionMaxLifetime Duration `yaml:"session_max_lifetime"`
-	PersonasEnabled    bool     `yaml:"personas_enabled"`
-	PasswordMinLength  int      `yaml:"password_min_length"`
-	Argon2MemoryKiB    uint32   `yaml:"argon2_memory_kib"`
-	Argon2Iterations   uint32   `yaml:"argon2_iterations"`
-	Argon2Parallelism  uint8    `yaml:"argon2_parallelism"`
+	MasterKeyFile           string          `yaml:"master_key_file"`
+	MasterKey               string          `yaml:"-"` // env-only: LOCKPIN_MASTER_KEY
+	SessionIdleTimeout      Duration        `yaml:"session_idle_timeout"`
+	SessionMaxLifetime      Duration        `yaml:"session_max_lifetime"`
+	AdminRequireMFA         *bool           `yaml:"admin_require_mfa"`
+	AdminMFAMaxAge          Duration        `yaml:"admin_mfa_max_age"`
+	AdminSensitiveMFAMaxAge Duration        `yaml:"admin_sensitive_mfa_max_age"`
+	AccountReauthWindow     Duration        `yaml:"account_reauth_window"`
+	PersonasEnabled         bool            `yaml:"personas_enabled"`
+	PasswordMinLength       int             `yaml:"password_min_length"`
+	Argon2MemoryKiB         uint32          `yaml:"argon2_memory_kib"`
+	Argon2Iterations        uint32          `yaml:"argon2_iterations"`
+	Argon2Parallelism       uint8           `yaml:"argon2_parallelism"`
+	RateLimit               RateLimitConfig `yaml:"rate_limit"`
+}
+
+// AdminMFARequired reports whether admin API routes require MFA verification (defaults to true).
+func (s SecurityConfig) AdminMFARequired() bool {
+	if s.AdminRequireMFA == nil {
+		return true
+	}
+	return *s.AdminRequireMFA
+}
+
+// RateLimitConfig controls per-IP rate limiting and per-account exponential lockout.
+type RateLimitConfig struct {
+	GeneralRequestsPerWindow    int      `yaml:"general_requests_per_window"`
+	CredentialRequestsPerWindow int      `yaml:"credential_requests_per_window"`
+	Window                      Duration `yaml:"window"`
+	MaxTrackedKeys              int      `yaml:"max_tracked_keys"`
+	AccountLockoutThreshold     int      `yaml:"account_lockout_threshold"`
+	AccountLockoutWindow        Duration `yaml:"account_lockout_window"`
+	AccountLockoutBaseDuration  Duration `yaml:"account_lockout_base_duration"`
+	AccountLockoutMaxDuration   Duration `yaml:"account_lockout_max_duration"`
+}
+
+// WithDefaults fills any zero-valued fields with LockPin's default rate-limit settings.
+func (r RateLimitConfig) WithDefaults() RateLimitConfig {
+	if r.GeneralRequestsPerWindow == 0 {
+		r.GeneralRequestsPerWindow = DefaultRateLimitGeneralRequests
+	}
+	if r.CredentialRequestsPerWindow == 0 {
+		r.CredentialRequestsPerWindow = DefaultRateLimitCredentialRequests
+	}
+	if r.Window == 0 {
+		r.Window = Duration(DefaultRateLimitWindow)
+	}
+	if r.MaxTrackedKeys == 0 {
+		r.MaxTrackedKeys = DefaultRateLimitMaxTrackedKeys
+	}
+	if r.AccountLockoutThreshold == 0 {
+		r.AccountLockoutThreshold = DefaultAccountLockoutThreshold
+	}
+	if r.AccountLockoutWindow == 0 {
+		r.AccountLockoutWindow = Duration(DefaultAccountLockoutWindow)
+	}
+	if r.AccountLockoutBaseDuration == 0 {
+		r.AccountLockoutBaseDuration = Duration(DefaultAccountLockoutBaseDuration)
+	}
+	if r.AccountLockoutMaxDuration == 0 {
+		r.AccountLockoutMaxDuration = Duration(DefaultAccountLockoutMaxDuration)
+	}
+	return r
 }
 
 // StorageConfig selects and configures exactly one storage provider.
@@ -208,6 +310,34 @@ func applyEnvOverrides(cfg *Config) error {
 		}
 		cfg.Security.SessionMaxLifetime = Duration(d)
 	}
+	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_REQUIRE_MFA"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ADMIN_REQUIRE_MFA: %w", err)
+		}
+		cfg.Security.AdminRequireMFA = &b
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_MFA_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ADMIN_MFA_MAX_AGE: %w", err)
+		}
+		cfg.Security.AdminMFAMaxAge = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE: %w", err)
+		}
+		cfg.Security.AdminSensitiveMFAMaxAge = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ACCOUNT_REAUTH_WINDOW"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_REAUTH_WINDOW: %w", err)
+		}
+		cfg.Security.AccountReauthWindow = Duration(d)
+	}
 	if v, ok := os.LookupEnv("LOCKPIN_PERSONAS_ENABLED"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
 		if err != nil {
@@ -221,6 +351,62 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid LOCKPIN_PASSWORD_MIN_LENGTH: %w", err)
 		}
 		cfg.Security.PasswordMinLength = n
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_RATE_LIMIT_GENERAL_REQUESTS"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_RATE_LIMIT_GENERAL_REQUESTS: %w", err)
+		}
+		cfg.Security.RateLimit.GeneralRequestsPerWindow = n
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS: %w", err)
+		}
+		cfg.Security.RateLimit.CredentialRequestsPerWindow = n
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_RATE_LIMIT_WINDOW"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_RATE_LIMIT_WINDOW: %w", err)
+		}
+		cfg.Security.RateLimit.Window = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_RATE_LIMIT_MAX_TRACKED_KEYS"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_RATE_LIMIT_MAX_TRACKED_KEYS: %w", err)
+		}
+		cfg.Security.RateLimit.MaxTrackedKeys = n
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.Atoi(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD: %w", err)
+		}
+		cfg.Security.RateLimit.AccountLockoutThreshold = n
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ACCOUNT_LOCKOUT_WINDOW"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_LOCKOUT_WINDOW: %w", err)
+		}
+		cfg.Security.RateLimit.AccountLockoutWindow = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ACCOUNT_LOCKOUT_BASE_DURATION"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_LOCKOUT_BASE_DURATION: %w", err)
+		}
+		cfg.Security.RateLimit.AccountLockoutBaseDuration = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ACCOUNT_LOCKOUT_MAX_DURATION"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_LOCKOUT_MAX_DURATION: %w", err)
+		}
+		cfg.Security.RateLimit.AccountLockoutMaxDuration = Duration(d)
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_STORAGE_PROVIDER"); ok {
 		cfg.Storage.Provider = strings.TrimSpace(v)
@@ -276,6 +462,62 @@ func applyEnvOverrides(cfg *Config) error {
 	if v, ok := os.LookupEnv("LOCKPIN_SMTP_PASSWORD"); ok {
 		cfg.SMTP.Password = v
 	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_ENABLED"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_TELEGRAM_ENABLED: %w", err)
+		}
+		cfg.Notifications.Telegram.Enabled = b
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_BOT_TOKEN_FILE"); ok {
+		cfg.Notifications.Telegram.BotTokenFile = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_BOT_TOKEN"); ok {
+		cfg.Notifications.Telegram.BotToken = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_CHAT_ID"); ok {
+		cfg.Notifications.Telegram.ChatID = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_THREAD_ID"); ok && strings.TrimSpace(v) != "" {
+		n, err := strconv.ParseInt(strings.TrimSpace(v), 10, 64)
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_TELEGRAM_THREAD_ID: %w", err)
+		}
+		cfg.Notifications.Telegram.ThreadID = n
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_API_BASE_URL"); ok {
+		cfg.Notifications.Telegram.APIBaseURL = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_TIMEOUT"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_TELEGRAM_TIMEOUT: %w", err)
+		}
+		cfg.Notifications.Telegram.Timeout = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_DEDUP_WINDOW"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_TELEGRAM_DEDUP_WINDOW: %w", err)
+		}
+		cfg.Notifications.Telegram.DedupWindow = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_TELEGRAM_EVENTS"); ok {
+		trimmed := strings.TrimSpace(v)
+		if trimmed == "" {
+			cfg.Notifications.Telegram.Events = nil
+		} else {
+			parts := strings.Split(trimmed, ",")
+			out := make([]string, 0, len(parts))
+			for _, p := range parts {
+				p = strings.TrimSpace(p)
+				if p != "" {
+					out = append(out, p)
+				}
+			}
+			cfg.Notifications.Telegram.Events = out
+		}
+	}
 	if v, ok := os.LookupEnv("LOCKPIN_DEV_INSECURE_LOCALHOST"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
 		if err != nil {
@@ -296,6 +538,19 @@ func applyDefaults(cfg *Config) {
 	if cfg.Security.SessionMaxLifetime == 0 {
 		cfg.Security.SessionMaxLifetime = Duration(DefaultSessionMaxLifetime)
 	}
+	if cfg.Security.AdminRequireMFA == nil {
+		t := true
+		cfg.Security.AdminRequireMFA = &t
+	}
+	if cfg.Security.AdminMFAMaxAge == 0 {
+		cfg.Security.AdminMFAMaxAge = Duration(DefaultAdminMFAMaxAge)
+	}
+	if cfg.Security.AdminSensitiveMFAMaxAge == 0 {
+		cfg.Security.AdminSensitiveMFAMaxAge = Duration(DefaultAdminSensitiveMFAMaxAge)
+	}
+	if cfg.Security.AccountReauthWindow == 0 {
+		cfg.Security.AccountReauthWindow = Duration(DefaultAccountReauthWindow)
+	}
 	if cfg.Security.PasswordMinLength == 0 {
 		cfg.Security.PasswordMinLength = DefaultPasswordMinLength
 	}
@@ -308,6 +563,7 @@ func applyDefaults(cfg *Config) {
 	if cfg.Security.Argon2Parallelism == 0 {
 		cfg.Security.Argon2Parallelism = DefaultArgon2Parallelism
 	}
+	cfg.Security.RateLimit = cfg.Security.RateLimit.WithDefaults()
 	if cfg.Storage.Postgres.MaxOpenConns == 0 {
 		cfg.Storage.Postgres.MaxOpenConns = DefaultPostgresMaxConns
 	}
@@ -319,6 +575,18 @@ func applyDefaults(cfg *Config) {
 	}
 	if cfg.SMTP.Port == 0 {
 		cfg.SMTP.Port = DefaultSMTPPort
+	}
+	if cfg.Notifications.Telegram.APIBaseURL == "" {
+		cfg.Notifications.Telegram.APIBaseURL = DefaultTelegramAPIBaseURL
+	}
+	if cfg.Notifications.Telegram.Timeout == 0 {
+		cfg.Notifications.Telegram.Timeout = Duration(DefaultTelegramTimeout)
+	}
+	if cfg.Notifications.Telegram.DedupWindow == 0 {
+		cfg.Notifications.Telegram.DedupWindow = Duration(DefaultTelegramDedupWindow)
+	}
+	if len(cfg.Notifications.Telegram.Events) == 0 {
+		cfg.Notifications.Telegram.Events = DefaultTelegramEvents()
 	}
 }
 
@@ -386,6 +654,18 @@ func (c *Config) Validate() error {
 	if c.Security.SessionMaxLifetime.Std() < c.Security.SessionIdleTimeout.Std() {
 		return errors.New("security.session_max_lifetime must be >= security.session_idle_timeout")
 	}
+	if c.Security.AdminMFAMaxAge.Std() < 0 {
+		return errors.New("security.admin_mfa_max_age must not be negative")
+	}
+	if c.Security.AdminSensitiveMFAMaxAge.Std() < 0 {
+		return errors.New("security.admin_sensitive_mfa_max_age must not be negative")
+	}
+	if c.Security.AdminMFAMaxAge.Std() > 0 && c.Security.AdminSensitiveMFAMaxAge.Std() > c.Security.AdminMFAMaxAge.Std() {
+		return errors.New("security.admin_sensitive_mfa_max_age must be <= security.admin_mfa_max_age")
+	}
+	if c.Security.AccountReauthWindow.Std() < 0 {
+		return errors.New("security.account_reauth_window must not be negative")
+	}
 	if c.Security.PasswordMinLength < MinPasswordMinLength {
 		return fmt.Errorf("security.password_min_length must be >= %d", MinPasswordMinLength)
 	}
@@ -397,6 +677,16 @@ func (c *Config) Validate() error {
 	}
 	if c.Security.Argon2Parallelism < MinArgon2Parallelism {
 		return fmt.Errorf("security.argon2_parallelism must be >= %d", MinArgon2Parallelism)
+	}
+	rl := c.Security.RateLimit
+	if rl.GeneralRequestsPerWindow < 0 || rl.CredentialRequestsPerWindow < 0 || rl.MaxTrackedKeys < 0 || rl.AccountLockoutThreshold < 0 {
+		return errors.New("security.rate_limit counts must not be negative")
+	}
+	if rl.Window.Std() < 0 || rl.AccountLockoutWindow.Std() < 0 || rl.AccountLockoutBaseDuration.Std() < 0 || rl.AccountLockoutMaxDuration.Std() < 0 {
+		return errors.New("security.rate_limit durations must not be negative")
+	}
+	if rl.AccountLockoutBaseDuration > 0 && rl.AccountLockoutMaxDuration > 0 && rl.AccountLockoutMaxDuration.Std() < rl.AccountLockoutBaseDuration.Std() {
+		return errors.New("security.rate_limit.account_lockout_max_duration must be >= account_lockout_base_duration")
 	}
 
 	// Explicit storage provider selection — never auto-select or fall back.
@@ -442,6 +732,47 @@ func (c *Config) Validate() error {
 		}
 		if c.SMTP.Port <= 0 || c.SMTP.Port > 65535 {
 			return fmt.Errorf("smtp.port must be between 1 and 65535, got %d", c.SMTP.Port)
+		}
+	}
+
+	// Telegram notification validation.
+	tg := &c.Notifications.Telegram
+	tg.APIBaseURL = strings.TrimRight(strings.TrimSpace(tg.APIBaseURL), "/")
+	if tg.Timeout.Std() < 0 {
+		return errors.New("notifications.telegram.timeout must not be negative")
+	}
+	if tg.DedupWindow.Std() < 0 {
+		return errors.New("notifications.telegram.dedup_window must not be negative")
+	}
+	if tg.ThreadID < 0 {
+		return errors.New("notifications.telegram.thread_id must not be negative")
+	}
+	if tg.Enabled {
+		if tg.BotTokenFile == "" && tg.BotToken == "" {
+			return errors.New("notifications.telegram.bot_token_file (or LOCKPIN_TELEGRAM_BOT_TOKEN) is required when notifications.telegram.enabled is true")
+		}
+		if strings.TrimSpace(tg.ChatID) == "" {
+			return errors.New("notifications.telegram.chat_id is required when notifications.telegram.enabled is true")
+		}
+		if tg.Timeout.Std() <= 0 {
+			return errors.New("notifications.telegram.timeout must be positive when notifications.telegram.enabled is true")
+		}
+		tgURL, err := url.Parse(tg.APIBaseURL)
+		if err != nil || tgURL.Host == "" || tgURL.Hostname() == "" {
+			return fmt.Errorf("invalid notifications.telegram.api_base_url %q", tg.APIBaseURL)
+		}
+		if tgURL.RawQuery != "" || tgURL.Fragment != "" {
+			return fmt.Errorf("notifications.telegram.api_base_url %q must not contain query parameters or fragments", tg.APIBaseURL)
+		}
+		switch strings.ToLower(tgURL.Scheme) {
+		case "https":
+			// OK
+		case "http":
+			if !c.DevInsecureLocalhost || !isLoopbackHostname(tgURL.Hostname()) {
+				return fmt.Errorf("notifications.telegram.api_base_url %q must use https scheme (http is only allowed on localhost with --dev-insecure-localhost)", tg.APIBaseURL)
+			}
+		default:
+			return fmt.Errorf("notifications.telegram.api_base_url %q has unsupported scheme %q", tg.APIBaseURL, tgURL.Scheme)
 		}
 	}
 
@@ -524,4 +855,27 @@ func (c *Config) ResolveSMTPPassword() (string, error) {
 		return "", fmt.Errorf("read smtp password_file %q: %w", c.SMTP.PasswordFile, err)
 	}
 	return strings.TrimRight(string(data), "\r\n"), nil
+}
+
+// ResolveTelegramBotToken returns the Telegram bot token from env or file.
+// When Telegram notifications are enabled, an empty token is treated as an error.
+func (c *Config) ResolveTelegramBotToken() (string, error) {
+	if c.Notifications.Telegram.BotToken != "" {
+		return strings.TrimSpace(c.Notifications.Telegram.BotToken), nil
+	}
+	if c.Notifications.Telegram.BotTokenFile == "" {
+		if c.Notifications.Telegram.Enabled {
+			return "", errors.New("telegram bot token not configured")
+		}
+		return "", nil
+	}
+	data, err := os.ReadFile(c.Notifications.Telegram.BotTokenFile)
+	if err != nil {
+		return "", fmt.Errorf("read telegram bot_token_file %q: %w", c.Notifications.Telegram.BotTokenFile, err)
+	}
+	token := strings.TrimSpace(string(data))
+	if token == "" && c.Notifications.Telegram.Enabled {
+		return "", fmt.Errorf("telegram bot_token_file %q is empty", c.Notifications.Telegram.BotTokenFile)
+	}
+	return token, nil
 }

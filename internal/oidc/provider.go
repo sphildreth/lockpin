@@ -6,13 +6,11 @@ package oidc
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 
@@ -21,6 +19,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/access"
 	"github.com/sphildreth/lockpin/internal/config"
 	lockcrypto "github.com/sphildreth/lockpin/internal/crypto"
+	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
@@ -51,6 +50,12 @@ type Provider struct {
 	login    *login.Service
 	keys     *KeyManager
 	sessions SessionResolver
+	alerts   *events.AlertEnqueuer
+}
+
+// SetAlerts attaches an optional AlertEnqueuer for high-priority OIDC security alerts.
+func (p *Provider) SetAlerts(a *events.AlertEnqueuer) {
+	p.alerts = a
 }
 
 // NewProvider constructs an OIDC Provider.
@@ -138,7 +143,8 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		redirectError(w, r, redirectURI, state, "unsupported_response_type", "only response_type=code is supported")
 		return
 	}
-	if client.RequirePKCE {
+	requirePKCE := client.RequirePKCE || client.ClientType == "public"
+	if requirePKCE {
 		if codeChallenge == "" || codeChallengeMeth != "S256" {
 			redirectError(w, r, redirectURI, state, "invalid_request", "S256 PKCE code_challenge is required")
 			return
@@ -146,6 +152,15 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	} else if codeChallenge != "" && codeChallengeMeth != "S256" {
 		redirectError(w, r, redirectURI, state, "invalid_request", "only S256 code_challenge_method is supported")
 		return
+	}
+	var maxAge *int
+	if rawMaxAge := strings.TrimSpace(q.Get("max_age")); rawMaxAge != "" {
+		v, err := strconv.Atoi(rawMaxAge)
+		if err != nil || v < 0 {
+			redirectError(w, r, redirectURI, state, "invalid_request", "invalid max_age parameter")
+			return
+		}
+		maxAge = &v
 	}
 	scopes := strings.Fields(scopeRaw)
 	if len(scopes) == 0 {
@@ -157,7 +172,21 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	sessToken := readCookie(r, p.sessions.SessionCookieName)
 	sess, principal, sessErr := p.login.ValidateSession(ctx, sessToken, now)
 
-	if sessErr == nil && prompt != "login" {
+	maxAgeSatisfied := true
+	if sessErr == nil && maxAge != nil {
+		authTime := sess.LastSeenAt
+		if sess.LastPasswordAt != nil {
+			authTime = *sess.LastPasswordAt
+		}
+		if sess.LastWebAuthnAt != nil && sess.LastWebAuthnAt.After(authTime) {
+			authTime = *sess.LastWebAuthnAt
+		}
+		if now.Sub(authTime) > time.Duration(*maxAge)*time.Second {
+			maxAgeSatisfied = false
+		}
+	}
+
+	if sessErr == nil && prompt != "login" && maxAgeSatisfied {
 		check, err := p.access.CheckAccess(ctx, principal.ID, app.ID, sess.AuthSource)
 		if err != nil {
 			writeOIDCError(w, http.StatusInternalServerError, "server_error", "authorization check failed")
@@ -203,6 +232,8 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 		CodeChallenge:       codeChallenge,
 		CodeChallengeMethod: codeChallengeMeth,
 		Prompt:              prompt,
+		CreatedAt:           &now,
+		MaxAge:              maxAge,
 		AppDisplayName:      app.DisplayName,
 		AppIconURL:          app.Icon,
 	}, now)
@@ -261,7 +292,25 @@ func (p *Provider) HandleAuthorizeResume(w http.ResponseWriter, r *http.Request)
 		http.Redirect(w, r, "/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
 		return
 	}
-	_ = p.store.ConsumePendingTx(ctx, tx.ID, now)
+	authTime := sess.LastSeenAt
+	if sess.LastPasswordAt != nil {
+		authTime = *sess.LastPasswordAt
+	}
+	if sess.LastWebAuthnAt != nil && sess.LastWebAuthnAt.After(authTime) {
+		authTime = *sess.LastWebAuthnAt
+	}
+	if payload.Prompt == "login" && payload.CreatedAt != nil && authTime.Before(*payload.CreatedAt) {
+		http.Redirect(w, r, "/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
+		return
+	}
+	if payload.MaxAge != nil && now.Sub(authTime) > time.Duration(*payload.MaxAge)*time.Second {
+		http.Redirect(w, r, "/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
+		return
+	}
+	if err := p.store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
+		writeOIDCError(w, http.StatusBadRequest, "invalid_request", "authorization transaction already consumed or expired")
+		return
+	}
 	http.SetCookie(w, &http.Cookie{
 		Name: p.sessions.TxCookieName, Value: "", Path: "/", MaxAge: -1,
 		HttpOnly: true, Secure: p.cfg.IsHTTPS(), SameSite: http.SameSiteLaxMode,
@@ -327,8 +376,9 @@ func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
 		return
 	}
+	r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
 	if err := r.ParseForm(); err != nil {
-		writeOIDCError(w, http.StatusBadRequest, "invalid_request", "malformed form body")
+		writeOIDCError(w, http.StatusBadRequest, "invalid_request", "malformed or oversized form body")
 		return
 	}
 	clientID, clientSecret := extractClientAuth(r)
@@ -342,12 +392,18 @@ func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "unknown or disabled client")
 		return
 	}
-	if client.ClientType == "confidential" {
+	switch client.ClientType {
+	case "confidential":
 		ok, err := lockcrypto.VerifyPassword(clientSecret, client.ClientSecretHash)
 		if err != nil || !ok {
 			writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "invalid client credentials")
 			return
 		}
+	case "public":
+		// Public clients authenticate via PKCE / exact redirect_uri.
+	default:
+		writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "invalid client configuration")
+		return
 	}
 
 	now := time.Now().UTC()
@@ -394,6 +450,8 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 		CodeSHA256:         lockcrypto.HashTokenSHA256(rawCode),
 		ClientID:           client.ClientID,
 		RedirectURI:        redirectURI,
+		RequirePKCE:        client.RequirePKCE || client.ClientType == "public",
+		CodeVerifier:       verifier,
 		Now:                now,
 		InitialRefreshHash: refreshHash,
 		RefreshExpiresAt:   now.Add(refreshTTL),
@@ -402,23 +460,16 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 		FamilyID:           lockcrypto.NewUUIDv7(),
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrPKCEFailed) {
+			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
+			return
+		}
 		if errors.Is(err, storage.ErrCodeAlreadyUsed) || errors.Is(err, storage.ErrCodeExpired) || errors.Is(err, storage.ErrCodeMismatch) || errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrPrincipalDisabled) {
 			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 			return
 		}
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "code redemption failed")
 		return
-	}
-
-	// Verify PKCE S256 if required or supplied.
-	if client.RequirePKCE || grant.CodeChallenge != "" {
-		if !verifyPKCES256(grant.CodeChallenge, verifier) {
-			if grant.GrantID != "" {
-				_ = p.store.RevokeGrant(ctx, grant.GrantID, now, grant.ActorPrincipalID, clientIP)
-			}
-			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
-			return
-		}
 	}
 
 	p.issueTokenResponse(w, ctx, app, client, grant.SubjectPrincipalID, grant.ActorPrincipalID, grant.AuthSource, grant.Scopes, grant.AMR, grant.AuthTime, grant.Nonce, rawRefresh, now)
@@ -454,6 +505,17 @@ func (p *Provider) handleRefreshGrant(w http.ResponseWriter, r *http.Request, ap
 		ExpectedApplicationID: app.ID,
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrRefreshReuseDetected) && p.alerts != nil {
+			p.alerts.Notify(ctx, events.AlertPayload{
+				Severity:   "critical",
+				EventType:  "oidc.refresh_reuse_detected",
+				ReasonCode: "token_replay",
+				Target:     app.Slug,
+				IPAddr:     clientIP,
+				Detail:     "Refresh token reuse detected; grant family revoked.",
+				OccurredAt: now,
+			})
+		}
 		writeOIDCError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 		return
 	}
@@ -692,15 +754,6 @@ func (p *Provider) clientIP(r *http.Request) string {
 		return p.sessions.ClientIPFunc(r)
 	}
 	return r.RemoteAddr
-}
-
-func verifyPKCES256(challenge, verifier string) bool {
-	if challenge == "" || verifier == "" {
-		return false
-	}
-	sum := sha256.Sum256([]byte(verifier))
-	computed := base64.RawURLEncoding.EncodeToString(sum[:])
-	return subtle.ConstantTimeCompare([]byte(computed), []byte(challenge)) == 1
 }
 
 func extractClientAuth(r *http.Request) (clientID, clientSecret string) {

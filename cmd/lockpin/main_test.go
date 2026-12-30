@@ -4,6 +4,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
@@ -11,6 +12,9 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+
+	"github.com/sphildreth/lockpin/internal/config"
+	"github.com/sphildreth/lockpin/internal/crypto"
 )
 
 func writeKeyFile(t *testing.T, dir string) (string, string) {
@@ -277,5 +281,81 @@ func TestCLIMigrateIdempotentAndVersion(t *testing.T) {
 	}
 	if strings.Contains(out.String(), "storage:") {
 		t.Fatalf("version --short should be concise, got: %s", out.String())
+	}
+}
+
+func TestCLIBackupLockedVolumeMessage(t *testing.T) {
+	if strings.Contains(compiledProviders, "nodecentdb") {
+		t.Skip("decentdb disabled in this build")
+	}
+	clearLockPinEnv(t)
+	dir := t.TempDir()
+	keyPath, _ := writeKeyFile(t, dir)
+	dbPath := filepath.Join(dir, "lockpin.ddb")
+
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.lab.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", dbPath)
+	t.Setenv("LOCKPIN_MASTER_KEY_FILE", keyPath)
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"bootstrap"}, &out, &errBuf); err != nil {
+		t.Fatal(err)
+	}
+
+	cfg, err := config.Load("", config.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	store, err := openStorage(context.Background(), cfg, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	err = run([]string{"backup", "--out", filepath.Join(dir, "bak.ddb")}, &out, &errBuf)
+	if err == nil {
+		t.Fatal("expected backup to fail while volume is locked")
+	}
+	if !strings.Contains(err.Error(), "stop `lockpin serve`") || !strings.Contains(err.Error(), "/api/v1/admin/backup") {
+		t.Fatalf("expected friendly locked-volume guidance, got: %v", err)
+	}
+}
+
+func TestLoadEnvelopeRejectsInsecureKeyFilePermissions(t *testing.T) {
+	dir := t.TempDir()
+	keyPath := filepath.Join(dir, "master.key")
+	if err := os.WriteFile(keyPath, []byte(strings.Repeat("ab", 32)), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Security: config.SecurityConfig{MasterKeyFile: keyPath},
+	}
+	if _, err := loadEnvelope(cfg); !errors.Is(err, crypto.ErrInsecureKeyFile) {
+		t.Fatalf("expected ErrInsecureKeyFile for 0644 key file, got %v", err)
+	}
+}
+
+func TestLoadTelegramBotTokenEnforcesPermissions(t *testing.T) {
+	dir := t.TempDir()
+	tokPath := filepath.Join(dir, "tg.token")
+	if err := os.WriteFile(tokPath, []byte("123:secret"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cfgDisabled := &config.Config{
+		Notifications: config.NotificationsConfig{
+			Telegram: config.TelegramConfig{Enabled: false, BotTokenFile: tokPath},
+		},
+	}
+	if tok, err := loadTelegramBotToken(cfgDisabled); err != nil || tok != "" {
+		t.Fatalf("expected disabled telegram to skip token read, got tok=%q err=%v", tok, err)
+	}
+	cfgEnabled := &config.Config{
+		Notifications: config.NotificationsConfig{
+			Telegram: config.TelegramConfig{Enabled: true, BotTokenFile: tokPath},
+		},
+	}
+	if _, err := loadTelegramBotToken(cfgEnabled); !errors.Is(err, crypto.ErrInsecureKeyFile) {
+		t.Fatalf("expected ErrInsecureKeyFile for 0644 telegram token file, got %v", err)
 	}
 }

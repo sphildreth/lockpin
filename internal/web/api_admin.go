@@ -5,13 +5,18 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
+	"os"
+	"path/filepath"
 	"strconv"
+	"strings"
 	"time"
 
 	"github.com/go-chi/chi/v5"
 
 	"github.com/sphildreth/lockpin/internal/access"
+	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/directory"
 	"github.com/sphildreth/lockpin/internal/events"
@@ -617,7 +622,24 @@ func (s *Server) handleAdminUpsertGrant(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleAdminDeleteGrant(w http.ResponseWriter, r *http.Request) {
 	_, actor, _ := s.currentSession(r)
+	appID := chi.URLParam(r, "id")
 	grantID := chi.URLParam(r, "grantId")
+	grants, err := s.access.ListGrants(r.Context(), appID)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load application grants")
+		return
+	}
+	found := false
+	for _, g := range grants {
+		if g.ID == grantID {
+			found = true
+			break
+		}
+	}
+	if !found {
+		writeAPIError(w, http.StatusNotFound, "grant not found for application")
+		return
+	}
 	if err := s.access.DeleteGrant(r.Context(), grantID, actor.ID, ClientIP(r, s.cfg)); err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "grant not found")
@@ -660,23 +682,45 @@ func (s *Server) handleAdminRotateKey(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, "invalid request body")
 		return
 	}
-	rec, err := s.oidc.RotateSigningKey(r.Context(), req.Alg, 7*24*time.Hour, actor.ID, ClientIP(r, s.cfg))
+	ip := ClientIP(r, s.cfg)
+	rec, err := s.oidc.RotateSigningKey(r.Context(), req.Alg, 7*24*time.Hour, actor.ID, ip)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
+	s.alerts.Notify(r.Context(), events.AlertPayload{
+		Severity:   "info",
+		EventType:  "signing_key.rotated",
+		Target:     rec.Alg,
+		IPAddr:     ip,
+		Detail:     "Active OIDC signing key rotated by " + actor.Username + " (kid=" + rec.KID + ").",
+		OccurredAt: time.Now().UTC(),
+	})
 	writeJSON(w, http.StatusOK, map[string]string{"kid": rec.KID, "alg": rec.Alg, "status": rec.Status})
 }
 
 func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
+	if limit <= 0 || limit > 500 {
+		limit = 100
+	}
 	offset, _ := strconv.Atoi(q.Get("offset"))
+	if offset < 0 {
+		offset = 0
+	}
+	search := strings.TrimSpace(q.Get("q"))
 	rows, err := s.store.ListAuditEvents(r.Context(), storage.AuditFilter{
-		EventType: q.Get("event_type"),
-		Outcome:   q.Get("outcome"),
-		Limit:     limit,
-		Offset:    offset,
+		EventType:     strings.TrimSpace(q.Get("event_type")),
+		ActorID:       strings.TrimSpace(q.Get("actor_id")),
+		SubjectID:     strings.TrimSpace(q.Get("subject_id")),
+		ApplicationID: strings.TrimSpace(q.Get("application_id")),
+		Outcome:       strings.TrimSpace(q.Get("outcome")),
+		Query:         search,
+		SortBy:        strings.TrimSpace(q.Get("sort_by")),
+		SortDir:       strings.TrimSpace(q.Get("sort_dir")),
+		Limit:         limit,
+		Offset:        offset,
 	})
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to load audit events")
@@ -694,15 +738,15 @@ func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 		ReasonCode         string    `json:"reason_code,omitempty"`
 		MetadataJSON       string    `json:"metadata_json"`
 	}
-	out := make([]dto, len(rows))
-	for i, ev := range rows {
+	out := make([]dto, 0, len(rows))
+	for _, ev := range rows {
 		clean := events.SanitizeAuditEvent(ev)
-		out[i] = dto{
+		out = append(out, dto{
 			ID: clean.ID, OccurredAt: clean.OccurredAt, EventType: clean.EventType,
 			ActorPrincipalID: clean.ActorPrincipalID, SubjectPrincipalID: clean.SubjectPrincipalID,
 			ApplicationID: clean.ApplicationID, IPAddr: clean.IPAddr,
 			Outcome: clean.Outcome, ReasonCode: clean.ReasonCode, MetadataJSON: clean.MetadataJSON,
-		}
+		})
 	}
 	writeJSON(w, http.StatusOK, out)
 }
@@ -1006,15 +1050,24 @@ func (s *Server) handleAdminRevokeAllPrincipalSessions(w http.ResponseWriter, r 
 		return
 	}
 	meta, _ := json.Marshal(map[string]int{"revoked_count": len(active)})
+	ip := ClientIP(r, s.cfg)
 	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 		ID:                 crypto.NewUUIDv7(),
 		OccurredAt:         now,
 		EventType:          "admin.sessions.revoke_all",
 		ActorPrincipalID:   actor.ID,
 		SubjectPrincipalID: id,
-		IPAddr:             ClientIP(r, s.cfg),
+		IPAddr:             ip,
 		Outcome:            "success",
 		MetadataJSON:       string(meta),
+	})
+	s.alerts.Notify(ctx, events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "admin.sessions.revoke_all",
+		Target:     id,
+		IPAddr:     ip,
+		Detail:     "Admin " + actor.Username + " revoked " + strconv.Itoa(len(active)) + " active session(s).",
+		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
 		"revoked_count": len(active),
@@ -1073,4 +1126,348 @@ func (s *Server) handleAdminRevokePrincipalSession(w http.ResponseWriter, r *htt
 		"revoked":      true,
 		"self_revoked": currentSess.ID != "" && sessionID == currentSess.ID,
 	})
+}
+
+func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	now := time.Now().UTC()
+	cutoff24h := now.Add(-24 * time.Hour)
+
+	principals, err := s.dir.ListPrincipals(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load principals")
+		return
+	}
+	groups, err := s.store.ListGroups(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load groups")
+		return
+	}
+	apps, err := s.store.ListApplications(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load applications")
+		return
+	}
+	keys, err := s.store.ListSigningKeys(ctx)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load signing keys")
+		return
+	}
+	auditRows, err := s.store.ListAuditEvents(ctx, storage.AuditFilter{Limit: 200})
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load audit events")
+		return
+	}
+
+	var activePrincipals, disabledPrincipals, adminsCount, activeSessionsTotal, mfaEnrolledUsers int
+	adminsWithoutMFA := make([]string, 0)
+	for _, p := range principals {
+		if p.Status == storage.PrincipalStatusActive {
+			activePrincipals++
+		} else {
+			disabledPrincipals++
+		}
+		if p.IsSystemAdmin {
+			adminsCount++
+		}
+		hasTOTP := false
+		if totp, tErr := s.store.GetTOTPCredential(ctx, p.ID); tErr == nil && totp.VerifiedAt != nil {
+			hasTOTP = true
+		} else if tErr != nil && !errors.Is(tErr, storage.ErrNotFound) {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load principal MFA state")
+			return
+		}
+		passkeys, pkErr := s.store.ListWebAuthnCredentials(ctx, p.ID)
+		if pkErr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load principal passkeys")
+			return
+		}
+		if hasTOTP || len(passkeys) > 0 {
+			mfaEnrolledUsers++
+		} else if p.IsSystemAdmin && p.Status == storage.PrincipalStatusActive {
+			adminsWithoutMFA = append(adminsWithoutMFA, p.Username)
+		}
+		sessions, sErr := s.store.ListPrincipalSessions(ctx, p.ID, now)
+		if sErr != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to load principal sessions")
+			return
+		}
+		activeSessionsTotal += len(sessions)
+	}
+
+	var enabledApps, appsWithoutGrants int
+	hasForwardAuthApps := false
+	for _, app := range apps {
+		if !app.Enabled {
+			continue
+		}
+		enabledApps++
+		if app.Mode == storage.AppModeForwardAuth {
+			hasForwardAuthApps = true
+		}
+		if app.Mode == storage.AppModeOIDC || app.Mode == storage.AppModeForwardAuth {
+			grants, gErr := s.store.ListApplicationGrants(ctx, app.ID)
+			if gErr != nil {
+				writeAPIError(w, http.StatusInternalServerError, "failed to load application grants")
+				return
+			}
+			if len(grants) == 0 {
+				appsWithoutGrants++
+			}
+		}
+	}
+
+	var activeKeys, verifyOnlyKeys int
+	hasRS256, hasEdDSA := false, false
+	for _, k := range keys {
+		switch k.Status {
+		case storage.KeyStatusActive:
+			activeKeys++
+			if k.Alg == "RS256" {
+				hasRS256 = true
+			} else if k.Alg == "EdDSA" {
+				hasEdDSA = true
+			}
+		case storage.KeyStatusVerifyOnly:
+			verifyOnlyKeys++
+		}
+	}
+
+	type issueDTO struct {
+		ID                 string    `json:"id"`
+		OccurredAt         time.Time `json:"occurred_at"`
+		EventType          string    `json:"event_type"`
+		Outcome            string    `json:"outcome"`
+		ReasonCode         string    `json:"reason_code,omitempty"`
+		SubjectPrincipalID string    `json:"subject_principal_id,omitempty"`
+		IPAddr             string    `json:"ip_addr"`
+	}
+	recentIssues := make([]issueDTO, 0)
+	var recentErrors24h, recentDenied24h int
+	for _, ev := range auditRows {
+		if ev.Outcome != storage.AuditOutcomeError && ev.Outcome != storage.AuditOutcomeDenied {
+			continue
+		}
+		clean := events.SanitizeAuditEvent(ev)
+		if !clean.OccurredAt.Before(cutoff24h) {
+			if clean.Outcome == storage.AuditOutcomeError {
+				recentErrors24h++
+			} else {
+				recentDenied24h++
+			}
+		}
+		if len(recentIssues) < 20 {
+			recentIssues = append(recentIssues, issueDTO{
+				ID:                 clean.ID,
+				OccurredAt:         clean.OccurredAt,
+				EventType:          clean.EventType,
+				Outcome:            clean.Outcome,
+				ReasonCode:         clean.ReasonCode,
+				SubjectPrincipalID: clean.SubjectPrincipalID,
+				IPAddr:             clean.IPAddr,
+			})
+		}
+	}
+
+	type concernDTO struct {
+		Severity string `json:"severity"`
+		Code     string `json:"code"`
+		Title    string `json:"title"`
+		Detail   string `json:"detail"`
+	}
+	concerns := make([]concernDTO, 0)
+	if !s.cfg.IsHTTPS() || s.cfg.DevInsecureLocalhost {
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "insecure_issuer",
+			Title:    "Non-HTTPS issuer active",
+			Detail:   "Server is running with an HTTP localhost development issuer. Use HTTPS behind TLS in production.",
+		})
+	}
+	if len(s.cfg.TrustedProxyPrefixes) == 0 && (!s.cfg.DevInsecureLocalhost || hasForwardAuthApps) {
+		concerns = append(concerns, concernDTO{
+			Severity: "info",
+			Code:     "no_trusted_proxies",
+			Title:    "No trusted proxies configured",
+			Detail:   "X-Forwarded-* headers are ignored and /auth/forward allows direct connections until trusted_proxies is configured with your reverse proxy IP/CIDR.",
+		})
+	}
+	if len(adminsWithoutMFA) > 0 {
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "admins_without_mfa",
+			Title:    strconv.Itoa(len(adminsWithoutMFA)) + " active admin account(s) without MFA",
+			Detail:   "Enroll TOTP or a passkey for: " + strings.Join(adminsWithoutMFA, ", ") + ".",
+		})
+	}
+	if appsWithoutGrants > 0 {
+		concerns = append(concerns, concernDTO{
+			Severity: "info",
+			Code:     "apps_without_grants",
+			Title:    strconv.Itoa(appsWithoutGrants) + " enabled app(s) have no access grants",
+			Detail:   "LockPin is deny-by-default; users cannot sign into OIDC or Forward Auth apps until granted access.",
+		})
+	}
+	if !hasRS256 || !hasEdDSA {
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "signing_key_issue",
+			Title:    "Missing active OIDC signing key",
+			Detail:   "Expected at least one active RS256 and one active EdDSA signing key.",
+		})
+	}
+	if recentErrors24h > 0 || recentDenied24h > 0 {
+		concerns = append(concerns, concernDTO{
+			Severity: "warning",
+			Code:     "recent_failures",
+			Title:    strconv.Itoa(recentErrors24h) + " error(s) and " + strconv.Itoa(recentDenied24h) + " denied event(s) in the last 24h",
+			Detail:   "Review the Recent Errors & Denied Events table below or the Audit Log tab.",
+		})
+	}
+
+	uptime := int64(now.Sub(s.startedAt).Seconds())
+	if uptime < 0 {
+		uptime = 0
+	}
+
+	writeJSON(w, http.StatusOK, map[string]any{
+		"system": map[string]any{
+			"issuer":                 s.cfg.Issuer,
+			"is_https":               s.cfg.IsHTTPS(),
+			"dev_insecure_localhost": s.cfg.DevInsecureLocalhost,
+			"storage_provider":       string(s.cfg.Storage.Provider),
+			"personas_enabled":       s.cfg.Security.PersonasEnabled,
+			"session_idle_timeout":   s.cfg.Security.SessionIdleTimeout.Std().String(),
+			"session_max_lifetime":   s.cfg.Security.SessionMaxLifetime.Std().String(),
+			"smtp_enabled":           s.cfg.SMTP.Enabled,
+			"telegram_enabled":       s.cfg.Notifications.Telegram.Enabled,
+			"trusted_proxies_count":  len(s.cfg.TrustedProxyPrefixes),
+			"started_at":             s.startedAt,
+			"uptime_seconds":         uptime,
+		},
+		"stats": map[string]any{
+			"principals_total":         len(principals),
+			"principals_active":        activePrincipals,
+			"principals_disabled":      disabledPrincipals,
+			"admins_count":             adminsCount,
+			"groups_count":             len(groups),
+			"applications_total":       len(apps),
+			"applications_enabled":     enabledApps,
+			"active_sessions_total":    activeSessionsTotal,
+			"mfa_enrolled_users":       mfaEnrolledUsers,
+			"signing_keys_active":      activeKeys,
+			"signing_keys_verify_only": verifyOnlyKeys,
+			"recent_errors_24h":        recentErrors24h,
+			"recent_denied_24h":        recentDenied24h,
+		},
+		"concerns":      concerns,
+		"recent_issues": recentIssues,
+	})
+}
+
+func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	_, actor, _ := s.currentSession(r)
+	if s.cfg.Storage.Provider != config.ProviderDecentDB {
+		writeAPIError(w, http.StatusBadRequest, "online backup endpoint is only supported for decentdb; use pg_dump for postgres")
+		return
+	}
+	// Extend write deadline beyond the global HTTP WriteTimeout so large snapshots stream cleanly.
+	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
+
+	now := time.Now().UTC()
+	tmpPath := filepath.Join(os.TempDir(), "lockpin-backup-"+crypto.NewUUIDv7()+".ddb")
+	defer func() { _ = os.Remove(tmpPath) }()
+
+	if err := s.store.Backup(ctx, tmpPath); err != nil {
+		s.logger.Error("online decentdb backup failed", "actor_id", actor.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to create backup")
+		return
+	}
+	f, err := os.Open(tmpPath)
+	if err != nil {
+		s.logger.Error("open backup temp file failed", "actor_id", actor.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to read backup")
+		return
+	}
+	defer func() { _ = f.Close() }()
+
+	stat, err := f.Stat()
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to stat backup")
+		return
+	}
+	ip := ClientIP(r, s.cfg)
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID:                 crypto.NewUUIDv7(),
+		OccurredAt:         now,
+		EventType:          "admin.backup.created",
+		ActorPrincipalID:   actor.ID,
+		SubjectPrincipalID: actor.ID,
+		IPAddr:             ip,
+		Outcome:            storage.AuditOutcomeSuccess,
+		MetadataJSON:       mustMarshal(map[string]any{"size_bytes": stat.Size()}),
+	})
+	s.alerts.Notify(ctx, events.AlertPayload{
+		Severity:   "info",
+		EventType:  "admin.backup.created",
+		Target:     actor.Username,
+		IPAddr:     ip,
+		Detail:     "Online DecentDB backup created (" + strconv.FormatInt(stat.Size(), 10) + " bytes).",
+		OccurredAt: now,
+	})
+
+	filename := "lockpin-backup-" + now.Format("20060102T150405Z") + ".ddb"
+	w.Header().Set("Content-Type", "application/octet-stream")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Length", strconv.FormatInt(stat.Size(), 10))
+	w.WriteHeader(http.StatusOK)
+	_, _ = io.Copy(w, f)
+}
+
+func (s *Server) handleAdminTestNotification(w http.ResponseWriter, r *http.Request) {
+	ctx := r.Context()
+	_, actor, _ := s.currentSession(r)
+	if !s.cfg.Notifications.Telegram.Enabled || s.telegram == nil || !s.telegram.Enabled() {
+		writeAPIError(w, http.StatusBadRequest, "telegram notifications are not enabled")
+		return
+	}
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+	err := s.telegram.SendDirect(ctx, events.AlertPayload{
+		Severity:   "info",
+		Issuer:     s.cfg.Issuer,
+		EventType:  "alert.test",
+		Target:     actor.Username,
+		IPAddr:     ip,
+		Detail:     "Test notification triggered from LockPin Admin Overview.",
+		OccurredAt: now,
+	})
+	if err != nil {
+		s.logger.Warn("telegram test notification failed", "actor_id", actor.ID, "error", err)
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID:                 crypto.NewUUIDv7(),
+			OccurredAt:         now,
+			EventType:          "admin.notification.test",
+			ActorPrincipalID:   actor.ID,
+			SubjectPrincipalID: actor.ID,
+			IPAddr:             ip,
+			Outcome:            storage.AuditOutcomeError,
+			ReasonCode:         "delivery_failed",
+			MetadataJSON:       mustMarshal(map[string]string{"error": err.Error()}),
+		})
+		writeAPIError(w, http.StatusBadGateway, err.Error())
+		return
+	}
+	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+		ID:                 crypto.NewUUIDv7(),
+		OccurredAt:         now,
+		EventType:          "admin.notification.test",
+		ActorPrincipalID:   actor.ID,
+		SubjectPrincipalID: actor.ID,
+		IPAddr:             ip,
+		Outcome:            storage.AuditOutcomeSuccess,
+	})
+	writeJSON(w, http.StatusOK, map[string]string{"status": "sent"})
 }

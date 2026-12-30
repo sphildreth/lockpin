@@ -1,21 +1,19 @@
 module github.com/sphildreth/lockpin
 
-go 1.27.2
+go 1.27.5
 
 require (
 	github.com/go-chi/chi/v5 v5.5.0
 	github.com/go-jose/go-jose/v4 v4.1.9
 	github.com/go-webauthn/webauthn v0.18.2
-	github.com/jackc/pgx/v5 v5.7.2
+	github.com/jackc/pgx/v5 v5.9.2
 	github.com/pquerna/otp v1.5.0
-	github.com/sphildreth/decentdb/bindings/go/decentdb-go v0.0.0
+	github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3 v3.3.0
 	github.com/zitadel/oidc/v3 v3.57.1
 	golang.org/x/crypto v0.57.0
 	golang.org/x/text v0.45.0
 	gopkg.in/yaml.v3 v3.0.1
 )
-
-replace github.com/sphildreth/decentdb/bindings/go/decentdb-go => ../decentdb/bindings/go/decentdb-go
 
 require (
 	github.com/boombuler/barcode v1.0.1-0.20190219062509-6c824513bacc // indirect

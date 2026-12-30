@@ -27,6 +27,7 @@ var ErrInvalidTOTPCode = errors.New("invalid verification code")
 type TOTPStore interface {
 	SetTOTPCredential(ctx context.Context, cred storage.TOTPCredential, actorID, clientIP string) error
 	GetTOTPCredential(ctx context.Context, principalID string) (storage.TOTPCredential, error)
+	RecordTOTPStepIfNewer(ctx context.Context, principalID string, step int64) (bool, error)
 	DeleteTOTPCredential(ctx context.Context, principalID, actorID, clientIP string) error
 	ReplaceRecoveryCodes(ctx context.Context, principalID string, codes []storage.RecoveryCode, actorID, clientIP string) error
 	ConsumeRecoveryCode(ctx context.Context, principalID string, codeSHA256 []byte, now time.Time, clientIP string) error
@@ -34,7 +35,7 @@ type TOTPStore interface {
 }
 
 // TOTPService handles RFC 6238 TOTP enrollment, verification, local QR rendering,
-// master-key AAD encryption, and single-use recovery codes.
+// master-key AAD encryption, replay prevention, and single-use recovery codes.
 type TOTPService struct {
 	store    TOTPStore
 	envelope *crypto.Envelope
@@ -43,7 +44,11 @@ type TOTPService struct {
 
 // NewTOTPService constructs a TOTPService.
 func NewTOTPService(store TOTPStore, envelope *crypto.Envelope, issuer string) *TOTPService {
-	return &TOTPService{store: store, envelope: envelope, issuer: issuer}
+	return &TOTPService{
+		store:    store,
+		envelope: envelope,
+		issuer:   issuer,
+	}
 }
 
 // TOTPEnrollment holds newly generated TOTP setup material rendered locally.
@@ -104,7 +109,8 @@ func (s *TOTPService) ConfirmEnrollment(ctx context.Context, principalID, secret
 	return s.RegenerateRecoveryCodes(ctx, principalID, actorID, clientIP)
 }
 
-// VerifyCode decrypts the stored TOTP secret (verifying principalID AAD) and validates code.
+// VerifyCode decrypts the stored TOTP secret (verifying principalID AAD),
+// validates code across the +/-1 step window, and rejects replayed steps.
 func (s *TOTPService) VerifyCode(ctx context.Context, principalID, code string) (bool, error) {
 	cred, err := s.store.GetTOTPCredential(ctx, principalID)
 	if err != nil {
@@ -117,7 +123,29 @@ func (s *TOTPService) VerifyCode(ctx context.Context, principalID, code string) 
 	if err != nil {
 		return false, err
 	}
-	return totp.Validate(strings.TrimSpace(code), string(secretBytes)), nil
+	trimmed := strings.TrimSpace(code)
+	secret := string(secretBytes)
+	now := time.Now().UTC()
+	const period int64 = 30
+	curStep := now.Unix() / period
+	matchedStep := int64(0)
+	for _, delta := range []int64{-1, 0, 1} {
+		step := curStep + delta
+		ok, vErr := totp.ValidateCustom(trimmed, secret, time.Unix(step*period, 0).UTC(), totp.ValidateOpts{
+			Period:    uint(period),
+			Skew:      0,
+			Digits:    otp.DigitsSix,
+			Algorithm: otp.AlgorithmSHA1,
+		})
+		if vErr == nil && ok {
+			matchedStep = step
+			break
+		}
+	}
+	if matchedStep == 0 {
+		return false, nil
+	}
+	return s.store.RecordTOTPStepIfNewer(ctx, principalID, matchedStep)
 }
 
 // IsEnrolled reports whether the principal has a verified TOTP factor.
@@ -137,18 +165,18 @@ func (s *TOTPService) Delete(ctx context.Context, principalID, actorID, clientIP
 	return s.store.DeleteTOTPCredential(ctx, principalID, actorID, clientIP)
 }
 
-// RegenerateRecoveryCodes creates a fresh set of hashed single-use recovery codes.
+// RegenerateRecoveryCodes creates a fresh set of keyed-HMAC single-use recovery codes.
 func (s *TOTPService) RegenerateRecoveryCodes(ctx context.Context, principalID, actorID, clientIP string) ([]string, error) {
-	plain, hashes, err := crypto.GenerateRecoveryCodes(DefaultRecoveryCodeCount)
+	plain, _, err := crypto.GenerateRecoveryCodes(DefaultRecoveryCodeCount)
 	if err != nil {
 		return nil, err
 	}
-	rows := make([]storage.RecoveryCode, len(hashes))
-	for i, h := range hashes {
+	rows := make([]storage.RecoveryCode, len(plain))
+	for i, code := range plain {
 		rows[i] = storage.RecoveryCode{
 			ID:          crypto.NewUUIDv7(),
 			PrincipalID: principalID,
-			CodeSHA256:  h,
+			CodeSHA256:  s.envelope.HashRecoveryCode(principalID, code),
 		}
 	}
 	if err := s.store.ReplaceRecoveryCodes(ctx, principalID, rows, actorID, clientIP); err != nil {
@@ -157,10 +185,17 @@ func (s *TOTPService) RegenerateRecoveryCodes(ctx context.Context, principalID, 
 	return plain, nil
 }
 
-// VerifyAndConsumeRecoveryCode atomically consumes a single-use recovery code.
+// VerifyAndConsumeRecoveryCode atomically consumes a single-use recovery code,
+// verifying the keyed HMAC first and falling back to legacy SHA-256 hashes for
+// pre-v2 recovery codes.
 func (s *TOTPService) VerifyAndConsumeRecoveryCode(ctx context.Context, principalID, code string, now time.Time, clientIP string) error {
-	hash := crypto.HashRecoveryCode(code)
-	return s.store.ConsumeRecoveryCode(ctx, principalID, hash, now, clientIP)
+	hash := s.envelope.HashRecoveryCode(principalID, code)
+	err := s.store.ConsumeRecoveryCode(ctx, principalID, hash, now, clientIP)
+	if errors.Is(err, storage.ErrNotFound) {
+		legacyHash := crypto.HashRecoveryCode(code)
+		return s.store.ConsumeRecoveryCode(ctx, principalID, legacyHash, now, clientIP)
+	}
+	return err
 }
 
 // CountUnusedRecoveryCodes returns how many unconsumed recovery codes remain.

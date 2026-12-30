@@ -17,6 +17,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/directory"
+	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/login"
 	"github.com/sphildreth/lockpin/internal/methods"
 	"github.com/sphildreth/lockpin/internal/storage"
@@ -34,9 +35,13 @@ type Server struct {
 	totp      *methods.TOTPService
 	webauthn  *methods.WebAuthnService
 	oidc      OIDCAdapter
+	alerts    *events.AlertEnqueuer
+	telegram  *events.TelegramDispatcher
 	logger    *slog.Logger
 	csrfKey   []byte
 	distFS    fs.FS
+	startedAt time.Time
+	lockouts  *accountLockoutTracker
 }
 
 // OIDCAdapter exposes OIDC protocol handlers and key rotation cleanly without
@@ -63,13 +68,23 @@ type ServerDeps struct {
 	TOTP      *methods.TOTPService
 	WebAuthn  *methods.WebAuthnService
 	OIDC      OIDCAdapter
+	Envelope  *crypto.Envelope
+	Alerts    *events.AlertEnqueuer
+	Telegram  *events.TelegramDispatcher
 	Logger    *slog.Logger
 }
 
 // NewServer constructs a configured LockPin HTTP Server.
 func NewServer(deps ServerDeps) *Server {
-	csrfKey := make([]byte, 32)
-	_, _ = rand.Read(csrfKey)
+	var csrfKey []byte
+	if deps.Envelope != nil {
+		csrfKey = deps.Envelope.CSRFKey()
+	} else {
+		csrfKey = make([]byte, 32)
+		if _, err := rand.Read(csrfKey); err != nil {
+			panic("lockpin: crypto/rand failed for CSRF key: " + err.Error())
+		}
+	}
 	distSub, _ := fs.Sub(spaFS, "dist")
 	logger := deps.Logger
 	if logger == nil {
@@ -85,9 +100,13 @@ func NewServer(deps ServerDeps) *Server {
 		totp:      deps.TOTP,
 		webauthn:  deps.WebAuthn,
 		oidc:      deps.OIDC,
+		alerts:    deps.Alerts,
+		telegram:  deps.Telegram,
 		logger:    logger,
 		csrfKey:   csrfKey,
 		distFS:    distSub,
+		startedAt: time.Now().UTC(),
+		lockouts:  newAccountLockoutTracker(deps.Config.Security.RateLimit, deps.Store),
 	}
 }
 
@@ -96,7 +115,9 @@ func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(SecurityHeaders(s.cfg))
 
-	authRL := newRateLimiter(60, time.Minute)
+	rlCfg := s.cfg.Security.RateLimit.WithDefaults()
+	generalRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
+	credRL := newRateLimiter(rlCfg.CredentialRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 
 	// Health & readiness probes
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -124,7 +145,7 @@ func (s *Server) Handler() http.Handler {
 			or.Get("/jwks", s.oidc.HandleJWKS)
 			or.Get("/authorize", s.oidc.HandleAuthorize)
 			or.Get("/authorize/resume", s.oidc.HandleAuthorizeResume)
-			or.With(authRL.middleware(s.cfg)).Post("/token", s.oidc.HandleToken)
+			or.With(generalRL.middleware(s, "oidc_token")).Post("/token", s.oidc.HandleToken)
 			or.Get("/userinfo", s.oidc.HandleUserInfo)
 			or.Post("/userinfo", s.oidc.HandleUserInfo)
 			or.Get("/end_session", s.oidc.HandleEndSession)
@@ -153,23 +174,26 @@ func (s *Server) Handler() http.Handler {
 		api.Post("/logout", s.handleLogout)
 
 		api.Route("/auth", func(ar chi.Router) {
-			ar.Use(authRL.middleware(s.cfg))
-			ar.Get("/tx", s.handleAuthTx)
-			ar.Post("/password", s.handleAuthPassword)
-			ar.Post("/totp", s.handleAuthTOTP)
-			ar.Post("/recovery", s.handleAuthRecovery)
-			ar.Post("/webauthn/begin", s.handleAuthWebAuthnBegin)
-			ar.Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
-			ar.Post("/enroll", s.handleAuthEnroll)
+			ar.With(generalRL.middleware(s, "auth_tx")).Get("/tx", s.handleAuthTx)
+			ar.With(credRL.middleware(s, "auth_password")).Post("/password", s.handleAuthPassword)
+			ar.With(credRL.middleware(s, "auth_totp")).Post("/totp", s.handleAuthTOTP)
+			ar.With(credRL.middleware(s, "auth_recovery")).Post("/recovery", s.handleAuthRecovery)
+			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/begin", s.handleAuthWebAuthnBegin)
+			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
+			ar.With(credRL.middleware(s, "auth_enroll")).Post("/enroll", s.handleAuthEnroll)
 		})
 
 		api.Route("/account", func(acc chi.Router) {
 			acc.Use(s.requireSession)
+			acc.Get("/overview", s.handleAccountOverview)
 			acc.Get("/apps", s.handleAccountApps)
 			acc.Get("/credentials", s.handleAccountCredentials)
 			acc.Get("/sessions", s.handleAccountSessions)
 			acc.Delete("/sessions/{id}", s.handleAccountRevokeSession)
-			acc.Post("/password", s.handleAccountPassword)
+			acc.With(credRL.middleware(s, "account_password")).Post("/password", s.handleAccountPassword)
+			acc.With(credRL.middleware(s, "account_reauth")).Post("/reauth", s.handleAccountReauth)
+			acc.With(generalRL.middleware(s, "account_reauth_webauthn")).Post("/reauth/webauthn/begin", s.handleAccountReauthWebAuthnBegin)
+			acc.With(credRL.middleware(s, "account_reauth_webauthn")).Post("/reauth/webauthn/finish", s.handleAccountReauthWebAuthnFinish)
 			acc.Post("/totp/begin", s.handleAccountTOTPBegin)
 			acc.Post("/totp/confirm", s.handleAccountTOTPConfirm)
 			acc.Post("/recovery-codes/regenerate", s.handleAccountRegenerateRecoveryCodes)
@@ -180,33 +204,40 @@ func (s *Server) Handler() http.Handler {
 
 		api.Route("/admin", func(adm chi.Router) {
 			adm.Use(s.requireAdmin)
+			adm.Get("/overview", s.handleAdminOverview)
 			adm.Get("/principals", s.handleAdminListPrincipals)
-			adm.Post("/principals", s.handleAdminCreatePrincipal)
 			adm.Get("/principals/{id}", s.handleAdminGetPrincipalDetail)
-			adm.Patch("/principals/{id}", s.handleAdminUpdatePrincipal)
-			adm.Post("/principals/{id}/disable", s.handleAdminDisablePrincipal)
-			adm.Post("/principals/{id}/enable", s.handleAdminEnablePrincipal)
-			adm.Post("/principals/{id}/sessions/revoke-all", s.handleAdminRevokeAllPrincipalSessions)
-			adm.Delete("/principals/{id}/sessions/{sessionId}", s.handleAdminRevokePrincipalSession)
-			adm.Post("/invitations", s.handleAdminCreateInvitation)
 			adm.Get("/groups", s.handleAdminListGroups)
-			adm.Post("/groups", s.handleAdminCreateGroup)
-			adm.Delete("/groups/{id}", s.handleAdminDeleteGroup)
 			adm.Get("/groups/{id}/members", s.handleAdminListGroupMembers)
-			adm.Post("/groups/{id}/members", s.handleAdminAddGroupMember)
-			adm.Delete("/groups/{id}/members/{principalId}", s.handleAdminRemoveGroupMember)
 			adm.Get("/presets", s.handleAdminListPresets)
 			adm.Get("/applications", s.handleAdminListApplications)
-			adm.Post("/applications", s.handleAdminCreateApplication)
-			adm.Put("/applications/{id}", s.handleAdminUpdateApplication)
-			adm.Delete("/applications/{id}", s.handleAdminDeleteApplication)
-			adm.Post("/applications/{id}/rotate-secret", s.handleAdminRotateAppSecret)
 			adm.Get("/applications/{id}/grants", s.handleAdminListGrants)
-			adm.Post("/applications/{id}/grants", s.handleAdminUpsertGrant)
-			adm.Delete("/applications/{id}/grants/{grantId}", s.handleAdminDeleteGrant)
 			adm.Get("/keys", s.handleAdminListKeys)
-			adm.Post("/keys/rotate", s.handleAdminRotateKey)
 			adm.Get("/audit", s.handleAdminListAudit)
+
+			adm.Group(func(mut chi.Router) {
+				mut.Use(s.requireSensitiveAdminMFA)
+				mut.Post("/backup", s.handleAdminBackup)
+				mut.With(credRL.middleware(s, "admin_notify_test")).Post("/notifications/test", s.handleAdminTestNotification)
+				mut.Post("/principals", s.handleAdminCreatePrincipal)
+				mut.Patch("/principals/{id}", s.handleAdminUpdatePrincipal)
+				mut.Post("/principals/{id}/disable", s.handleAdminDisablePrincipal)
+				mut.Post("/principals/{id}/enable", s.handleAdminEnablePrincipal)
+				mut.Post("/principals/{id}/sessions/revoke-all", s.handleAdminRevokeAllPrincipalSessions)
+				mut.Delete("/principals/{id}/sessions/{sessionId}", s.handleAdminRevokePrincipalSession)
+				mut.Post("/invitations", s.handleAdminCreateInvitation)
+				mut.Post("/groups", s.handleAdminCreateGroup)
+				mut.Delete("/groups/{id}", s.handleAdminDeleteGroup)
+				mut.Post("/groups/{id}/members", s.handleAdminAddGroupMember)
+				mut.Delete("/groups/{id}/members/{principalId}", s.handleAdminRemoveGroupMember)
+				mut.Post("/applications", s.handleAdminCreateApplication)
+				mut.Put("/applications/{id}", s.handleAdminUpdateApplication)
+				mut.Delete("/applications/{id}", s.handleAdminDeleteApplication)
+				mut.Post("/applications/{id}/rotate-secret", s.handleAdminRotateAppSecret)
+				mut.Post("/applications/{id}/grants", s.handleAdminUpsertGrant)
+				mut.Delete("/applications/{id}/grants/{grantId}", s.handleAdminDeleteGrant)
+				mut.Post("/keys/rotate", s.handleAdminRotateKey)
+			})
 		})
 
 		api.NotFound(func(w http.ResponseWriter, _ *http.Request) {

@@ -9,6 +9,213 @@ date or duration estimates.
 
 ## [Unreleased]
 
+## [1.1.0] - 2026-12-29
+
+### Added
+
+- Configuration-driven Telegram system notifications (`notifications.telegram`
+  YAML and `LOCKPIN_TELEGRAM_*` env vars) delivered via the existing
+  transactional outbox (`alert.security` / `alert.test`) with zero new
+  dependencies: topic-routing `TopicRouterDispatcher`, HTML-escaped
+  `TelegramDispatcher` with strict bot-token redaction, bounded per-`(event,
+  target, ip)` deduplicating `AlertEnqueuer`, alert hooks on brute-force
+  lockouts, IP rate limits, refresh-token reuse, unauthorized admin probing,
+  WebAuthn failures, bulk session revocation, signing-key rotation, and online
+  backups, `lockpin doctor` token-file checks, `POST /api/v1/admin/notifications/test`,
+  and a **Send Test Alert** button in Admin → Overview.
+- Admin System Overview Dashboard (`GET /api/v1/admin/overview` and default
+  **Overview** tab in `/admin`): displays system status, KPIs (principals,
+  active sessions, applications, MFA adoption, signing keys, 24h issues),
+  actionable concerns (non-HTTPS issuer, missing trusted proxies, admins without
+  MFA, apps without grants, missing signing keys, recent failures), and recent
+  error/denied audit events with links to user profile views.
+- Server-backed sorting and filtering on the Admin **Audit Log** tab and
+  `GET /api/v1/admin/audit` (free-text `q` search, `outcome`, `actor_id`,
+  `subject_id`, `application_id`, `limit`, and allowlisted `sort_by`/`sort_dir`
+  on clickable column headers, with Subject profile links).
+- Configuration-driven brute-force protection (`security.rate_limit` YAML and
+  `LOCKPIN_RATE_LIMIT_*` / `LOCKPIN_ACCOUNT_LOCKOUT_*` env vars): tiered per-IP
+  rate limiting (`60/m` general, `10/m` credential endpoints including
+  `POST /api/v1/account/password`), DB-backed per-`(account, IP)` exponential
+  cooldown lockouts (surviving restarts and shared across PostgreSQL replicas),
+  `Retry-After` headers, and `auth.rate_limited` audit events.
+- Online DecentDB backup endpoint (`POST /api/v1/admin/backup`) and **Download
+  Backup** button in Admin → Overview, checkpointing and streaming a consistent
+  `.ddb` snapshot from the running server with `admin.backup.created` audit
+  logging.
+- User Account Overview Dashboard (`GET /api/v1/account/overview` and summary
+  cards/alerts in `/account`): displays last authenticated time, current vs.
+  previous sign-in IP with IP-change warning, MFA status, active sessions,
+  account concerns (IP change, missing MFA, low recovery codes, recent failed
+  logins, multiple sessions, unverified email), and a Recent Activity table
+  under Security & Sessions.
+
+### Changed
+
+- Removed the local `replace` directive in `go.mod` by pinning the published
+  `github.com/sphildreth/decentdb/bindings/go/decentdb-go/v3@v3.3.0` submodule
+  tag (aligned with DecentDB `v3.3.0`), bumped `DECENTDB_VERSION` to `v3.3.0`
+  in CI/release workflows, and removed redundant sibling `decentdb` repo
+  checkouts.
+- Upgraded canonical database schema to **v2** (`002_hardening.sql`) with an
+  ordered migration runner in both DecentDB and PostgreSQL: adds
+  `credentials_totp.last_used_step`, the `auth_lockouts` table, and secondary
+  index parity across `oidc_grants`, `oidc_auth_codes`,
+  `pending_auth_transactions`, `audit_events`, and `application_grants`. Run
+  `lockpin migrate` to upgrade existing v1 databases before starting `serve`.
+
+### Security
+
+- Upgraded minimum Go toolchain to `1.27.5` (resolving stdlib advisories
+  `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, `GO-2026-7038`,
+  `GO-2026-7037`, `GO-2026-6859`, and `GO-2026-6809`) and
+  `github.com/jackc/pgx/v5` to `v5.9.2` (resolving `GO-2026-5004`).
+- Made TOTP replay prevention persistent and atomic via
+  `credentials_totp.last_used_step` compare-and-swap (`RecordTOTPStepIfNewer`)
+  across restarts and PostgreSQL replicas (`M1`).
+- Moved authentication lockouts into `auth_lockouts` keyed on `(account, IP)`
+  to survive restarts, share state across PostgreSQL replicas, and prevent
+  remote attackers from locking out legitimate users from other IPs (`M6`).
+- Added preset group existence verification in DecentDB `ConsumeInvitation`
+  for referential rollback parity with PostgreSQL (`M7`).
+- Upgraded recovery code hashing to HKDF-derived `HMAC-SHA256` bound to
+  `principal_id` (`lockpin-recovery-v1`) with transparent fallback to legacy
+  SHA-256 hashes for existing v1 codes (`M10`).
+- Moved PKCE S256 verification inside the `RedeemCode` transaction (`M3`),
+  burning failed authorization codes and emitting a denied audit event without
+  persisting an `oidc_grants` row (`storage.VerifyPKCES256`, `storage.ErrPKCEFailed`).
+- Tightened DecentDB `isUniqueViolation` (`M8`) to return strictly on typed
+  `*decentdbdrv.DecentDBError` codes without falling through to broad
+  `"constraint"` string matching.
+- Added `govulncheck` and a standalone `Dockerfile` smoke-build job to
+  `.github/workflows/ci.yml`.
+- Fixed critical Forward Auth MFA bypass (`C1`) by isolating cross-host
+  handoff tokens under a distinct `forward_auth_handoff` transaction kind
+  created only after full auth + MFA completion.
+- Made `ConsumePendingTx` atomic (`WHERE consumed_at IS NULL AND expires_at > $now`)
+  in both DecentDB and PostgreSQL, returning `ErrNotFound` on 0 affected rows
+  and checking the error at every caller (with concurrent race test).
+- Scoped cross-host Forward Auth cookies to `__Host-lockpin_fa_<slug>` with
+  `auth_source = "forward_auth:<app_id>"` so they cannot access IdP account,
+  admin, or OIDC endpoints.
+- Made `mfaMethodsFor` and `GetApplicationByID` lookups fail closed during
+  login so DB/decryption errors never bypass MFA or assurance policies.
+- Added single-use TOTP step replay prevention (`+/-1` step window), forced
+  PKCE for `public` OIDC clients, checked `RevokeGrant` on PKCE failure,
+  enforced `prompt=login` at resume and OIDC `max_age`, and validated
+  `launch_url` schemes.
+- Derived the CSRF HMAC key from the master key via HKDF-SHA256
+  (`lockpin-csrf-v1`) for multi-replica PostgreSQL consistency.
+- Serialized PostgreSQL `Migrate` with `pg_advisory_xact_lock`, checked all
+  DecentDB `DeleteGroup` errors, failed closed on empty `authSource` in
+  `EvaluatePrincipalAccess`, added `15s` dial/connection deadlines to
+  `SMTPDispatcher`, verified `application_id` ownership on grant deletion,
+  isolated `InspectTransaction` from mismatched sessions, bound TOTP
+  enrollment secrets server-side in the pending transaction cookie, and added
+  `npm --prefix ui audit --omit=dev` to CI.
+- Enforced configurable MFA and freshness policies on `/api/v1/admin/*`
+  (`security.admin_require_mfa=true`, `security.admin_mfa_max_age=1h`,
+  `security.admin_sensitive_mfa_max_age=15m`) with clear UI guidance to enroll
+  MFA or re-authenticate.
+- Enforced fresh re-authentication (`security.account_reauth_window=10m` and
+  `POST /api/v1/account/reauth`) before modifying TOTP, passkeys, or recovery
+  codes, revoking other active sessions and emitting `credential.changed`
+  alerts after credential changes.
+- Encrypted `email.*` outbox payloads under a dedicated HKDF-SHA256 subkey
+  (`lockpin-outbox-v1`) with row-bound AAD (`outbox_messages:payload_json:<id>`)
+  and scrubbed `payload_json` to `'{}'` on delivery in both DecentDB and
+  PostgreSQL.
+- Validated security-critical application/OIDC enums (`assurance_policy`,
+  `client_type`, `signing_alg`, `grant_types`, `allowed_principal_kinds`,
+  `allowed_auth_sources`, non-negative `max_auth_age_seconds`) in
+  `internal/access`, made `EvaluateAssurance` fail closed on unknown policies,
+  and rejected unknown `client_type` values in `POST /oidc/token`.
+- Tracked actual WebAuthn User Verification (`UV`) flag instead of
+  unconditionally emitting `amr: ["user"]`, preventing standalone non-UV
+  possession keys from satisfying `mfa_required` or `passkey_required`.
+- Parsed `X-Forwarded-For` right-to-left skipping trusted proxy CIDRs so
+  client-supplied leftmost entries cannot spoof rate-limit buckets or audit IPs.
+- Bounded request bodies to `64 KiB` (`http.MaxBytesReader`) on
+  `POST /oidc/token` and WebAuthn finish endpoints.
+- Enforced master-key file permissions (`0600`/`0400`) inside `loadEnvelope`
+  so `serve`, `bootstrap`, and `verify-backup` fail closed on permissive keys.
+- Mitigated username enumeration with dummy Argon2id verification on
+  unknown/disabled accounts and uniform external `401 invalid username or password`
+  responses.
+- Upgraded `react-router-dom` to `^7.18.3` (`npm audit --omit=dev`: 0
+  vulnerabilities).
+
+### Fixed
+
+- Extracted shared `storage.EvaluatePrincipalAccess` policy helper used by
+  both DecentDB and PostgreSQL storage adapters.
+- Added passkey re-authentication endpoints
+  (`POST /api/v1/account/reauth/webauthn/begin` and `/finish`) and **Verify
+  with Passkey** buttons in both Account and Admin re-auth modals.
+- Completed Admin **Create Principal** form (supporting both `human` and
+  `service` accounts for `client_credentials`), interactive recovery-code
+  sign-in on `/recover`, and transaction-aware approval on `/consent`.
+- Added end-to-end regression tests for interactive OIDC login -> resume ->
+  token, cross-host Forward Auth handoff, multi-replica key rotation, MFA
+  step-up principal persistence, multi-page audit search, and
+  `DeleteApplication` cascade parity.
+- Fixed interactive OIDC login by deferring `ConsumePendingTx` until
+  `HandleAuthorizeResume` instead of consuming the transaction during
+  `completeAuth` / WebAuthn step-up.
+- Fixed cross-host Forward Auth by issuing a single-use, 60-second, app-bound
+  `__lockpin_fa` handoff token that sets a host-only session cookie on the
+  protected app host and narrowed `ForwardAuthHandler` to a consumer-owned
+  `ForwardAuthStore` interface.
+- Fixed multi-replica signing-key rotation by reloading `KeyManager` keys on
+  unknown `kid` (throttled `2s`) and stale signing caches (`30s`).
+- Fixed MFA step-up from existing sessions by persisting
+  `tx.AuthenticatedPrincipalID` and `CompletedAMR` before returning `mfa` /
+  `step_up_passkey`.
+- Serialized PostgreSQL `Bootstrap` with `pg_advisory_xact_lock` inside the
+  initialization transaction.
+- Removed the silent file-copy fallback from DecentDB `Backup()` so backups
+  fail closed if checkpointing cannot run, and brought DecentDB
+  `DeleteApplication` into cascade parity with PostgreSQL (covered by
+  `contracttest`).
+- Removed duplicate in-memory pagination on audit free-text search (`q`),
+  surfaced preset `description` / `setup_notes` in the Admin UI, and added
+  `.github/workflows/ci.yml` running full prechecks on PRs and `main`.
+- Fixed `POST /api/v1/account/reauth` to enforce account lockout and
+  `account.reauth_failed` audit logging, and prevented password-only re-auth
+  from bypassing TOTP on `hwk` sessions when TOTP is enrolled.
+- Fixed `POST /api/v1/account/password` to fail closed on non-`ErrNotFound`
+  storage errors, enforce fresh MFA re-auth when MFA is enrolled, and emit
+  `credential.changed` alerts.
+- Fixed `POST /api/v1/admin/backup` streaming truncation by extending the
+  response write deadline beyond the global 30-second `WriteTimeout`.
+- Enforced `0600`/`0400` permissions on `notifications.telegram.bot_token_file`
+  at `lockpin serve` startup (and skipped reading it when Telegram is disabled).
+- Replaced hardcoded `isSensitiveAdminAction` path checks with route-level
+  `requireSensitiveAdminMFA` middleware across all mutating admin routes.
+- Pushed audit free-text search (`q`) into parameterized SQL `LIKE` queries in
+  both DecentDB and PostgreSQL (removing the 500-row in-memory cap) and
+  returned explicit `500` errors on critical overview query failures.
+- Added a `maxAttempts` (`10`) dead-letter cap to `OutboxWorker` so permanent
+  delivery failures scrub `payload_json` and stop retrying indefinitely.
+- Fixed `go-webauthn` ceremony `UV` detection by reading
+  `parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified()` instead
+  of the latched registration-time `cred.Flags.UserVerified` field, and added
+  an inline **Verify now** step-up modal on `/admin`.
+- Aligned `AccountPage.tsx` re-auth modal with `AdminPage.tsx`, suppressed
+  the `no_trusted_proxies` info banner in `--dev-insecure-localhost` mode
+  unless Forward Auth apps exist, and synced `credential.changed` in default
+  Telegram event docs.
+
+- Improved `lockpin backup` error messaging when a DecentDB volume is locked by
+  `lockpin serve`, directing operators to stop `lockpin serve` or use the new
+  online `POST /api/v1/admin/backup` endpoint, and corrected CLI/README wording.
+- Fixed WebAuthn passkey registration and login failures with software passkey
+  managers by using `UserVerification: preferred` on discoverable registration
+  and login assertions, sending `transports`/`clientExtensionResults` from the
+  SPA, normalizing nil `AAGUID` bytes to non-nil empty slices, persisting
+  `oidc_params_json` in `UpdatePendingTx`, checking all transaction errors in
+  `handleAccountWebAuthnBegin`, and logging/auditing WebAuthn failures.
+
 ## [1.0.0] - 2026-12-28
 
 ### Added

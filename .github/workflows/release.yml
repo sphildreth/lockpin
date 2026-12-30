@@ -16,7 +16,7 @@ permissions:
   contents: read
 
 env:
-  DECENTDB_VERSION: v3.2.0
+  DECENTDB_VERSION: v3.3.0
 
 jobs:
   verify:
@@ -41,13 +41,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: lockpin
-
-      - name: Check out decentdb (sibling Go replace path)
-        uses: actions/checkout@v4
-        with:
-          repository: sphildreth/decentdb
-          ref: ${{ env.DECENTDB_VERSION }}
-          path: decentdb
 
       - name: Download DecentDB native library (Linux x64)
         env:
@@ -94,6 +87,8 @@ jobs:
       - name: Vet and run race-enabled tests (DecentDB + PostgreSQL)
         working-directory: lockpin
         env:
+          DECENTDB_LIB_DIR: ${{ github.workspace }}/decentdb/target/release
+          CGO_LDFLAGS: -L${{ github.workspace }}/decentdb/target/release -Wl,-rpath,${{ github.workspace }}/decentdb/target/release
           LD_LIBRARY_PATH: ${{ github.workspace }}/decentdb/target/release
           LOCKPIN_TEST_POSTGRES_DSN: postgres://postgres:lockpin@127.0.0.1:5432/lockpin?sslmode=disable
         run: |
@@ -122,13 +117,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: lockpin
-
-      - name: Check out decentdb (sibling Go replace path)
-        uses: actions/checkout@v4
-        with:
-          repository: sphildreth/decentdb
-          ref: ${{ env.DECENTDB_VERSION }}
-          path: decentdb
 
       - name: Download DecentDB native library (Linux ${{ matrix.decentdb_arch }})
         env:

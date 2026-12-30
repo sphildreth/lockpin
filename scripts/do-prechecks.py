@@ -331,7 +331,33 @@ def check_embedded_spa() -> List[str]:
 # Gate plan
 # --------------------------------------------------------------------------- #
 
+def decentdb_cgo_env() -> Dict[str, str]:
+    """Return CGO_LDFLAGS/LD_LIBRARY_PATH for a local libdecentdb.so when unset."""
+    env: Dict[str, str] = {}
+    candidates: List[Path] = []
+    explicit = os.environ.get("DECENTDB_LIB_DIR", "").strip()
+    if explicit:
+        candidates.append(Path(explicit))
+    candidates.append(REPO_ROOT.parent / "decentdb" / "target" / "release")
+    lib_dir: Optional[Path] = None
+    for cand in candidates:
+        resolved = cand.resolve()
+        if (resolved / "libdecentdb.so").is_file():
+            lib_dir = resolved
+            break
+    if lib_dir is None:
+        return env
+    if not os.environ.get("CGO_LDFLAGS", "").strip():
+        env["CGO_LDFLAGS"] = f"-L{lib_dir} -Wl,-rpath,{lib_dir}"
+    existing_ld = os.environ.get("LD_LIBRARY_PATH", "").strip()
+    parts = [p for p in existing_ld.split(":") if p] if existing_ld else []
+    if str(lib_dir) not in parts:
+        env["LD_LIBRARY_PATH"] = ":".join([str(lib_dir), *parts])
+    return env
+
+
 def build_checks(*, quick: bool, require_postgres: bool) -> List[Check]:
+    cgo_env = decentdb_cgo_env() or None
     pg_dsn = os.environ.get("LOCKPIN_TEST_POSTGRES_DSN", "").strip()
     pg_skip: Optional[str] = None
     pg_func: Optional[Callable[[], Sequence[str]]] = None
@@ -411,6 +437,7 @@ def build_checks(*, quick: bool, require_postgres: bool) -> List[Check]:
             detail="Compile the default dual-engine binary.",
             tier=TIER_BUILD,
             command=("go", "build", "-o", "/dev/null", "./cmd/lockpin"),
+            env=cgo_env,
         ),
         Check(
             name="Go build (nodecentdb)",
@@ -424,6 +451,7 @@ def build_checks(*, quick: bool, require_postgres: bool) -> List[Check]:
             detail="Run the full Go test suite with -race against the dual-engine build.",
             tier=TIER_TEST,
             command=("go", "test", "-race", "-count=1", "./..."),
+            env=cgo_env,
         ),
         Check(
             name="Go tests (nodecentdb)",

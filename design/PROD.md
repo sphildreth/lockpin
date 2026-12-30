@@ -61,11 +61,11 @@ LockPin solves this by shipping **one Go executable** embedding **one React + Ma
   * Built-in Reverse-Proxy **Forward Auth** verification endpoint (`/auth/forward`) compatible with Caddy, Traefik, and Nginx `auth_request` for protecting non-OIDC web UIs.
 * **Unified Browser SPA (`React + TypeScript + Mantine`):**
   * Interactive authentication flows (`/login`, `/enroll`, `/consent`, `/recover`).
-  * **LockPin Portal (`/account`):** User-facing **Application Launcher Dashboard** displaying authorized OIDC apps and non-SSO household/infra bookmark tiles, plus self-service passkey, TOTP, password, and active-session management.
-  * **LockPin Admin (`/admin`):** Lazy-loaded administrative console for principals, groups, applications, presets, signing key rotation, and audit event inspection.
+  * **LockPin Portal (`/account`):** User-facing **Application Launcher Dashboard** displaying authorized OIDC apps and non-SSO household/infra bookmark tiles, an account overview dashboard (`GET /api/v1/account/overview` with last sign-in time, current vs. previous IP change warning, MFA/recovery/session concerns, and Recent Activity), and self-service passkey, TOTP, password, and active-session management.
+  * **LockPin Admin (`/admin`):** Lazy-loaded administrative console featuring a **System Overview** dashboard (`GET /api/v1/admin/overview`, online DecentDB backup via `POST /api/v1/admin/backup`, Telegram test alert trigger via `POST /api/v1/admin/notifications/test`), principals (including a profile detail view `/admin/principals/:id` with stats, grants, and immediate revoke-all-sessions), groups, applications, presets, signing key rotation, and a sortable/filterable audit log viewer (`GET /api/v1/admin/audit`).
 * **Storage & Operations:**
   * First-class **DecentDB** (single-instance, exclusive volume lock) and **PostgreSQL** (`pgx/stdlib`) storage providers.
-  * Explicit CLI initialization (`lockpin bootstrap`), health/readiness probes, structured JSON/text logging (`log/slog`), transactional outbox for email/webhook events, and AES-256-GCM envelope encryption for database secrets via an external 32-byte master key.
+  * Explicit CLI initialization (`lockpin bootstrap`), health/readiness probes, structured JSON/text logging (`log/slog`), configuration-driven brute-force protection (`security.rate_limit`: tiered per-IP limits + cross-IP per-account exponential cooldowns), transactional outbox for SMTP email (`email.*`) and Telegram security alerts (`notifications.telegram` / `alert.security`, `alert.test`), and AES-256-GCM envelope encryption for database secrets via an external 32-byte master key.
 
 ### 3.2 v2.0 Roadmap (Planned Architectural Extensions)
 

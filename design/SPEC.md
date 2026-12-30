@@ -42,7 +42,7 @@ Use a single Go module (`github.com/<owner>/lockpin`). Dependencies are wired ex
 
 ```text
 lockpin/
-├── cmd/lockpin/             # CLI entrypoint: serve, bootstrap, migrate, doctor, version
+├── cmd/lockpin/             # CLI entrypoint: bootstrap, serve, migrate, doctor, backup, verify-backup, keygen, notices, version, help
 ├── internal/
 │   ├── config/              # YAML + env loader, validation, trusted CIDR parsing
 │   ├── crypto/              # Master key loader, AES-256-GCM envelope encryption, Argon2id, SHA-256 token hashing
@@ -51,7 +51,7 @@ lockpin/
 │   ├── login/               # Stateful login/enrollment/recovery transaction state machine
 │   ├── methods/             # Auth factor verifiers: password, webauthn (go-webauthn), totp (pquerna/otp), recovery codes
 │   ├── oidc/                # Anti-corruption adapter using zitadel/oidc/v3/pkg/oidc types; JWK rotation & token issuance
-│   ├── events/              # Structured audit definitions & background transactional outbox dispatcher (SMTP/webhooks)
+│   ├── events/              # Structured audit definitions & background transactional outbox dispatcher (SMTP & Telegram alerts)
 │   ├── web/                 # HTTP mux (go-chi), embedded SPA handler, CSRF, cookies, /api/v1/*, /auth/forward, /notices
 │   └── storage/             # Shared domain errors, Tx unit-of-work contract, provider registry
 │       ├── decentdb/        # DecentDB driver adapter, flock volume lock, migrations, backup helper
@@ -72,8 +72,14 @@ lockpin/
 ### 3.1 CLI Subcommands
 * `lockpin bootstrap [--config lockpin.yaml]` — Acquires storage lock, verifies the database is uninitialized, runs initial schema migrations, generates initial encrypted `RS256` (2048/3072-bit) and `EdDSA` (`Ed25519`) signing keys, creates an initial single-use 15-minute admin enrollment token, writes the enrollment URL to `stdout`, and exits. Fails if storage is already initialized.
 * `lockpin serve [--config lockpin.yaml]` — Verifies storage is already bootstrapped and schema version matches (or applies safe forward point-migrations if explicitly configured), verifies master key decryption against active signing keys, starts the outbox worker, and serves HTTP. **Fails closed immediately** if the database is empty, missing, locked, or unmigrated.
-* `lockpin backup [--config lockpin.yaml] --out <path>` — Triggers an online consistent backup for `decentdb` (via DecentDB's native backup API). For `postgres`, prints instructions/verifies `pg_dump` readiness.
-* `lockpin doctor [--config lockpin.yaml]` — Validates configuration, TLS/issuer alignment, master key permissions (`0600`/`0400`), and database connectivity.
+* `lockpin migrate [--config lockpin.yaml]` — Applies pending forward database schema migrations idempotently up to the binary's expected version and prints previous and current schema versions.
+* `lockpin backup [--config lockpin.yaml] --out <path>` — Produces a consistent **offline** backup for `decentdb` (`Checkpoint` + `SaveAs`; stop `lockpin serve` first due to the exclusive `flock`). For an online backup of a running DecentDB instance, use `POST /api/v1/admin/backup` (Admin → Overview). For `postgres`, checks `pg_dump` availability and prints the recommended command.
+* `lockpin verify-backup [--config lockpin.yaml] --file <path>` — Opens the backup (or configured PostgreSQL store) and verifies active `RS256` and `EdDSA` signing keys decrypt cleanly under the master key.
+* `lockpin doctor [--config lockpin.yaml]` — Validates configuration, TLS/issuer alignment, `master_key_file` permissions (`0600`/`0400`), `notifications.telegram.bot_token_file` permissions and token resolution when Telegram is enabled, database connectivity/schema version, and signing key decryption.
+* `lockpin keygen [--out <path>] [--force]` — Generates a 32-byte (64-char hex) master encryption key (mode `0600` when written to `--out`, refusing to overwrite without `--force`).
+* `lockpin notices` — Prints the embedded third-party FOSS license notice archive (identical to `GET /notices`).
+* `lockpin version [--short]` — Prints LockPin's version, Go runtime, OS/arch, and compiled storage providers.
+* `lockpin help [command]` — Prints top-level help or full usage, flags, examples, and environment variables for a specific command.
 
 ### 3.2 Configuration Schema (`lockpin.yaml` & Environment Overrides)
 
@@ -91,7 +97,24 @@ security:
   master_key_file: "/run/secrets/lockpin_master.key" # Raw 32-byte or 64-char hex key
   session_idle_timeout: "12h"
   session_max_lifetime: "168h"
+  admin_require_mfa: true
+  admin_mfa_max_age: "1h"
+  admin_sensitive_mfa_max_age: "15m"
+  account_reauth_window: "10m"
   personas_enabled: false                # Hard v1 kill-switch; reserved for v2 non-prod Persona Mode
+  password_min_length: 12
+  argon2_memory_kib: 65536
+  argon2_iterations: 3
+  argon2_parallelism: 2
+  rate_limit:
+    general_requests_per_window: 60
+    credential_requests_per_window: 10
+    window: "1m"
+    max_tracked_keys: 4096
+    account_lockout_threshold: 5
+    account_lockout_window: "15m"
+    account_lockout_base_duration: "1m"
+    account_lockout_max_duration: "15m"
 
 storage:
   provider: "decentdb"                   # Required: "decentdb" or "postgres" (never auto-switches)
@@ -105,18 +128,39 @@ logging:
   level: "info"
   format: "json"                         # "json" or "text" via log/slog
 
-smtp:                                    # Optional; required only for email challenges/notifications
+smtp:                                    # Optional; required only for outbound invite/recovery emails
   enabled: false
   host: ""
   port: 587
   from: "LockPin <auth@lab.example.com>"
+  username: ""
+  password_file: ""
+
+notifications:
+  telegram:                              # Optional; security alerts via Telegram Bot API outbox
+    enabled: false
+    bot_token_file: ""                   # Mode 0600/0400 or LOCKPIN_TELEGRAM_BOT_TOKEN
+    chat_id: ""
+    thread_id: 0
+    api_base_url: "https://api.telegram.org"
+    timeout: "10s"
+    dedup_window: "5m"
+    events:
+      - "auth.rate_limited"
+      - "oidc.refresh_reuse_detected"
+      - "admin.access_denied"
+      - "credential.webauthn_failed"
+      - "auth.webauthn_failed"
+      - "credential.changed"
+      - "admin.sessions.revoke_all"
+      - "signing_key.rotated"
 ```
 
 ---
 
 ## 4. Storage Design & Canonical Data Model
 
-Timestamps are stored in UTC with millisecond or microsecond precision preserved across round trips. Identifiers use sortable 128-bit **UUIDv7** (stored natively as `UUID` in Postgres and 16-byte canonical `TEXT`/`BLOB` in DecentDB). All bearer secrets (authorization codes, refresh tokens, session tokens, invitations, recovery codes, client secrets) are stored **hashed** (SHA-256 for high-entropy random tokens; Argon2id for user passwords and formatted client secrets).
+Timestamps are stored in UTC with millisecond or microsecond precision preserved across round trips. Identifiers use sortable 128-bit **UUIDv7** (stored as canonical `TEXT` in both Postgres and DecentDB). All bearer secrets (authorization codes, refresh tokens, session tokens, invitations, recovery codes, client secrets) are stored **hashed** (SHA-256 for high-entropy random tokens; Argon2id for user passwords and formatted client secrets).
 
 ### 4.1 Core Tables
 
@@ -140,9 +184,10 @@ Timestamps are stored in UTC with millisecond or microsecond precision preserved
    * `principal_id` (PK FK), `argon2id_hash` (`TEXT`), `updated_at` (TIMESTAMP).
 5. **`credentials_webauthn`**
    * `id` (UUIDv7 PK), `principal_id` (FK), `name` (`TEXT`), `credential_id` (`BYTEA` UNIQUE), `public_key_cbor` (`BYTEA`), `aaguid` (`BYTEA`), `sign_count` (`BIGINT`), `discoverable` (`BOOL`), `backup_eligible` (`BOOL`), `backup_state` (`BOOL`), `transports` (`TEXT`), `last_used_at`, `created_at`.
-6. **`credentials_totp` & `credentials_recovery_codes`**
-   * `credentials_totp`: `principal_id` (PK FK), `secret_ciphertext` (`BYTEA` — AES-256-GCM encrypted with `principal_id` as AAD), `digits` (`INT`), `period` (`INT`), `verified_at`.
-   * `credentials_recovery_codes`: `id` (UUIDv7 PK), `principal_id` (FK), `code_sha256` (`BYTEA`), `consumed_at` (TIMESTAMP NULL).
+6. **`credentials_totp`, `credentials_recovery_codes` & `auth_lockouts`** *(Schema v2)*
+   * `credentials_totp`: `principal_id` (PK FK), `secret_ciphertext` (`BYTEA` — AES-256-GCM encrypted with `principal_id` as AAD), `digits` (`INT`), `period` (`INT`), `verified_at`, `last_used_step` (`BIGINT`/`INT64` — atomic CAS replay guard).
+   * `credentials_recovery_codes`: `id` (UUIDv7 PK), `principal_id` (FK), `code_sha256` (`BYTEA` — HKDF-derived `HMAC-SHA256` bound to `principal_id`, with legacy SHA-256 verification fallback for pre-v2 codes), `consumed_at` (TIMESTAMP NULL).
+   * `auth_lockouts`: `lock_key` (`TEXT` PK — keyed by `(scope, user/principal, client_ip)`), `failures`, `window_end`, `locked_until`, `lockout_count`, `last_seen`.
 7. **`groups` & `group_members`**
    * `groups`: `id` (UUIDv7 PK), `slug` (`TEXT UNIQUE`), `display_name` (`TEXT`), `description` (`TEXT`), `created_at`.
    * `group_members`: `group_id` (FK), `principal_id` (FK), `added_at`, `PRIMARY KEY (group_id, principal_id)`.
@@ -190,7 +235,7 @@ Timestamps are stored in UTC with millisecond or microsecond precision preserved
     * `id` (UUIDv7 PK), `token_sha256` (`BYTEA UNIQUE`), `principal_id` (FK NULL), `preset_groups_json` (`TEXT`), `created_by` (FK NULL), `expires_at`, `consumed_at`.
 16. **`audit_events` & `outbox_messages`** *(Written inside the mutating domain transaction)*
     * `audit_events`: `id` (UUIDv7 PK), `occurred_at`, `event_type` (`TEXT`), `actor_principal_id` (UUID NULL), `subject_principal_id` (UUID NULL), `application_id` (UUID NULL), `ip_addr` (`TEXT`), `outcome` (`'success'` | `'denied'` | `'error'`), `reason_code` (`TEXT`), `metadata_json` (`TEXT` — strictly scrubbed of secrets).
-    * `outbox_messages`: `id` (UUIDv7 PK), `topic` (`'email.invite'` | `'email.recovery'` | `'webhook.audit'`), `payload_json` (`TEXT`), `attempts` (`INT`), `next_attempt_at` (TIMESTAMP), `locked_until` (TIMESTAMP NULL), `delivered_at` (TIMESTAMP NULL), `last_error` (`TEXT`).
+    * `outbox_messages`: `id` (UUIDv7 PK), `topic` (`'email.invite'` | `'email.recovery'` | `'alert.security'` | `'alert.test'`), `payload_json` (`TEXT`), `attempts` (`INT`), `next_attempt_at` (TIMESTAMP), `locked_until` (TIMESTAMP NULL), `delivered_at` (TIMESTAMP NULL), `last_error` (`TEXT`).
 
 ---
 
@@ -242,7 +287,7 @@ type CodeRedeemer interface {
 ### DecentDB Concurrency & Packaging Rules
 * **Exclusive Process Lock:** On startup, `storage/decentdb` opens `<db_path>.lock` using `flock(LOCK_EX | LOCK_NB)`. If locked, `lockpin` logs a fatal error (`decentdb volume is already locked by another process`) and exits with code `1` before opening the database engine.
 * **Write Contention Discipline:** Transactions must contain zero network/SMTP/HTTP calls and zero Argon2id hashing (compute hashes *before* beginning the SQL transaction) so DecentDB write locks are held for sub-millisecond durations, allowing foreground logins and the background `events` outbox worker to interleave cleanly.
-* **Native Shared Library Packaging:** Official container images use `gcr.io/distroless/base-debian12:nonroot` (`glibc` included, no shell) with `libdecentdb.so` placed in `/usr/lib` (and `$ORIGIN/../lib` `rpath` in release tarballs for `linux/amd64` and `linux/arm64`). Building with `-tags nodecentdb` compiles out the DecentDB adapter for operators who want a `CGO_ENABLED=0` static Postgres-only binary.
+* **Native Shared Library Packaging:** Official dual-engine GHCR release images (`Dockerfile.release`) use `gcr.io/distroless/cc-debian13:nonroot` (`glibc` included, no shell) with `libdecentdb.so` placed in `/usr/lib` (and `$ORIGIN/../lib` `rpath` in release tarballs for `linux/amd64` and `linux/arm64`). The local `Dockerfile` defaults to `gcr.io/distroless/base-debian12:nonroot` with `-tags nodecentdb` (`CGO_ENABLED=0`) for a self-contained static PostgreSQL-only binary.
 
 ---
 
@@ -250,8 +295,9 @@ type CodeRedeemer interface {
 
 1. **Master Key Envelope Encryption:**
    * Read 32 bytes of entropy from `security.master_key_file` (or `LOCKPIN_MASTER_KEY`).
-   * Derive subkeys using **HKDF-SHA256** (`info = "lockpin-jwk-v1"` and `info = "lockpin-totp-v1"`).
-   * Encrypt private JWKs and TOTP secrets with **AES-256-GCM** using a fresh 96-bit cryptographic random nonce prepended to the ciphertext (`version_byte || nonce_12b || ciphertext || tag_16b`) and bind the record's primary key (`kid` or `principal_id`) as Additional Authenticated Data (AAD) so ciphertexts cannot be swapped across rows.
+   * Derive subkeys using **HKDF-SHA256** (`info = "lockpin-jwk-v1"`, `info = "lockpin-totp-v1"`, and `info = "lockpin-outbox-v1"`).
+   * Encrypt private JWKs, TOTP secrets, and outbox email payloads with **AES-256-GCM** using a fresh 96-bit cryptographic random nonce prepended to the ciphertext (`version_byte || nonce_12b || ciphertext || tag_16b`) and bind the record's primary key (`kid`, `principal_id`, or `outbox_messages.id`) as Additional Authenticated Data (AAD) so ciphertexts cannot be swapped across rows. Delivered outbox rows have `payload_json` scrubbed to `'{}'` immediately.
+   * Master-key file permissions (`0600` or `0400`) are enforced at startup across `serve`, `bootstrap`, `verify-backup`, and `doctor` (fail-closed).
 2. **Password & Client Secret Hashing:**
    * **Argon2id** (`golang.org/x/crypto/argon2`) encoded in standard PHC string format (`$argon2id$v=19$m=65536,t=3,p=2$...` — 64 MiB memory, 3 iterations, 2 parallelism lanes, 16-byte salt, 32-byte tag), tunable via config for memory-constrained VMs (floor: RFC 9106 second recommendation `m=19456, t=2, p=1`).
 3. **Signing Key Rotation:**
@@ -267,16 +313,17 @@ type CodeRedeemer interface {
 | Path Prefix | Auth / Protection | Fallback on Unknown Path |
 | :--- | :--- | :--- |
 | `GET /.well-known/openid-configuration` | Public OIDC discovery | Native `404` JSON |
-| `/oidc/*` (`authorize`, `token`, `userinfo`, `jwks`, `end_session`) | OIDC protocol rules / CORS where required by spec | Native `404` / OIDC JSON error |
+| `/oidc/*` (`authorize`, `token`, `userinfo`, `jwks`, `end_session`) | OIDC protocol rules; tiered per-IP rate limiting on `POST /oidc/token` | Native `404` / OIDC JSON error |
 | `GET /auth/forward` | Browser session cookie -> group policy evaluation | Native `401` / `302` / `403` |
-| `/api/v1/auth/*` | Transaction cookie + rate limiter + CSRF check | Native `404` JSON |
-| `/api/v1/account/*` | Valid session cookie + CSRF check on `POST`/`PUT`/`PATCH`/`DELETE` | Native `404` JSON |
-| `/api/v1/admin/*` | Valid session + `is_system_admin` + fresh MFA policy + CSRF check | Native `404` JSON |
+| `/api/v1/auth/*` | Transaction cookie + process-local tiered per-IP rate limiter + cross-IP per-account exponential lockout + CSRF check | Native `404` JSON |
+| `/api/v1/account/*` | Valid session cookie + CSRF check on mutating methods + credential rate limit/lockout on `POST /account/password` & `POST /account/reauth` + fresh re-auth window on credential mutations | Native `404` JSON |
+| `/api/v1/admin/*` | Valid session + `is_system_admin` + fresh MFA policy (`admin_require_mfa`, `admin_mfa_max_age`, route-level `admin_sensitive_mfa_max_age` on all mutating routes) + CSRF check + credential rate limit on `POST /notifications/test` | Native `404` JSON |
 | `/assets/*`, `/favicon.ico`, `/notices` | Embedded static files (`Cache-Control: immutable` on hashed assets) | **Native `404` text/plain** (never SPA HTML!) |
 | `/`, `/login`, `/enroll`, `/consent`, `/recover`, `/account/*`, `/admin/*` | Declared SPA routes only | Serve embedded `index.html` with strict CSP |
 
 ### 7.2 Cookie & CSRF Contract
 * **Session Cookie (`__Host-lockpin_session`):** `Secure; HttpOnly; Path=/; SameSite=Lax`. Using the `__Host-` prefix forces HTTPS, forbids `Domain` widening, and locks `Path=/`. `SameSite=Lax` guarantees SSO session cookies are sent when Proxmox or Grafana redirects the user's browser to `GET /oidc/authorize`.
+* **App-Scoped Forward Auth Cookie (`__Host-lockpin_fa_<slug>`):** Issued on the protected application's host after exchanging a single-use, 60-second `forward_auth_handoff` token (`__lockpin_fa`). Scoped strictly to that application (`auth_source = "forward_auth:<app_id>"`) so it cannot access `/api/v1/account/*`, `/api/v1/admin/*`, or `/oidc/*`. Reverse proxies should strip `Cookie: __Host-lockpin_fa_*` before forwarding upstream when the protected app does not need it.
 * **Pending Transaction Cookie (`__Host-lockpin_tx`):** `Secure; HttpOnly; Path=/; SameSite=Lax; Max-Age=600`. Binds the browser to the `pending_auth_transactions` row; the React UI only sees an opaque `tx_id` state identifier and queries `GET /api/v1/auth/tx` to discover which step (`password`, `passkey`, `totp`, `consent`, or `redirect`) comes next.
 * **CSRF Protection:** All mutating `/api/v1/*` requests must:
   1. Present `Sec-Fetch-Site: same-origin` (if header is supplied by browser), **and**
@@ -288,7 +335,7 @@ type CodeRedeemer interface {
   * `Strict-Transport-Security: max-age=63072000; includeSubDomains`
   * `X-Content-Type-Options: nosniff`
   * `Referrer-Policy: no-referrer`
-* **Forwarded Headers:** Middleware inspects `r.RemoteAddr`. Only if `RemoteAddr` falls within `config.trusted_proxies` does LockPin honor `X-Forwarded-For` / `X-Forwarded-Proto` / `Forwarded` for client IP audit logging and HTTPS scheme verification.
+* **Forwarded Headers:** Middleware inspects `r.RemoteAddr`. Only if `RemoteAddr` falls within `config.trusted_proxies` does LockPin honor `X-Forwarded-For` / `X-Real-IP` / `X-Forwarded-Proto`. `X-Forwarded-For` is walked right-to-left skipping configured trusted proxy addresses so a client-supplied leftmost hop cannot spoof rate-limit buckets or audit IPs.
 
 ---
 
@@ -411,7 +458,7 @@ LockPin requires 100% OSI-approved Free and Open-Source licensing across every c
 | **JOSE / JWT** | `github.com/go-jose/go-jose/v4` | `v4.1.9` | Apache-2.0 |
 | **WebAuthn / Passkeys** | `github.com/go-webauthn/webauthn` | `v0.18.2` | BSD-3-Clause |
 | **TOTP** | `github.com/pquerna/otp` | `v1.5.0` | Apache-2.0 |
-| **PostgreSQL Driver** | `github.com/jackc/pgx/v5` | `v5.11.0` | MIT |
+| **PostgreSQL Driver** | `github.com/jackc/pgx/v5` | `v5.7.2` | MIT |
 | **Cryptography** | `golang.org/x/crypto` (Argon2id, HKDF, Ed25519) | `v0.57.0` | BSD-3-Clause |
 | **Embedded Storage** | `DecentDB` + `decentdb-go` binding | Launch baseline | Apache-2.0 |
 | **HTTP Router** | `github.com/go-chi/chi/v5` | `v5.5.0` | MIT |
@@ -419,4 +466,4 @@ LockPin requires 100% OSI-approved Free and Open-Source licensing across every c
 | **Frontend Compiler** | `TypeScript` | Pinned lockfile | Apache-2.0 |
 | **Self-Hosted Fonts** | Bundled UI / Monospace Fonts | Embedded WOFF2 | SIL OFL-1.1 / Apache-2.0 |
 
-*(Refer to `Homelab-IdP-Go-Stack-v2.2.md` Appendix for the 53 verified upstream transitive Go module license file Git blob hashes. Prior to cutting `v1.0.0`, CI test `T23` resolves the final assembled `go.mod` + `ui/package-lock.json` + container image digest bill of materials and embeds the complete third-party notice archive served at `/notices`.)*
+*(Automated FOSS verification via `./scripts/generate-notices.sh` validates the assembled `go.mod` + `ui/package-lock.json` dependency graph against allowlisted OSI-approved licenses and regenerates `THIRD_PARTY_NOTICES` and the embedded notice archive served at `GET /notices` and `lockpin notices`.)*

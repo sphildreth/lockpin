@@ -3,6 +3,8 @@
 package web
 
 import (
+	"context"
+	"encoding/json"
 	"net/http"
 	"net/url"
 	"strings"
@@ -15,11 +17,20 @@ import (
 	"github.com/sphildreth/lockpin/internal/storage"
 )
 
+// ForwardAuthStore is the narrow persistence contract required by ForwardAuthHandler.
+type ForwardAuthStore interface {
+	WriteAuditEvent(ctx context.Context, ev storage.AuditEvent) error
+	GetPendingTxByRefHash(ctx context.Context, refSHA256 []byte, now time.Time) (storage.PendingAuthTransaction, error)
+	ConsumePendingTx(ctx context.Context, id string, now time.Time) error
+}
+
 // ForwardAuthHandler implements GET /auth/forward for Caddy, Traefik, and Nginx
 // reverse-proxy forward authorization subrequests (SPEC.md Section 9).
+// It supports cross-host authentication via a single-use, app-bound __lockpin_fa
+// handoff token that sets a host-only session cookie on the target app origin.
 func ForwardAuthHandler(
 	cfg *config.Config,
-	store storage.Provider,
+	store ForwardAuthStore,
 	accessSvc *access.Service,
 	loginSvc *login.Service,
 ) http.HandlerFunc {
@@ -52,8 +63,45 @@ func ForwardAuthHandler(
 
 		now := time.Now().UTC()
 		clientIP := ClientIP(r, cfg)
-		sessToken := ReadCookie(r, SessionCookieName(cfg.IsHTTPS()))
-		sess, principal, sessErr := loginSvc.ValidateSession(ctx, sessToken, now)
+
+		// Handle single-use cross-host handoff token (__lockpin_fa) on the app host.
+		// Strictly accepts only TxKindForwardAuthHandoff (created after full auth + MFA).
+		if handoffTok := extractForwardAuthHandoff(r, cfg); handoffTok != "" {
+			tx, err := store.GetPendingTxByRefHash(ctx, crypto.HashTokenSHA256(handoffTok), now)
+			if err != nil || tx.ApplicationID != app.ID || tx.AuthenticatedPrincipalID == "" {
+				http.Error(w, "invalid or expired handoff token", http.StatusUnauthorized)
+				return
+			}
+			var payload login.TxPayload
+			if err := json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload); err != nil || payload.Kind != login.TxKindForwardAuthHandoff {
+				http.Error(w, "invalid handoff payload", http.StatusUnauthorized)
+				return
+			}
+			if err := store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
+				http.Error(w, "handoff token already used", http.StatusUnauthorized)
+				return
+			}
+			// Mint an app-scoped Forward Auth session so it cannot be used against /api/v1/* or /oidc/*.
+			rawSess, _, err := loginSvc.CreateSession(
+				ctx, tx.AuthenticatedPrincipalID, login.ForwardAuthSourcePrefix+app.ID, tx.CompletedAMR,
+				payload.PasswordAuthAt, payload.MFAAuthAt, payload.WebAuthnAuthAt,
+				clientIP, r.UserAgent(), now,
+			)
+			if err != nil {
+				http.Error(w, "unable to establish session", http.StatusInternalServerError)
+				return
+			}
+			SetNamedSessionCookie(w, ForwardAuthCookieName(cfg.IsHTTPS(), app.Slug), cfg.IsHTTPS(), rawSess, int(cfg.Security.SessionMaxLifetime.Std().Seconds()))
+			cleanURL := stripHandoffQuery(payload.ForwardURL)
+			http.Redirect(w, r, cleanURL, http.StatusFound)
+			return
+		}
+
+		sessToken := ReadCookie(r, ForwardAuthCookieName(cfg.IsHTTPS(), app.Slug))
+		if sessToken == "" {
+			sessToken = ReadCookie(r, SessionCookieName(cfg.IsHTTPS()))
+		}
+		sess, principal, effectiveAuthSource, sessErr := loginSvc.ValidateForwardAuthSession(ctx, sessToken, app.ID, now)
 
 		needsAuth := sessErr != nil
 		if !needsAuth {
@@ -91,7 +139,7 @@ func ForwardAuthHandler(
 			return
 		}
 
-		check, err := accessSvc.CheckAccess(ctx, principal.ID, app.ID, sess.AuthSource)
+		check, err := accessSvc.CheckAccess(ctx, principal.ID, app.ID, effectiveAuthSource)
 		if err != nil {
 			http.Error(w, "authorization error", http.StatusInternalServerError)
 			return
@@ -143,4 +191,28 @@ func safeForwardReturnURL(launchURL string, r *http.Request, cfg *config.Config)
 		}
 	}
 	return target.String()
+}
+
+func extractForwardAuthHandoff(r *http.Request, cfg *config.Config) string {
+	if IsFromTrustedProxy(r, cfg) {
+		if rawURI := strings.TrimSpace(r.Header.Get("X-Forwarded-Uri")); rawURI != "" {
+			if parsed, err := url.ParseRequestURI(rawURI); err == nil {
+				if tok := strings.TrimSpace(parsed.Query().Get("__lockpin_fa")); tok != "" {
+					return tok
+				}
+			}
+		}
+	}
+	return strings.TrimSpace(r.URL.Query().Get("__lockpin_fa"))
+}
+
+func stripHandoffQuery(rawURL string) string {
+	u, err := url.Parse(rawURL)
+	if err != nil {
+		return rawURL
+	}
+	q := u.Query()
+	q.Del("__lockpin_fa")
+	u.RawQuery = q.Encode()
+	return u.String()
 }

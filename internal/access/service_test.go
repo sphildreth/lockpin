@@ -112,9 +112,60 @@ func TestEvaluateAssuranceStepUp_T15(t *testing.T) {
 	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
 		t.Fatalf("expected step_up_passkey when WebAuthn stale, got %+v", res)
 	}
-	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh}, now)
+	// Non-UV standalone passkey (missing "user" and "pwd") must NOT satisfy passkey_required.
+	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"hwk"}}, now)
+	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
+		t.Fatalf("expected step_up_passkey when WebAuthn lacks UV/pwd, got %+v", res)
+	}
+	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"hwk", "user"}}, now)
 	if !res.Satisfied {
-		t.Fatalf("expected satisfied when WebAuthn fresh, got %+v", res)
+		t.Fatalf("expected satisfied when WebAuthn fresh with UV, got %+v", res)
+	}
+	// Unknown assurance policy must fail closed (never fall back to standard).
+	badApp := storage.Application{AssurancePolicy: "mfa_requried"}
+	res = EvaluateAssurance(badApp, storage.BrowserSession{LastWebAuthnAt: &fresh, LastMFAAt: &fresh, AMR: []string{"pwd", "hwk", "user"}}, now)
+	if res.Satisfied || res.RequiredStep != "denied" {
+		t.Fatalf("expected unknown assurance policy to fail closed, got %+v", res)
+	}
+}
+
+func TestValidateApplicationSettings(t *testing.T) {
+	baseApp := storage.Application{
+		AssurancePolicy:       storage.AssuranceStandard,
+		AllowedPrincipalKinds: []string{storage.PrincipalKindHuman},
+		AllowedAuthSources:    []string{"local"},
+	}
+	baseClient := &storage.OIDCClient{
+		ClientType: "confidential",
+		SigningAlg: "RS256",
+		GrantTypes: []string{"authorization_code"},
+	}
+	if err := ValidateApplicationSettings(baseApp, baseClient); err != nil {
+		t.Fatalf("expected valid settings, got %v", err)
+	}
+
+	cases := []struct {
+		name   string
+		mutate func(*storage.Application, *storage.OIDCClient)
+	}{
+		{"bad assurance", func(a *storage.Application, _ *storage.OIDCClient) { a.AssurancePolicy = "mfa_requried" }},
+		{"negative max age", func(a *storage.Application, _ *storage.OIDCClient) { n := -1; a.MaxAuthAgeSeconds = &n }},
+		{"bad principal kind", func(a *storage.Application, _ *storage.OIDCClient) { a.AllowedPrincipalKinds = []string{"alien"} }},
+		{"bad auth source", func(a *storage.Application, _ *storage.OIDCClient) { a.AllowedAuthSources = []string{"ldap"} }},
+		{"bad client type", func(_ *storage.Application, c *storage.OIDCClient) { c.ClientType = "confidental" }},
+		{"bad signing alg", func(_ *storage.Application, c *storage.OIDCClient) { c.SigningAlg = "HS256" }},
+		{"bad grant type", func(_ *storage.Application, c *storage.OIDCClient) { c.GrantTypes = []string{"implicit"} }},
+		{"public without pkce", func(_ *storage.Application, c *storage.OIDCClient) { c.ClientType = "public"; c.RequirePKCE = false }},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			a := baseApp
+			c := *baseClient
+			tc.mutate(&a, &c)
+			if err := ValidateApplicationSettings(a, &c); err == nil {
+				t.Fatalf("expected validation error for %s", tc.name)
+			}
+		})
 	}
 }
 

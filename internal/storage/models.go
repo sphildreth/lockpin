@@ -309,6 +309,17 @@ type ConsumeInvitationResult struct {
 	PresetGroups []string
 }
 
+// AuthFailureParams specifies the threshold and exponential backoff settings
+// for recording a failed authentication attempt against a lockout key.
+type AuthFailureParams struct {
+	LockKey      string
+	Now          time.Time
+	Threshold    int
+	Window       time.Duration
+	BaseDuration time.Duration
+	MaxDuration  time.Duration
+}
+
 // CreateAuthCodeParams persists an authorization code and optional audit row.
 type CreateAuthCodeParams struct {
 	Code     OIDCAuthCode
@@ -320,6 +331,8 @@ type RedeemCodeParams struct {
 	CodeSHA256         []byte
 	ClientID           string
 	RedirectURI        string
+	RequirePKCE        bool
+	CodeVerifier       string
 	Now                time.Time
 	InitialRefreshHash []byte
 	RefreshExpiresAt   time.Time
@@ -383,6 +396,9 @@ type AuditFilter struct {
 	SubjectID     string
 	ApplicationID string
 	Outcome       string
+	Query         string
+	SortBy        string
+	SortDir       string
 	Limit         int
 	Offset        int
 }
