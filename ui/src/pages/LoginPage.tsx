@@ -196,7 +196,7 @@ export function LoginPage() {
         <Card withBorder shadow="sm" radius="md" p="xl">
           <Stack gap="md">
             <Center>
-              <LockPinLogo height={44} />
+              <LockPinLogo height={120} />
             </Center>
             <Stack gap={2} ta="center">
               <Title order={3}>

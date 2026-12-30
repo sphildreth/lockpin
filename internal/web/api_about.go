@@ -20,10 +20,12 @@ const (
 )
 
 // publicAboutDTO is the strictly minimal, static-safe Tier 1 response DTO.
-// It MUST NEVER expose versions, build SHAs, DB engines, CIDRs, degraded flags,
+// It exposes the LockPin version for display on /login, and MUST NEVER expose
+// build SHAs, Go runtime versions, DB engines, CIDRs, degraded flags,
 // cryptographic algorithm/KDF names, proxy trust states, or client inventories.
 type publicAboutDTO struct {
 	DisplayName     string   `json:"display_name"`
+	Version         string   `json:"version,omitempty"`
 	CanonicalOrigin string   `json:"canonical_origin"`
 	Capabilities    []string `json:"capabilities"`
 	CookieNotice    string   `json:"cookie_notice"`
@@ -84,6 +86,7 @@ func noStoreNoCache(next http.Handler) http.Handler {
 func (s *Server) handleAboutPublic(w http.ResponseWriter, _ *http.Request) {
 	dto := publicAboutDTO{
 		DisplayName:     "LockPin",
+		Version:         s.version,
 		CanonicalOrigin: s.cfg.IssuerOrigin(), // strictly from static server config
 		Capabilities: []string{
 			"OpenID Connect Core",

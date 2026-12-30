@@ -27,6 +27,7 @@ import (
 // security middleware, and the embedded React + Mantine SPA.
 type Server struct {
 	cfg       *config.Config
+	version   string
 	store     storage.Provider
 	dir       *directory.Service
 	access    *access.Service
@@ -66,6 +67,7 @@ type OIDCAdapter interface {
 // ServerDeps holds explicit dependencies injected from cmd/lockpin.
 type ServerDeps struct {
 	Config    *config.Config
+	Version   string
 	Store     storage.Provider
 	Directory *directory.Service
 	Access    *access.Service
@@ -98,6 +100,7 @@ func NewServer(deps ServerDeps) *Server {
 	}
 	srv := &Server{
 		cfg:       deps.Config,
+		version:   deps.Version,
 		store:     deps.Store,
 		dir:       deps.Directory,
 		access:    deps.Access,

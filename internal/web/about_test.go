@@ -124,6 +124,7 @@ func newAboutTestEnv(t *testing.T, mutateCfg func(*config.Config)) aboutTestEnv 
 
 	srv := NewServer(ServerDeps{
 		Config:    cfg,
+		Version:   "1.2.1",
 		Store:     s,
 		Directory: dir,
 		Access:    acc,
@@ -203,6 +204,9 @@ func TestAboutPublicTier1(t *testing.T) {
 	var dto publicAboutDTO
 	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
 		t.Fatal(err)
+	}
+	if dto.Version != "1.2.1" {
+		t.Fatalf("expected version 1.2.1, got %q", dto.Version)
 	}
 	if dto.CanonicalOrigin != "https://auth.lab.example.com" {
 		t.Fatalf("expected static canonical_origin, got %q", dto.CanonicalOrigin)

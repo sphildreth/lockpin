@@ -35,7 +35,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/web"
 )
 
-var version = "1.2.0-dev"
+var version = "1.2.1-dev"
 
 func main() {
 	restrictUmask()
@@ -427,6 +427,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 
 	webSrv := web.NewServer(web.ServerDeps{
 		Config:    cfg,
+		Version:   version,
 		Store:     store,
 		Directory: dirSvc,
 		Access:    accessSvc,

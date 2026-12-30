@@ -9,6 +9,20 @@ date or duration estimates.
 
 ## [Unreleased]
 
+## [1.2.1] - 2026-12-30
+
+### Added
+
+- **LockPin version on `/login`**: Added `version` (from build-time
+  `main.version`) to `GET /api/about/public` and displayed it alongside the
+  LockPin name in the `/login` footer. Build SHAs, Go runtime versions, DB
+  engines, CIDRs, KDF parameters, and client inventories remain excluded.
+
+### Changed
+
+- **Larger login logo**: Increased the LockPin SVG logo height on `/login` from
+  `44px` to `120px` so the emblem and wordmark render clearly.
+
 ### Security
 
 - **Emergency lockdown transactional fencing (`HIGH-01`)**: Added schema v5
