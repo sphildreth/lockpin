@@ -41,7 +41,6 @@ params:
     logo:
       path: images/logo-light.svg
       dark: images/logo-dark.svg
-      link: /
       width: 140
       height: 36
   search:
