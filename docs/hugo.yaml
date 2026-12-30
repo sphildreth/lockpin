@@ -36,13 +36,13 @@ menu:
 params:
   description: "Self-hosted OpenID Connect (OIDC) Identity Provider, application portal, and reverse-proxy forward-auth service."
   navbar:
-    displayTitle: false
+    displayTitle: true
     displayLogo: true
     logo:
-      path: images/logo-light.svg
-      dark: images/logo-dark.svg
-      width: 140
-      height: 36
+      path: favicon.svg
+      dark: favicon.svg
+      width: 28
+      height: 28
   search:
     enable: true
     type: flexsearch
