@@ -9,6 +9,8 @@ date or duration estimates.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
 ### Added
 
 - `ES256` (ECDSA P-256) JWT signing key support alongside `EdDSA` and `RS256`
@@ -68,6 +70,12 @@ date or duration estimates.
   Trust"): HTTPS/HSTS/`__Host-` cookies/WebAuthn HTTPS origin binding, explicit
   `trusted_proxies` allowlist (empty or wildcard CIDR), Argon2id baseline, and
   S256 PKCE across enabled OIDC clients.
+- Isolated Hugo + Hextra user and operator documentation site under `docs/`
+  (getting started, configuration reference, storage/security guides, systemd
+  and Docker deployment, Caddy/Nginx/Traefik reverse-proxy & Forward Auth
+  examples, CLI reference, architecture diagrams, and troubleshooting),
+  `Makefile` `docs-serve` / `docs-build` targets, and automated GitHub Pages
+  deployment workflow (`.github/workflows/docs-pages.yaml`).
 
 ### Changed
 

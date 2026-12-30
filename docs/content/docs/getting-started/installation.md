@@ -18,7 +18,7 @@ Each archive also contains `lockpin.example.yaml`, `lockpin.service`, `LICENSE`,
 
 ```sh
 # Replace VERSION and ARCH (amd64 or arm64)
-VERSION="v1.1.0"
+VERSION="v1.2.0"
 ARCH="amd64"
 
 curl -fsSLO "https://github.com/sphildreth/lockpin/releases/download/${VERSION}/lockpin_${VERSION}_linux_${ARCH}.tar.gz"
