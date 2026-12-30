@@ -436,6 +436,24 @@ type AccessCheckResult struct {
 	Reason   string
 }
 
+// ChangePasswordParams atomically updates a password credential, rotates the
+// caller's browser session, revokes other browser sessions, and revokes all
+// active OIDC refresh grants for the principal.
+type ChangePasswordParams struct {
+	PrincipalID string
+	Argon2Hash  string
+	NewSession  BrowserSession
+	Now         time.Time
+	ActorID     string
+	ClientIP    string
+}
+
+// PurgeResult reports the number of expired/consumed auth rows purged.
+type PurgeResult struct {
+	PendingTxDeleted int64
+	AuthCodesDeleted int64
+}
+
 // AuditFilter narrows audit log queries.
 type AuditFilter struct {
 	EventType     string

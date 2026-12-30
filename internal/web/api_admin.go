@@ -1081,48 +1081,29 @@ func (s *Server) handleAdminRevokeAllPrincipalSessions(w http.ResponseWriter, r 
 	_, actor, _ := s.currentSession(r)
 	id := chi.URLParam(r, "id")
 	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
 
-	if _, err := s.store.GetPrincipalByID(ctx, id); err != nil {
+	sessionsRevoked, grantsRevoked, err := s.store.RevokeAllPrincipalAccess(ctx, id, now, actor.ID, ip)
+	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "principal not found")
 			return
 		}
-		writeAPIError(w, http.StatusInternalServerError, "failed to load principal")
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke sessions and grants")
 		return
 	}
-
-	active, err := s.store.ListPrincipalSessions(ctx, id, now)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to list active sessions")
-		return
-	}
-	if err := s.store.RevokeAllPrincipalSessions(ctx, id, now); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to revoke sessions")
-		return
-	}
-	meta, _ := json.Marshal(map[string]int{"revoked_count": len(active)})
-	ip := ClientIP(r, s.cfg)
-	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
-		ID:                 crypto.NewUUIDv7(),
-		OccurredAt:         now,
-		EventType:          "admin.sessions.revoke_all",
-		ActorPrincipalID:   actor.ID,
-		SubjectPrincipalID: id,
-		IPAddr:             ip,
-		Outcome:            "success",
-		MetadataJSON:       string(meta),
-	})
 	s.alerts.Notify(ctx, events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "admin.sessions.revoke_all",
 		Target:     id,
 		IPAddr:     ip,
-		Detail:     "Admin " + actor.Username + " revoked " + strconv.Itoa(len(active)) + " active session(s).",
+		Detail:     "Admin " + actor.Username + " revoked " + strconv.FormatInt(sessionsRevoked, 10) + " active session(s) and " + strconv.FormatInt(grantsRevoked, 10) + " refresh grant(s).",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"revoked_count": len(active),
-		"self_revoked":  id == actor.ID,
+		"revoked_count":        sessionsRevoked,
+		"grants_revoked_count": grantsRevoked,
+		"self_revoked":         id == actor.ID,
 	})
 }
 

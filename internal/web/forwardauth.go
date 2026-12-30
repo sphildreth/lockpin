@@ -4,6 +4,8 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
+	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"net/url"
@@ -27,12 +29,23 @@ type ForwardAuthStore interface {
 // ForwardAuthHandler implements GET /auth/forward for Caddy, Traefik, and Nginx
 // reverse-proxy forward authorization subrequests (SPEC.md Section 9).
 // It supports cross-host authentication via a single-use, app-bound __lockpin_fa
-// handoff token that sets a host-only session cookie on the target app origin.
+// handoff token bound to an app-host pre-auth state cookie.
 func ForwardAuthHandler(
 	cfg *config.Config,
 	store ForwardAuthStore,
 	accessSvc *access.Service,
 	loginSvc *login.Service,
+) http.HandlerFunc {
+	return forwardAuthHandler(cfg, store, accessSvc, loginSvc, nil, nil)
+}
+
+func forwardAuthHandler(
+	cfg *config.Config,
+	store ForwardAuthStore,
+	accessSvc *access.Service,
+	loginSvc *login.Service,
+	initIPRL *simpleRateLimiter,
+	initAppRL *simpleRateLimiter,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		// Always strip spoofed client X-LockPin-* and Remote-* headers before processing.
@@ -67,7 +80,8 @@ func ForwardAuthHandler(
 		clientIP := ClientIP(r, cfg)
 
 		// Handle single-use cross-host handoff token (__lockpin_fa) on the app host.
-		// Strictly accepts only TxKindForwardAuthHandoff (created after full auth + MFA).
+		// Strictly accepts only TxKindForwardAuthHandoff (created after full auth + MFA)
+		// and requires the matching app-host pre-auth state cookie to prevent login CSRF.
 		if handoffTok := extractForwardAuthHandoff(r, cfg); handoffTok != "" {
 			tx, err := store.GetPendingTxByRefHash(ctx, crypto.HashTokenSHA256(handoffTok), now)
 			if err != nil || tx.ApplicationID != app.ID || tx.AuthenticatedPrincipalID == "" {
@@ -77,6 +91,20 @@ func ForwardAuthHandler(
 			var payload login.TxPayload
 			if err := json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload); err != nil || payload.Kind != login.TxKindForwardAuthHandoff {
 				http.Error(w, "invalid handoff payload", http.StatusUnauthorized)
+				return
+			}
+			if payload.ForwardAuthStateSHA256 == "" {
+				http.Error(w, "missing handoff state binding", http.StatusUnauthorized)
+				return
+			}
+			rawState := ReadCookie(r, ForwardAuthStateCookieName(cfg.IsHTTPS(), app.Slug))
+			if rawState == "" {
+				http.Error(w, "missing pre-auth state cookie", http.StatusUnauthorized)
+				return
+			}
+			presentedStateHash := base64.RawURLEncoding.EncodeToString(crypto.HashTokenSHA256(rawState))
+			if subtle.ConstantTimeCompare([]byte(presentedStateHash), []byte(payload.ForwardAuthStateSHA256)) != 1 {
+				http.Error(w, "handoff state mismatch", http.StatusUnauthorized)
 				return
 			}
 			if err := store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
@@ -93,6 +121,7 @@ func ForwardAuthHandler(
 				http.Error(w, "unable to establish session", http.StatusInternalServerError)
 				return
 			}
+			ClearForwardAuthStateCookie(w, app.Slug, cfg.IsHTTPS())
 			SetNamedSessionCookie(w, ForwardAuthCookieName(cfg.IsHTTPS(), app.Slug), cfg.IsHTTPS(), rawSess, int(cfg.Security.SessionMaxLifetime.Std().Seconds()))
 			cleanURL := stripHandoffQuery(payload.ForwardURL)
 			http.Redirect(w, r, cleanURL, http.StatusFound)
@@ -122,17 +151,36 @@ func ForwardAuthHandler(
 			}
 			accept := strings.ToLower(r.Header.Get("Accept"))
 			if strings.Contains(accept, "text/html") && (method == http.MethodGet || method == http.MethodHead) {
+				if initIPRL != nil {
+					if allowed, retryAfter, _ := initIPRL.allow(clientIP, now); !allowed {
+						writeRateLimited(w, retryAfter, "rate limit exceeded; try again shortly")
+						return
+					}
+				}
+				if initAppRL != nil {
+					if allowed, retryAfter, _ := initAppRL.allow("app:"+app.Slug, now); !allowed {
+						writeRateLimited(w, retryAfter, "rate limit exceeded; try again shortly")
+						return
+					}
+				}
+				rawState, stateHash, err := crypto.GenerateToken(32)
+				if err != nil {
+					http.Error(w, "unable to start login transaction", http.StatusInternalServerError)
+					return
+				}
 				forwardURL := safeForwardReturnURL(app.LaunchURL, r, cfg)
 				rawTx, tx, err := loginSvc.StartTransaction(ctx, app.ID, login.TxPayload{
-					Kind:           login.TxKindForwardAuth,
-					ForwardURL:     forwardURL,
-					AppDisplayName: app.DisplayName,
-					AppIconURL:     app.Icon,
+					Kind:                   login.TxKindForwardAuth,
+					ForwardURL:             forwardURL,
+					ForwardAuthStateSHA256: base64.RawURLEncoding.EncodeToString(stateHash),
+					AppDisplayName:         app.DisplayName,
+					AppIconURL:             app.Icon,
 				}, now)
 				if err != nil {
 					http.Error(w, "unable to start login transaction", http.StatusInternalServerError)
 					return
 				}
+				SetForwardAuthStateCookie(w, app.Slug, cfg.IsHTTPS(), rawState)
 				SetTxCookie(w, cfg.IsHTTPS(), rawTx)
 				http.Redirect(w, r, cfg.Issuer+"/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
 				return

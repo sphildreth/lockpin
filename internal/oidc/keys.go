@@ -160,6 +160,17 @@ func (m *KeyManager) Reload(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// InvalidateKeys clears all cached signing and verification keys so token
+// signing and verification fail closed until the next successful Reload.
+func (m *KeyManager) InvalidateKeys() {
+	m.mu.Lock()
+	m.active = make(map[string]*loadedKey)
+	m.verify = make(map[string]*loadedKey)
+	m.pubSet = nil
+	m.lastReload = time.Time{}
+	m.mu.Unlock()
+}
+
 // VerifyStartup reloads keys and verifies an active EdDSA key exists (and an
 // active RS256 key when legacy RS256 is explicitly enabled).
 func (m *KeyManager) VerifyStartup(ctx context.Context) error {

@@ -9,6 +9,54 @@ date or duration estimates.
 
 ## [Unreleased]
 
+### Security
+
+- **PostgreSQL refresh replay race (`HIGH-01`)**: `RotateRefreshToken` now
+  re-checks `oidc_refresh_token_history` and `previous_token_sha256` when the
+  locked `current_token_sha256` query returns no rows under `READ COMMITTED`,
+  ensuring concurrent replay always detects reuse, emits
+  `oidc.refresh_reuse_detected`, and revokes the grant family.
+- **Credential-change & bulk-revoke grant revocation (`HIGH-02`)**: Added
+  transactional `ChangePasswordAndRevokeAccess` and `RevokeAllPrincipalAccess`
+  storage operations so password changes and admin bulk session revocations
+  atomically revoke all active `oidc_grants` alongside browser sessions.
+- **Auth initiation rate limiting & expired artifact janitor (`HIGH-03`)**:
+  Added per-IP and per-client/app rate limiting on `GET /oidc/authorize` and
+  unauthenticated HTML initiation on `GET /auth/forward`, plus a periodic
+  bounded-batch `PurgeExpiredAuthArtifacts` janitor (`Server.StartJanitor`) for
+  expired/consumed `pending_auth_transactions` and `oidc_auth_codes`.
+- **Cross-host Forward Auth handoff state binding (`MEDIUM-01`)**: Bound
+  `__lockpin_fa` handoff redemption to a short-lived app-host pre-auth state
+  cookie (`__Host-lockpin_fa_state_<slug>`) verified in constant time before
+  consuming the handoff or minting an app session.
+- **Conditional WebAuthn `signCount` updates (`MEDIUM-02`)**: Replaced
+  unconditional `UpdateWebAuthnSignCount` writes with conditional monotonicity
+  and zero-counter checks returning `ErrAuthenticatorCloned` on lost races or
+  regressions.
+- **Fail-closed evacuation key reload (`MEDIUM-03`)**: Added
+  `InvalidateKeys()` on key managers and dirty-state tracking on
+  `LockdownManager` so failed signing-key reloads clear cached verifier keys,
+  block lift until reload succeeds, retry on subsequent `Refresh` polls, and
+  degrade `jwks_rotation` posture until healthy.
+- **Transactional session rotation & error propagation (`MEDIUM-04`)**: Added
+  atomic `RotateSession` storage transactions and propagated revocation errors
+  in logout, account self-revocation, password change, and TOTP confirmation
+  handlers.
+- **HTTPS-only non-loopback redirect URIs (`LOW-01`)**: Restricted
+  `ValidateRedirectURI` to reject non-loopback `http://` URIs, userinfo, and
+  backslashes, and degraded `exact_redirect_uri` (and RFC 9700 alignment) if
+  any enabled OIDC client uses an insecure callback URI.
+- **Truthful PKCE & passkey step-up wording (`LOW-02`)**: Updated Tier 1 PKCE
+  copy to "OAuth 2.0 + S256 PKCE (Required by Default)" and step-up login text
+  to "fresh passkey verification" (matching `swk`/`hwk` policy acceptance).
+- **Public authentication error redaction (`LOW-03`)**: Added neutral domain
+  error mapping on public `/api/v1/auth/*` endpoints and password updates so
+  raw storage/driver/WebAuthn error details stay in server logs only.
+- **Unix control socket hardening (`LOW-04`)**: Added a bounded connection
+  semaphore, `64 KiB` JSON decode limit, unknown/trailing-data rejection,
+  `CloseWrite()` in the CLI client, and field length limits on
+  `lockpin.ctl.sock`.
+
 ## [1.2.0] - 2026-12-30
 
 ### Added

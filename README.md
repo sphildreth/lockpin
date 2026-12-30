@@ -46,10 +46,22 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
 - 100% OSI-approved FOSS dependency graph verified by [`scripts/generate-notices.sh`](scripts/generate-notices.sh) and served directly from `GET /notices` and `lockpin notices` (with exact dependency versions and commit hashes redacted to prevent CVE fingerprinting).
 
 <p align="center">
-  <img src="docs/assets/readme/login.png" alt="LockPin sign-in screen showing the cobalt brand theme and password authentication form" width="48%" />
-  <img src="docs/assets/readme/enroll.png" alt="LockPin single-use invitation enrollment screen" width="48%" />
+  <img src="docs/assets/readme/demo.gif" alt="Animated walkthrough of LockPin cycling through the Sign In screen, Application Portal, Admin Overview with Emergency Lockdown controls, and Security &amp; Trust posture view" width="92%" />
 </p>
-<p align="center"><sub>Authentic screenshots captured locally from the embedded SPA (<code>/login</code> and <code>/enroll</code>).</sub></p>
+<p align="center"><sub>Walkthrough captured from the live embedded SPA (<code>/login</code> &rarr; <code>/account</code> &rarr; <code>/admin</code> &rarr; <code>/about</code>) using synthetic demo data.</sub></p>
+
+<p align="center">
+  <img src="docs/assets/readme/login.png" alt="LockPin sign-in screen showing password authentication, passkey button, and Tier 1 Security &amp; Standards footer" width="48%" />
+  <img src="docs/assets/readme/enroll.png" alt="LockPin single-use invitation enrollment screen with Tier 1 Security &amp; Standards footer" width="48%" />
+</p>
+<p align="center">
+  <img src="docs/assets/readme/account.png" alt="LockPin user account portal showing session summary cards and assigned OIDC and Forward Auth applications" width="48%" />
+  <img src="docs/assets/readme/admin.png" alt="LockPin admin overview console showing Emergency Lockdown (Deadbolt Mode) controls, system KPIs, and status notices" width="48%" />
+</p>
+<p align="center">
+  <img src="docs/assets/readme/about.png" alt="LockPin Tier 2 Security &amp; Trust page showing active session posture and live runtime security attestations" width="92%" />
+</p>
+<p align="center"><sub>Static captures from the current embedded SPA: <code>/login</code>, <code>/enroll</code>, <code>/account</code>, <code>/admin</code>, and <code>/about</code>.</sub></p>
 
 ## Features
 

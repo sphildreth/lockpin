@@ -48,6 +48,42 @@ func ForwardAuthCookieName(isHTTPS bool, appSlug string) string {
 	return "lockpin_fa_" + slug
 }
 
+// ForwardAuthStateCookieName returns the app-host pre-auth state cookie name
+// used to bind cross-host Forward Auth handoffs to the initiating browser.
+func ForwardAuthStateCookieName(isHTTPS bool, appSlug string) string {
+	slug := strings.ToLower(strings.TrimSpace(appSlug))
+	if isHTTPS {
+		return "__Host-lockpin_fa_state_" + slug
+	}
+	return "lockpin_fa_state_" + slug
+}
+
+// SetForwardAuthStateCookie sets a short-lived HttpOnly pre-auth state cookie on the app host.
+func SetForwardAuthStateCookie(w http.ResponseWriter, appSlug string, isHTTPS bool, rawState string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     ForwardAuthStateCookieName(isHTTPS, appSlug),
+		Value:    rawState,
+		Path:     "/",
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ClearForwardAuthStateCookie expires the app-host pre-auth state cookie.
+func ClearForwardAuthStateCookie(w http.ResponseWriter, appSlug string, isHTTPS bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     ForwardAuthStateCookieName(isHTTPS, appSlug),
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 // SetNamedSessionCookie writes a Secure (on HTTPS), HttpOnly, SameSite=Lax cookie with name.
 func SetNamedSessionCookie(w http.ResponseWriter, name string, isHTTPS bool, rawToken string, maxAgeSeconds int) {
 	http.SetCookie(w, &http.Cookie{

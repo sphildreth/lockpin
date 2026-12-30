@@ -204,3 +204,38 @@ func TestRedirectURIValidationAndAppCreation_T04_T12(t *testing.T) {
 		}
 	}
 }
+
+func TestValidateRedirectURIAdversarialCorpus(t *testing.T) {
+	valid := []string{
+		"https://rp.example.com/callback",
+		"https://rp.example.com:8443/cb?x=1",
+		"http://localhost/cb",
+		"http://localhost:3000/callback",
+		"http://127.0.0.1:8080/cb",
+		"http://[::1]:8080/cb",
+	}
+	for _, u := range valid {
+		if err := ValidateRedirectURI(u); err != nil {
+			t.Errorf("expected valid redirect URI %q, got %v", u, err)
+		}
+	}
+
+	invalid := []string{
+		"http://rp.example.com/callback",
+		"http://10.0.0.5/callback",
+		"http://192.168.1.10:8080/cb",
+		"https://*.example.com/cb",
+		"https://rp.example.com/cb#frag",
+		"https://user:pass@rp.example.com/cb",
+		`https://rp.example.com\evil`,
+		"javascript:alert(1)",
+		"ftp://rp.example.com/cb",
+		"/relative/cb",
+		"",
+	}
+	for _, u := range invalid {
+		if err := ValidateRedirectURI(u); !errors.Is(err, ErrInvalidRedirectURI) {
+			t.Errorf("expected ErrInvalidRedirectURI for %q, got %v", u, err)
+		}
+	}
+}

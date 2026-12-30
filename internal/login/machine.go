@@ -51,24 +51,25 @@ var (
 // TxPayload stores validated server-side request metadata inside pending_auth_transactions.
 // Never accept arbitrary redirect URLs from the browser client.
 type TxPayload struct {
-	Kind                string     `json:"kind"`
-	ClientID            string     `json:"client_id,omitempty"`
-	RedirectURI         string     `json:"redirect_uri,omitempty"`
-	State               string     `json:"state,omitempty"`
-	Nonce               string     `json:"nonce,omitempty"`
-	Scopes              []string   `json:"scopes,omitempty"`
-	CodeChallenge       string     `json:"code_challenge,omitempty"`
-	CodeChallengeMethod string     `json:"code_challenge_method,omitempty"`
-	Prompt              string     `json:"prompt,omitempty"`
-	ForwardURL          string     `json:"forward_url,omitempty"`
-	AppDisplayName      string     `json:"app_display_name,omitempty"`
-	AppIconURL          string     `json:"app_icon_url,omitempty"`
-	PasswordAuthAt      *time.Time `json:"password_auth_at,omitempty"`
-	MFAAuthAt           *time.Time `json:"mfa_auth_at,omitempty"`
-	WebAuthnAuthAt      *time.Time `json:"webauthn_auth_at,omitempty"`
-	CreatedAt           *time.Time `json:"created_at,omitempty"`
-	MaxAge              *int       `json:"max_age,omitempty"`
-	PendingTOTPSecret   string     `json:"pending_totp_secret,omitempty"`
+	Kind                   string     `json:"kind"`
+	ClientID               string     `json:"client_id,omitempty"`
+	RedirectURI            string     `json:"redirect_uri,omitempty"`
+	State                  string     `json:"state,omitempty"`
+	Nonce                  string     `json:"nonce,omitempty"`
+	Scopes                 []string   `json:"scopes,omitempty"`
+	CodeChallenge          string     `json:"code_challenge,omitempty"`
+	CodeChallengeMethod    string     `json:"code_challenge_method,omitempty"`
+	Prompt                 string     `json:"prompt,omitempty"`
+	ForwardURL             string     `json:"forward_url,omitempty"`
+	ForwardAuthStateSHA256 string     `json:"forward_auth_state_sha256,omitempty"`
+	AppDisplayName         string     `json:"app_display_name,omitempty"`
+	AppIconURL             string     `json:"app_icon_url,omitempty"`
+	PasswordAuthAt         *time.Time `json:"password_auth_at,omitempty"`
+	MFAAuthAt              *time.Time `json:"mfa_auth_at,omitempty"`
+	WebAuthnAuthAt         *time.Time `json:"webauthn_auth_at,omitempty"`
+	CreatedAt              *time.Time `json:"created_at,omitempty"`
+	MaxAge                 *int       `json:"max_age,omitempty"`
+	PendingTOTPSecret      string     `json:"pending_totp_secret,omitempty"`
 }
 
 // TxState is the safe, non-sensitive state returned to the /login SPA.
@@ -327,13 +328,14 @@ func (s *Service) buildCompletionRedirect(ctx context.Context, tx storage.Pendin
 		return "", err
 	}
 	handoffPayload := TxPayload{
-		Kind:           TxKindForwardAuthHandoff,
-		ForwardURL:     payload.ForwardURL,
-		AppDisplayName: payload.AppDisplayName,
-		AppIconURL:     payload.AppIconURL,
-		PasswordAuthAt: lastPwd,
-		MFAAuthAt:      lastMFA,
-		WebAuthnAuthAt: lastWebAuthn,
+		Kind:                   TxKindForwardAuthHandoff,
+		ForwardURL:             payload.ForwardURL,
+		ForwardAuthStateSHA256: payload.ForwardAuthStateSHA256,
+		AppDisplayName:         payload.AppDisplayName,
+		AppIconURL:             payload.AppIconURL,
+		PasswordAuthAt:         lastPwd,
+		MFAAuthAt:              lastMFA,
+		WebAuthnAuthAt:         lastWebAuthn,
 	}
 	rawParams, _ := json.Marshal(handoffPayload)
 	handoffTx := storage.PendingAuthTransaction{
@@ -845,30 +847,67 @@ func (s *Service) CreateSession(ctx context.Context, principalID, authSource str
 	return raw, sess, nil
 }
 
-// RotateSession mints a new session ID and bearer token carrying forward the
-// session's identity and assurance state, and revokes the previous session.
-func (s *Service) RotateSession(ctx context.Context, old storage.BrowserSession, clientIP, userAgent string, now time.Time) (string, storage.BrowserSession, error) {
+func (s *Service) newRotatedSession(old storage.BrowserSession, clientIP, userAgent string, now time.Time) (string, storage.BrowserSession, error) {
 	now = now.UTC().Truncate(time.Microsecond)
-	raw, newSess, err := s.CreateSession(
-		ctx,
-		old.SubjectPrincipalID,
-		old.AuthSource,
-		append([]string(nil), old.AMR...),
-		old.LastPasswordAt,
-		old.LastMFAAt,
-		old.LastWebAuthnAt,
-		clientIP,
-		userAgent,
-		now,
-	)
+	raw, hash, err := crypto.GenerateToken(32)
 	if err != nil {
 		return "", storage.BrowserSession{}, err
 	}
+	actorID := old.SubjectPrincipalID
 	if old.ActorPrincipalID != "" && old.ActorPrincipalID != old.SubjectPrincipalID {
-		newSess.ActorPrincipalID = old.ActorPrincipalID
+		actorID = old.ActorPrincipalID
 	}
-	if old.ID != "" {
-		_ = s.store.RevokeSession(ctx, old.ID, now)
+	newSess := storage.BrowserSession{
+		ID:                 crypto.NewUUIDv7(),
+		TokenSHA256:        hash,
+		SubjectPrincipalID: old.SubjectPrincipalID,
+		ActorPrincipalID:   actorID,
+		AuthSource:         old.AuthSource,
+		AMR:                append([]string(nil), old.AMR...),
+		LastPasswordAt:     old.LastPasswordAt,
+		LastMFAAt:          old.LastMFAAt,
+		LastWebAuthnAt:     old.LastWebAuthnAt,
+		LastSeenAt:         now,
+		ExpiresAt:          now.Add(s.cfg.Security.SessionMaxLifetime.Std()),
+		IPAddr:             clientIP,
+		UserAgent:          userAgent,
+	}
+	return raw, newSess, nil
+}
+
+// RotateSession mints a new session ID and bearer token carrying forward the
+// session's identity and assurance state, and atomically revokes the previous session.
+func (s *Service) RotateSession(ctx context.Context, old storage.BrowserSession, clientIP, userAgent string, now time.Time) (string, storage.BrowserSession, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	raw, newSess, err := s.newRotatedSession(old, clientIP, userAgent, now)
+	if err != nil {
+		return "", storage.BrowserSession{}, err
+	}
+	if err := s.store.RotateSession(ctx, old.ID, newSess, now); err != nil {
+		return "", storage.BrowserSession{}, err
+	}
+	return raw, newSess, nil
+}
+
+// ChangePassword atomically updates the principal's password credential (hash
+// must already be computed via Argon2id outside any transaction), rotates the
+// caller's browser session, revokes all other browser sessions, and revokes all
+// active OIDC refresh grants.
+func (s *Service) ChangePassword(ctx context.Context, old storage.BrowserSession, argon2Hash, actorID, clientIP, userAgent string, now time.Time) (string, storage.BrowserSession, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	raw, newSess, err := s.newRotatedSession(old, clientIP, userAgent, now)
+	if err != nil {
+		return "", storage.BrowserSession{}, err
+	}
+	if err := s.store.ChangePasswordAndRevokeAccess(ctx, storage.ChangePasswordParams{
+		PrincipalID: old.SubjectPrincipalID,
+		Argon2Hash:  argon2Hash,
+		NewSession:  newSess,
+		Now:         now,
+		ActorID:     actorID,
+		ClientIP:    clientIP,
+	}); err != nil {
+		return "", storage.BrowserSession{}, err
 	}
 	return raw, newSess, nil
 }

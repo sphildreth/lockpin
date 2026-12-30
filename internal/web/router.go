@@ -58,6 +58,7 @@ type OIDCAdapter interface {
 	RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error)
 	ActiveSigningAlgorithms() []string
 	ReloadSigningKeys(ctx context.Context) error
+	InvalidateKeys()
 }
 
 // ServerDeps holds explicit dependencies injected from cmd/lockpin.
@@ -118,6 +119,35 @@ func NewServer(deps ServerDeps) *Server {
 // Lockdown returns the server's LockdownManager for boot failsafe, polling, and local IPC.
 func (s *Server) Lockdown() *LockdownManager { return s.lockdown }
 
+// StartJanitor periodically purges expired/consumed pending auth transactions and
+// authorization codes in bounded batches until ctx is canceled.
+func (s *Server) StartJanitor(ctx context.Context, interval time.Duration) {
+	if interval <= 0 {
+		interval = time.Minute
+	}
+	go func() {
+		ticker := time.NewTicker(interval)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-ticker.C:
+				jctx, cancel := context.WithTimeout(ctx, 10*time.Second)
+				res, err := s.store.PurgeExpiredAuthArtifacts(jctx, time.Now().UTC(), 500)
+				cancel()
+				if err != nil && ctx.Err() == nil {
+					s.logger.Warn("auth artifact janitor failed", "error", err)
+				} else if res.PendingTxDeleted > 0 || res.AuthCodesDeleted > 0 {
+					s.logger.Debug("auth artifact janitor purged expired rows",
+						"pending_tx_deleted", res.PendingTxDeleted,
+						"auth_codes_deleted", res.AuthCodesDeleted)
+				}
+			}
+		}
+	}()
+}
+
 // Handler builds the full chi HTTP handler enforcing route boundaries per SPEC.md Section 7.1.
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
@@ -128,6 +158,9 @@ func (s *Server) Handler() http.Handler {
 	generalRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 	credRL := newRateLimiter(rlCfg.CredentialRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 	tokenClientRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
+	authorizeClientRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
+	forwardInitIPRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
+	forwardInitAppRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 
 	// Health & readiness probes
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -154,7 +187,7 @@ func (s *Server) Handler() http.Handler {
 		r.Get("/.well-known/jwks.json", s.oidc.HandleJWKS)
 		r.Route("/oidc", func(or chi.Router) {
 			or.Get("/jwks", s.oidc.HandleJWKS)
-			or.Get("/authorize", s.oidc.HandleAuthorize)
+			or.With(generalRL.middleware(s, "oidc_authorize"), s.oidcAuthorizeClientRateLimit(authorizeClientRL)).Get("/authorize", s.oidc.HandleAuthorize)
 			or.Get("/authorize/resume", s.oidc.HandleAuthorizeResume)
 			or.With(generalRL.middleware(s, "oidc_token"), s.oidcTokenClientRateLimit(tokenClientRL)).Post("/token", s.oidc.HandleToken)
 			or.Get("/userinfo", s.oidc.HandleUserInfo)
@@ -175,7 +208,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	// Reverse-proxy Forward Auth endpoint (T18)
-	r.Get("/auth/forward", ForwardAuthHandler(s.cfg, s.store, s.access, s.login))
+	r.Get("/auth/forward", forwardAuthHandler(s.cfg, s.store, s.access, s.login, forwardInitIPRL, forwardInitAppRL))
 
 	// Two-tier About & Security Posture APIs (Zero-Reconnaissance DTOs)
 	r.Route("/api/about", func(ab chi.Router) {
@@ -375,6 +408,46 @@ func contentTypeFor(name string) string {
 		return "application/json"
 	default:
 		return "application/octet-stream"
+	}
+}
+
+func (s *Server) oidcAuthorizeClientRateLimit(rl *simpleRateLimiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+			if clientID != "" {
+				now := time.Now().UTC()
+				key := "auth_client:" + clientID
+				allowed, retryAfter, firstBlock := rl.allow(key, now)
+				if !allowed {
+					if firstBlock {
+						_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
+							ID:           crypto.NewUUIDv7(),
+							OccurredAt:   now,
+							EventType:    "auth.rate_limited",
+							IPAddr:       ClientIP(r, s.cfg),
+							Outcome:      storage.AuditOutcomeDenied,
+							ReasonCode:   "client_rate_limit",
+							MetadataJSON: mustMarshal(map[string]string{"bucket": "oidc_authorize_client", "client_id": clientID}),
+						})
+						s.alerts.Notify(r.Context(), events.AlertPayload{
+							Severity:   "warning",
+							EventType:  "auth.rate_limited",
+							ReasonCode: "client_rate_limit",
+							Target:     clientID,
+							IPAddr:     ClientIP(r, s.cfg),
+							Detail:     "Per-client rate limit exceeded on /oidc/authorize",
+							OccurredAt: now,
+						})
+					}
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Pragma", "no-cache")
+					writeRateLimited(w, retryAfter, "rate limit exceeded; try again shortly")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 

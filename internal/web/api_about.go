@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/sphildreth/lockpin/internal/access"
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
@@ -86,7 +87,7 @@ func (s *Server) handleAboutPublic(w http.ResponseWriter, _ *http.Request) {
 		CanonicalOrigin: s.cfg.IssuerOrigin(), // strictly from static server config
 		Capabilities: []string{
 			"OpenID Connect Core",
-			"OAuth 2.0 + Mandatory PKCE (S256)",
+			"OAuth 2.0 + S256 PKCE (Required by Default)",
 			"Phishing-Resistant WebAuthn / Passkeys",
 			"Strict Session Isolation",
 		},
@@ -261,16 +262,12 @@ func (s *Server) buildAttestationGroups(ctx context.Context) []postureGroupDTO {
 
 	// Group 2: OAuth 2.0 / OIDC Protocol Guards
 	pkceCheck := s.evaluatePKCEPosture(ctx)
+	redirectCheck := s.evaluateRedirectURIPosture(ctx)
 	oidcGroup := postureGroupDTO{
 		ID:    "oidc_guards",
 		Title: "OAuth 2.0 / OIDC Protocol Guards",
 		Checks: []postureCheckDTO{
-			{
-				ID:     "exact_redirect_uri",
-				Label:  "Exact Redirect URI Matching",
-				Status: postureEnforced,
-				Detail: "Exact byte-matching enforced with wildcards rejected",
-			},
+			redirectCheck,
 			pkceCheck,
 			{
 				ID:     "single_use_auth_codes",
@@ -300,17 +297,23 @@ func (s *Server) buildAttestationGroups(ctx context.Context) []postureGroupDTO {
 		issCheck.Detail = "Degraded: static issuer not configured"
 	}
 
+	jwksCheck := postureCheckDTO{
+		ID:     "jwks_rotation",
+		Label:  "JWKS Multi-Key Rotation",
+		Status: postureEnforced,
+		Detail: "Active and verify-only key overlap supported for seamless rotation",
+	}
+	if s.lockdown != nil && s.lockdown.KeyringDirty() {
+		jwksCheck.Status = postureDegraded
+		jwksCheck.Detail = "Degraded: signing keyring reload failed and verifier keys are invalidated until reload succeeds"
+	}
+
 	cryptoGroup := postureGroupDTO{
 		ID:    "token_crypto",
 		Title: "Token Cryptography",
 		Checks: []postureCheckDTO{
 			signingAlgCheck,
-			{
-				ID:     "jwks_rotation",
-				Label:  "JWKS Multi-Key Rotation",
-				Status: postureEnforced,
-				Detail: "Active and verify-only key overlap supported for seamless rotation",
-			},
+			jwksCheck,
 			issCheck,
 			{
 				ID:     "immutable_uuid_sub",
@@ -396,6 +399,64 @@ func (s *Server) buildAttestationGroups(ctx context.Context) []postureGroupDTO {
 	}
 
 	return []postureGroupDTO{transportGroup, oidcGroup, cryptoGroup, credProxyGroup}
+}
+
+func (s *Server) evaluateRedirectURIPosture(ctx context.Context) postureCheckDTO {
+	apps, err := s.store.ListApplications(ctx)
+	if err != nil {
+		return postureCheckDTO{
+			ID:     "exact_redirect_uri",
+			Label:  "Exact Redirect URI Matching",
+			Status: postureDegraded,
+			Detail: "Degraded: unable to evaluate registered callback URIs",
+		}
+	}
+	clients, err := s.store.ListOIDCClients(ctx)
+	if err != nil {
+		return postureCheckDTO{
+			ID:     "exact_redirect_uri",
+			Label:  "Exact Redirect URI Matching",
+			Status: postureDegraded,
+			Detail: "Degraded: unable to evaluate registered callback URIs",
+		}
+	}
+	enabledOIDC := make(map[string]struct{}, len(apps))
+	for _, app := range apps {
+		if app.Enabled && app.Mode == storage.AppModeOIDC {
+			enabledOIDC[app.ID] = struct{}{}
+		}
+	}
+	for _, cl := range clients {
+		if _, ok := enabledOIDC[cl.ApplicationID]; !ok {
+			continue
+		}
+		for _, uri := range cl.RedirectURIs {
+			if !access.IsSecureRedirectURI(uri) {
+				return postureCheckDTO{
+					ID:     "exact_redirect_uri",
+					Label:  "Exact Redirect URI Matching",
+					Status: postureDegraded,
+					Detail: "Degraded: one or more enabled clients use non-loopback HTTP or insecure redirect URIs",
+				}
+			}
+		}
+		for _, uri := range cl.PostLogoutRedirectURIs {
+			if !access.IsSecureRedirectURI(uri) {
+				return postureCheckDTO{
+					ID:     "exact_redirect_uri",
+					Label:  "Exact Redirect URI Matching",
+					Status: postureDegraded,
+					Detail: "Degraded: one or more enabled clients use non-loopback HTTP or insecure post-logout redirect URIs",
+				}
+			}
+		}
+	}
+	return postureCheckDTO{
+		ID:     "exact_redirect_uri",
+		Label:  "Exact Redirect URI Matching",
+		Status: postureEnforced,
+		Detail: "Exact byte-matching enforced with wildcards rejected and HTTPS required for non-loopback callbacks",
+	}
 }
 
 func (s *Server) evaluatePKCEPosture(ctx context.Context) postureCheckDTO {

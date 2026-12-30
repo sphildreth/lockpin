@@ -264,7 +264,7 @@ export function LoginPage() {
             {tx?.step === 'step_up_passkey' && (
               <Stack gap="sm">
                 <Text size="sm" c="dimmed">
-                  This application requires a fresh hardware-backed passkey verification.
+                  This application requires a fresh passkey verification.
                 </Text>
                 <Button
                   leftSection={<IconShieldLock size={16} />}

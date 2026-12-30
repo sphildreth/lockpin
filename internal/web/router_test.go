@@ -1830,6 +1830,9 @@ func (a testOIDCAdapter) ActiveSigningAlgorithms() []string {
 func (a testOIDCAdapter) ReloadSigningKeys(ctx context.Context) error {
 	return a.keys.Reload(ctx, time.Now().UTC())
 }
+func (a testOIDCAdapter) InvalidateKeys() {
+	a.keys.InvalidateKeys()
+}
 
 func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 	ctx := context.Background()

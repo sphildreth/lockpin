@@ -444,6 +444,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("apply lockdown boot failsafe: %w", err)
 	}
 	webSrv.Lockdown().StartPoller(ctx, time.Second)
+	webSrv.StartJanitor(ctx, time.Minute)
 
 	cleanupCTL, err := startLockdownControlSocket(ctx, cfg.EffectiveControlSocket(), store, webSrv.Lockdown(), cfg.Security.EnableLegacyRS256)
 	if err != nil {

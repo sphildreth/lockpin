@@ -212,7 +212,7 @@ func TestAboutPublicTier1(t *testing.T) {
 	}
 	for _, wantCap := range []string{
 		"OpenID Connect Core",
-		"OAuth 2.0 + Mandatory PKCE (S256)",
+		"OAuth 2.0 + S256 PKCE (Required by Default)",
 		"Phishing-Resistant WebAuthn / Passkeys",
 		"Strict Session Isolation",
 	} {

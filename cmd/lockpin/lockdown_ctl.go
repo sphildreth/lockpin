@@ -3,10 +3,12 @@
 package main
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"net"
 	"os"
 	"path/filepath"
@@ -14,6 +16,15 @@ import (
 
 	"github.com/sphildreth/lockpin/internal/storage"
 	"github.com/sphildreth/lockpin/internal/web"
+)
+
+const (
+	maxLockdownCTLBodyBytes = 64 << 10
+	maxLockdownCTLConns     = 16
+	maxLockdownCTLOpLen     = 32
+	maxLockdownCTLReasonLen = 512
+	maxLockdownCTLActorLen  = 128
+	maxLockdownCTLSourceLen = 128
 )
 
 type lockdownCTLRequest struct {
@@ -62,6 +73,7 @@ func startLockdownControlSocket(ctx context.Context, sockPath string, store stor
 		return nil, fmt.Errorf("chmod control socket %q: %w", sockPath, err)
 	}
 
+	sem := make(chan struct{}, maxLockdownCTLConns)
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
@@ -73,7 +85,17 @@ func startLockdownControlSocket(ctx context.Context, sockPath string, store stor
 				}
 				continue
 			}
-			go handleLockdownCTLConn(ctx, conn, store, lm, legacyRS256)
+			select {
+			case sem <- struct{}{}:
+				go func(c net.Conn) {
+					defer func() { <-sem }()
+					handleLockdownCTLConn(ctx, c, store, lm, legacyRS256)
+				}(conn)
+			default:
+				_ = conn.SetDeadline(time.Now().Add(time.Second))
+				_ = json.NewEncoder(conn).Encode(lockdownCTLResponse{OK: false, Error: "control socket busy"})
+				_ = conn.Close()
+			}
 		}
 	}()
 
@@ -90,8 +112,19 @@ func handleLockdownCTLConn(parent context.Context, conn net.Conn, store storage.
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 
 	var req lockdownCTLRequest
-	if err := json.NewDecoder(conn).Decode(&req); err != nil {
+	dec := json.NewDecoder(io.LimitReader(conn, maxLockdownCTLBodyBytes))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil {
 		_ = json.NewEncoder(conn).Encode(lockdownCTLResponse{OK: false, Error: "invalid control request"})
+		return
+	}
+	if buffered, err := io.ReadAll(dec.Buffered()); err == nil && len(bytes.TrimSpace(buffered)) > 0 {
+		_ = json.NewEncoder(conn).Encode(lockdownCTLResponse{OK: false, Error: "invalid control request: unexpected trailing data"})
+		return
+	}
+	if len(req.Op) > maxLockdownCTLOpLen || len(req.Reason) > maxLockdownCTLReasonLen ||
+		len(req.Actor) > maxLockdownCTLActorLen || len(req.Source) > maxLockdownCTLSourceLen {
+		_ = json.NewEncoder(conn).Encode(lockdownCTLResponse{OK: false, Error: "invalid control request: field length exceeded"})
 		return
 	}
 
@@ -142,6 +175,9 @@ func callLockdownControlSocket(sockPath string, req lockdownCTLRequest) (*lockdo
 	_ = conn.SetDeadline(time.Now().Add(20 * time.Second))
 	if err := json.NewEncoder(conn).Encode(req); err != nil {
 		return nil, false
+	}
+	if uc, ok := conn.(*net.UnixConn); ok {
+		_ = uc.CloseWrite()
 	}
 	var resp lockdownCTLResponse
 	if err := json.NewDecoder(conn).Decode(&resp); err != nil {

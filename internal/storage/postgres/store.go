@@ -463,6 +463,48 @@ func (s *Store) SetPasswordCredential(ctx context.Context, principalID, argon2Ha
 	return tx.Commit()
 }
 
+func (s *Store) ChangePasswordAndRevokeAccess(ctx context.Context, params storage.ChangePasswordParams) error {
+	now := params.Now.UTC().Truncate(time.Microsecond)
+	bs := params.NewSession
+	if bs.ID == "" {
+		bs.ID = crypto.NewUUIDv7()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_password (principal_id, argon2id_hash, updated_at) VALUES ($1,$2,$3) ON CONFLICT (principal_id) DO UPDATE SET argon2id_hash=EXCLUDED.argon2id_hash, updated_at=EXCLUDED.updated_at`,
+		params.PrincipalID, params.Argon2Hash, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO browser_sessions (id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, expires_at, ip_addr, user_agent, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)`,
+		bs.ID, bs.TokenSHA256, bs.SubjectPrincipalID, bs.ActorPrincipalID, bs.AuthSource, mustJSON(bs.AMR, "[]"), nullTime(bs.LastPasswordAt), nullTime(bs.LastMFAAt), nullTime(bs.LastWebAuthnAt), bs.LastSeenAt.UTC().Truncate(time.Microsecond), bs.ExpiresAt.UTC().Truncate(time.Microsecond), bs.IPAddr, bs.UserAgent); err != nil {
+		return err
+	}
+	sr, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE subject_principal_id=$2 AND id<>$3 AND revoked_at IS NULL`,
+		now, params.PrincipalID, bs.ID)
+	if err != nil {
+		return err
+	}
+	sessionsRevoked, _ := sr.RowsAffected()
+	gr, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='password_changed' WHERE subject_principal_id=$2 AND revoked_at IS NULL`,
+		now, params.PrincipalID)
+	if err != nil {
+		return err
+	}
+	grantsRevoked, _ := gr.RowsAffected()
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "credential.password_set",
+		ActorPrincipalID: params.ActorID, SubjectPrincipalID: params.PrincipalID, IPAddr: params.ClientIP,
+		Outcome:      storage.AuditOutcomeSuccess,
+		MetadataJSON: mustJSON(map[string]int64{"sessions_revoked": sessionsRevoked, "grants_revoked": grantsRevoked}, "{}"),
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
 func (s *Store) GetPasswordCredential(ctx context.Context, principalID string) (storage.PasswordCredential, error) {
 	var c storage.PasswordCredential
 	err := s.db.QueryRowContext(ctx, `SELECT principal_id, argon2id_hash, updated_at FROM credentials_password WHERE principal_id=$1`, principalID).Scan(&c.PrincipalID, &c.Argon2IDHash, &c.UpdatedAt)
@@ -523,9 +565,25 @@ func (s *Store) GetWebAuthnCredentialByCredID(ctx context.Context, credID []byte
 	return scanWebAuthn(s.db.QueryRowContext(ctx, `SELECT id, principal_id, name, credential_id, public_key_cbor, aaguid, sign_count, discoverable, backup_eligible, backup_state, transports, last_used_at, created_at FROM credentials_webauthn WHERE credential_id=$1`, credID))
 }
 
-func (s *Store) UpdateWebAuthnSignCount(ctx context.Context, id string, signCount int64, backupState bool, usedAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE credentials_webauthn SET sign_count=$1, backup_state=$2, last_used_at=$3 WHERE id=$4`, signCount, backupState, usedAt.UTC().Truncate(time.Microsecond), id)
-	return err
+func (s *Store) UpdateWebAuthnSignCount(ctx context.Context, id string, expectedOldCount, newCount int64, backupState bool, usedAt time.Time) (bool, error) {
+	ts := usedAt.UTC().Truncate(time.Microsecond)
+	var (
+		res sql.Result
+		err error
+	)
+	if expectedOldCount == 0 && newCount == 0 {
+		res, err = s.db.ExecContext(ctx, `UPDATE credentials_webauthn SET sign_count=0, backup_state=$1, last_used_at=$2 WHERE id=$3 AND sign_count=0`, backupState, ts, id)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE credentials_webauthn SET sign_count=$1, backup_state=$2, last_used_at=$3 WHERE id=$4 AND sign_count=$5 AND $1 > sign_count`, newCount, backupState, ts, id, expectedOldCount)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Store) DeleteWebAuthnCredential(ctx context.Context, principalID, credID, actorID, clientIP string) error {
@@ -1166,6 +1224,28 @@ func (s *Store) CreateSession(ctx context.Context, bs storage.BrowserSession) er
 	return err
 }
 
+func (s *Store) RotateSession(ctx context.Context, oldSessionID string, bs storage.BrowserSession, now time.Time) error {
+	now = now.UTC().Truncate(time.Microsecond)
+	if bs.ID == "" {
+		bs.ID = crypto.NewUUIDv7()
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `INSERT INTO browser_sessions (id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, expires_at, ip_addr, user_agent, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)`,
+		bs.ID, bs.TokenSHA256, bs.SubjectPrincipalID, bs.ActorPrincipalID, bs.AuthSource, mustJSON(bs.AMR, "[]"), nullTime(bs.LastPasswordAt), nullTime(bs.LastMFAAt), nullTime(bs.LastWebAuthnAt), bs.LastSeenAt.UTC().Truncate(time.Microsecond), bs.ExpiresAt.UTC().Truncate(time.Microsecond), bs.IPAddr, bs.UserAgent); err != nil {
+		return err
+	}
+	if oldSessionID != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE id=$2 AND revoked_at IS NULL`, now, oldSessionID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
 func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenSHA256 []byte, now time.Time) (storage.BrowserSession, error) {
 	var bs storage.BrowserSession
 	var amr, status string
@@ -1208,6 +1288,44 @@ func (s *Store) RevokeSession(ctx context.Context, id string, now time.Time) err
 func (s *Store) RevokeAllPrincipalSessions(ctx context.Context, principalID string, now time.Time) error {
 	_, err := s.db.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE subject_principal_id=$2 AND revoked_at IS NULL`, now.UTC().Truncate(time.Microsecond), principalID)
 	return err
+}
+
+func (s *Store) RevokeAllPrincipalAccess(ctx context.Context, principalID string, now time.Time, actorID, clientIP string) (int64, int64, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM principals WHERE id=$1`, principalID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, storage.ErrNotFound
+		}
+		return 0, 0, err
+	}
+	sr, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE subject_principal_id=$2 AND revoked_at IS NULL`, now, principalID)
+	if err != nil {
+		return 0, 0, err
+	}
+	sessionsRevoked, _ := sr.RowsAffected()
+	gr, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='admin_revoke_all' WHERE subject_principal_id=$2 AND revoked_at IS NULL`, now, principalID)
+	if err != nil {
+		return 0, 0, err
+	}
+	grantsRevoked, _ := gr.RowsAffected()
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "admin.sessions.revoke_all",
+		ActorPrincipalID: actorID, SubjectPrincipalID: principalID, IPAddr: clientIP,
+		Outcome:      storage.AuditOutcomeSuccess,
+		MetadataJSON: mustJSON(map[string]int64{"revoked_count": sessionsRevoked, "grants_revoked_count": grantsRevoked}, "{}"),
+	}); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return sessionsRevoked, grantsRevoked, nil
 }
 
 func (s *Store) ListPrincipalSessions(ctx context.Context, principalID string, now time.Time) ([]storage.BrowserSession, error) {
@@ -1460,6 +1578,42 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	}, nil
 }
 
+func handleRefreshReplayTx(ctx context.Context, tx *sql.Tx, params storage.RotateRefreshTokenParams, now time.Time) (bool, error) {
+	var replayFamily, replayApp, replaySub, replayActor string
+	err := tx.QueryRowContext(ctx, `SELECT family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_refresh_token_history WHERE token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+		&replayFamily, &replayApp, &replaySub, &replayActor)
+	if errors.Is(err, sql.ErrNoRows) {
+		var replayID string
+		err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+			&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if params.ExpectedApplicationID != "" && replayApp != params.ExpectedApplicationID {
+		return true, storage.ErrClientMismatch
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='token_replay' WHERE family_id=$2 AND revoked_at IS NULL`, now, replayFamily); err != nil {
+		return true, err
+	}
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.refresh_reuse_detected",
+		ActorPrincipalID: replayActor, SubjectPrincipalID: replaySub,
+		ApplicationID: replayApp, IPAddr: params.ClientIP,
+		Outcome: storage.AuditOutcomeDenied, ReasonCode: "token_replay",
+		MetadataJSON: mustJSON(map[string]string{"family_id": replayFamily}, "{}"),
+	}); err != nil {
+		return true, err
+	}
+	if err := tx.Commit(); err != nil {
+		return true, err
+	}
+	return true, storage.ErrRefreshReuseDetected
+}
+
 func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRefreshTokenParams) (storage.RotatedRefreshToken, error) {
 	now := params.Now.UTC().Truncate(time.Microsecond)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1469,35 +1623,7 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	defer func() { _ = tx.Rollback() }()
 
 	// First check if presented token matches any previously rotated token (replay/theft detection).
-	var replayFamily, replayApp, replaySub, replayActor string
-	err = tx.QueryRowContext(ctx, `SELECT family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_refresh_token_history WHERE token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
-		&replayFamily, &replayApp, &replaySub, &replayActor)
-	if errors.Is(err, sql.ErrNoRows) {
-		var replayID string
-		err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
-			&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
-	}
-	if err == nil {
-		if params.ExpectedApplicationID != "" && replayApp != params.ExpectedApplicationID {
-			return storage.RotatedRefreshToken{}, storage.ErrClientMismatch
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1 WHERE family_id=$2 AND revoked_at IS NULL`, now, replayFamily); err != nil {
-			return storage.RotatedRefreshToken{}, err
-		}
-		if err := insertAuditTx(ctx, tx, storage.AuditEvent{
-			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.refresh_reuse_detected",
-			ActorPrincipalID: replayActor, SubjectPrincipalID: replaySub,
-			ApplicationID: replayApp, IPAddr: params.ClientIP,
-			Outcome: storage.AuditOutcomeDenied, ReasonCode: "token_replay",
-			MetadataJSON: mustJSON(map[string]string{"family_id": replayFamily}, "{}"),
-		}); err != nil {
-			return storage.RotatedRefreshToken{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return storage.RotatedRefreshToken{}, err
-		}
-		return storage.RotatedRefreshToken{}, storage.ErrRefreshReuseDetected
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	if handled, err := handleRefreshReplayTx(ctx, tx, params, now); handled || err != nil {
 		return storage.RotatedRefreshToken{}, err
 	}
 
@@ -1507,6 +1633,11 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	err = tx.QueryRowContext(ctx, `SELECT g.id, g.family_id, g.application_id, g.subject_principal_id, g.actor_principal_id, g.auth_source, g.scopes, g.amr, g.auth_time, g.expires_at, g.revoked_at, p.status FROM oidc_grants g JOIN principals p ON p.id=g.subject_principal_id WHERE g.current_token_sha256=$1 FOR UPDATE OF g`, params.PresentedTokenSHA256).Scan(
 		&g.ID, &g.FamilyID, &g.ApplicationID, &g.SubjectPrincipalID, &g.ActorPrincipalID, &g.AuthSource, &scopesJSON, &amrJSON, &g.AuthTime, &g.ExpiresAt, &revoked, &principalStatus)
 	if errors.Is(err, sql.ErrNoRows) {
+		// Under READ COMMITTED, a concurrent rotation may have committed while this
+		// transaction waited on FOR UPDATE; re-check replay history before returning ErrNotFound.
+		if handled, rErr := handleRefreshReplayTx(ctx, tx, params, now); handled || rErr != nil {
+			return storage.RotatedRefreshToken{}, rErr
+		}
 		return storage.RotatedRefreshToken{}, storage.ErrNotFound
 	}
 	if err != nil {
@@ -2456,6 +2587,39 @@ func containsStr(slice []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Store) PurgeExpiredAuthArtifacts(ctx context.Context, now time.Time, batchLimit int) (storage.PurgeResult, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	if batchLimit <= 0 {
+		batchLimit = 500
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return storage.PurgeResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	pr, err := tx.ExecContext(ctx,
+		`DELETE FROM pending_auth_transactions WHERE id IN (SELECT id FROM pending_auth_transactions WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2)`,
+		now, batchLimit)
+	if err != nil {
+		return storage.PurgeResult{}, err
+	}
+	pendingDeleted, _ := pr.RowsAffected()
+	cr, err := tx.ExecContext(ctx,
+		`DELETE FROM oidc_auth_codes WHERE code_sha256 IN (SELECT code_sha256 FROM oidc_auth_codes WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2)`,
+		now, batchLimit)
+	if err != nil {
+		return storage.PurgeResult{}, err
+	}
+	codesDeleted, _ := cr.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return storage.PurgeResult{}, err
+	}
+	return storage.PurgeResult{
+		PendingTxDeleted: pendingDeleted,
+		AuthCodesDeleted: codesDeleted,
+	}, nil
 }
 
 func escapeLike(s string) string {

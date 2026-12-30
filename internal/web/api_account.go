@@ -335,7 +335,11 @@ func (s *Server) handleAccountRevokeSession(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusNotFound, "session not found")
 		return
 	}
-	_ = s.login.RevokeSession(r.Context(), id, time.Now().UTC())
+	if err := s.login.RevokeSession(r.Context(), id, time.Now().UTC()); err != nil {
+		s.logger.Error("failed to revoke account session", "session_id", id, "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke session")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -394,22 +398,24 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ip := ClientIP(r, s.cfg)
-	if err := s.passwords.Set(ctx, p.ID, req.NewPassword, p.ID, ip); err != nil {
-		writeAPIError(w, http.StatusBadRequest, err.Error())
+	newHash, err := s.passwords.Hash(req.NewPassword)
+	if err != nil {
+		s.writePublicAuthError(w, r, http.StatusBadRequest, "invalid new password", err)
 		return
 	}
-	if newRaw, newSess, err := s.login.RotateSession(ctx, currentSess, ip, r.UserAgent(), now); err == nil {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
-		s.revokeOtherSessions(r, p.ID, newSess.ID, now)
-	} else {
-		s.revokeOtherSessions(r, p.ID, currentSess.ID, now)
+	newRaw, _, err := s.login.ChangePassword(ctx, currentSess, newHash, p.ID, ip, r.UserAgent(), now)
+	if err != nil {
+		s.logger.Error("failed to change password and revoke access", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to update password")
+		return
 	}
+	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	s.alerts.Notify(ctx, events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "Account password changed; other sessions revoked.",
+		Detail:     "Account password changed; other sessions and OIDC refresh grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -859,13 +865,14 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 	if !sessionContainsAMR(sess.AMR, "otp") {
 		sess.AMR = append(sess.AMR, "otp")
 	}
-	if newRaw, newSess, err := s.login.RotateSession(r.Context(), sess, ip, r.UserAgent(), now); err == nil {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
-		s.revokeOtherSessions(r, p.ID, newSess.ID, now)
-	} else {
-		_ = s.store.UpdateSessionActivity(r.Context(), sess)
-		s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	newRaw, newSess, err := s.login.RotateSession(r.Context(), sess, ip, r.UserAgent(), now)
+	if err != nil {
+		s.logger.Error("failed to rotate session after TOTP confirmation", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to rotate session")
+		return
 	}
+	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
+	s.revokeOtherSessions(r, p.ID, newSess.ID, now)
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",

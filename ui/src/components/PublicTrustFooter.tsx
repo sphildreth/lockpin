@@ -24,7 +24,7 @@ const STATIC_DEFAULTS: PublicAboutInfo = {
   canonical_origin: '',
   capabilities: [
     'OpenID Connect Core',
-    'OAuth 2.0 + Mandatory PKCE (S256)',
+    'OAuth 2.0 + S256 PKCE (Required by Default)',
     'Phishing-Resistant WebAuthn / Passkeys',
     'Strict Session Isolation',
   ],

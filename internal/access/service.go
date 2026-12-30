@@ -193,20 +193,47 @@ func NewService(store Store, issuer string, argonParams crypto.Argon2Params) *Se
 	}
 }
 
-// ValidateRedirectURI rejects wildcards, fragments, and non-http(s) schemes.
+// IsLoopbackHost reports whether host is a loopback hostname or IP literal.
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+// IsSecureRedirectURI reports whether a redirect URI uses HTTPS, or HTTP strictly
+// for a loopback host (RFC 9700 / RFC 8252).
+func IsSecureRedirectURI(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return true
+	case "http":
+		return IsLoopbackHost(u.Hostname())
+	default:
+		return false
+	}
+}
+
+// ValidateRedirectURI rejects wildcards, fragments, userinfo, backslashes,
+// non-http(s) schemes, and non-loopback http:// redirect URIs.
 func ValidateRedirectURI(raw string) error {
-	if strings.Contains(raw, "*") {
+	if strings.Contains(raw, "*") || strings.Contains(raw, `\`) {
 		return ErrInvalidRedirectURI
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.Fragment != "" || u.User != nil {
 		return ErrInvalidRedirectURI
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return ErrInvalidRedirectURI
+	if scheme == "https" {
+		return nil
 	}
-	return nil
+	if scheme == "http" && IsLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return ErrInvalidRedirectURI
 }
 
 // ValidateIconURL allows empty strings, root-relative paths (not //), or http(s) URLs.

@@ -40,12 +40,42 @@ func (s *Server) handleGetSession(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleLogout(w http.ResponseWriter, r *http.Request) {
-	if sess, _, ok := s.currentSession(r); ok {
-		_ = s.login.RevokeSession(r.Context(), sess.ID, time.Now().UTC())
-	}
 	ClearSessionCookie(w, s.cfg.IsHTTPS())
 	ClearTxCookie(w, s.cfg.IsHTTPS())
+	if sess, _, ok := s.currentSession(r); ok {
+		if err := s.login.RevokeSession(r.Context(), sess.ID, time.Now().UTC()); err != nil {
+			s.logger.Error("failed to revoke session during logout", "session_id", sess.ID, "error", err)
+			writeAPIError(w, http.StatusInternalServerError, "failed to revoke session")
+			return
+		}
+	}
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
+}
+
+func (s *Server) writePublicAuthError(w http.ResponseWriter, r *http.Request, defaultStatus int, defaultMsg string, err error) {
+	switch {
+	case errors.Is(err, login.ErrAccessDenied):
+		writeAPIError(w, http.StatusForbidden, "access denied")
+	case errors.Is(err, login.ErrNoWebAuthnFactor):
+		writeAPIError(w, http.StatusForbidden, "no passkey registered for this account")
+	case errors.Is(err, login.ErrNoMFAFactor):
+		writeAPIError(w, http.StatusForbidden, "mfa enrollment required before accessing this application")
+	case errors.Is(err, methods.ErrAuthenticatorCloned):
+		writeAPIError(w, http.StatusUnauthorized, "authenticator verification failed")
+	case errors.Is(err, methods.ErrInvalidTOTPCode):
+		writeAPIError(w, http.StatusUnauthorized, "invalid verification code")
+	case errors.Is(err, storage.ErrPrincipalDisabled):
+		writeAPIError(w, http.StatusUnauthorized, "invalid credentials")
+	case errors.Is(err, crypto.ErrPasswordTooShort):
+		writeAPIError(w, http.StatusBadRequest, "password does not meet minimum length")
+	case errors.Is(err, crypto.ErrPasswordTooLong):
+		writeAPIError(w, http.StatusBadRequest, "password exceeds maximum length")
+	case errors.Is(err, storage.ErrNotFound):
+		writeAPIError(w, http.StatusBadRequest, "authentication transaction expired or not found")
+	default:
+		s.logger.Warn("public auth endpoint error", "path", r.URL.Path, "error", err)
+		writeAPIError(w, defaultStatus, defaultMsg)
+	}
 }
 
 func (s *Server) ensureTxCookie(w http.ResponseWriter, r *http.Request, now time.Time) (string, error) {
@@ -76,11 +106,7 @@ func (s *Server) handleAuthTx(w http.ResponseWriter, r *http.Request) {
 	}
 	state, err := s.login.InspectTransaction(r.Context(), rawTx, activeSess, now)
 	if err != nil {
-		if errors.Is(err, login.ErrAccessDenied) {
-			writeAPIError(w, http.StatusForbidden, err.Error())
-			return
-		}
-		writeAPIError(w, http.StatusBadRequest, err.Error())
+		s.writePublicAuthError(w, r, http.StatusBadRequest, "authentication transaction is invalid or expired", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, state)
@@ -161,9 +187,9 @@ func (s *Server) handleAuthPassword(w http.ResponseWriter, r *http.Request) {
 			}
 			writeAPIError(w, http.StatusUnauthorized, "invalid username or password")
 		case errors.Is(err, login.ErrAccessDenied):
-			writeAPIError(w, http.StatusForbidden, err.Error())
+			writeAPIError(w, http.StatusForbidden, "access denied")
 		default:
-			writeAPIError(w, http.StatusBadRequest, err.Error())
+			s.writePublicAuthError(w, r, http.StatusBadRequest, "unable to complete sign-in", err)
 		}
 		return
 	}
@@ -228,7 +254,7 @@ func (s *Server) handleAuthTOTP(w http.ResponseWriter, r *http.Request) {
 			writeAPIError(w, http.StatusUnauthorized, "invalid verification code")
 			return
 		}
-		writeAPIError(w, http.StatusBadRequest, err.Error())
+		s.writePublicAuthError(w, r, http.StatusBadRequest, "unable to verify code", err)
 		return
 	}
 	if s.lockouts != nil && mfaKey != "" {
@@ -317,7 +343,7 @@ func (s *Server) handleAuthWebAuthnBegin(w http.ResponseWriter, r *http.Request)
 	}
 	assertion, err := s.login.BeginWebAuthnLogin(r.Context(), rawTx, activeSess, now)
 	if err != nil {
-		writeAPIError(w, http.StatusBadRequest, err.Error())
+		s.writePublicAuthError(w, r, http.StatusBadRequest, "unable to start passkey authentication", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, assertion)
@@ -392,7 +418,7 @@ func (s *Server) handleAuthWebAuthnFinish(w http.ResponseWriter, r *http.Request
 				return
 			}
 		}
-		writeAPIError(w, http.StatusUnauthorized, err.Error())
+		s.writePublicAuthError(w, r, http.StatusUnauthorized, "passkey verification failed", err)
 		return
 	}
 	if s.lockouts != nil && mfaKey != "" {
@@ -437,7 +463,7 @@ func (s *Server) handleAuthEnroll(w http.ResponseWriter, r *http.Request) {
 		case errors.Is(err, storage.ErrUsernameTaken):
 			writeAPIError(w, http.StatusConflict, "username is already taken")
 		default:
-			writeAPIError(w, http.StatusBadRequest, err.Error())
+			s.writePublicAuthError(w, r, http.StatusBadRequest, "unable to complete enrollment", err)
 		}
 		return
 	}
