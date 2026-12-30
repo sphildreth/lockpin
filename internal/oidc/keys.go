@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 
@@ -37,15 +38,51 @@ type loadedKey struct {
 // KeyManager caches decrypted signing keys and public JWKs loaded from storage
 // using LockPin's master-key AAD envelope.
 type KeyManager struct {
-	store    KeyStore
-	envelope *lockcrypto.Envelope
-	issuer   string
+	store             KeyStore
+	envelope          *lockcrypto.Envelope
+	issuer            string
+	enableLegacyRS256 bool
 
 	mu         sync.RWMutex
 	active     map[string]*loadedKey // alg -> active key
 	verify     map[string]*loadedKey // kid -> active or verify_only key
 	pubSet     []json.RawMessage
 	lastReload time.Time
+}
+
+// SetLegacyRS256 controls whether legacy RS256 signing keys are loaded,
+// served in JWKS, accepted for verification, or allowed to rotate.
+func (m *KeyManager) SetLegacyRS256(enabled bool) {
+	m.mu.Lock()
+	m.enableLegacyRS256 = enabled
+	m.mu.Unlock()
+}
+
+// ActiveAlgorithms returns the deterministically ordered list of asymmetric
+// signing algorithms with active keys currently loaded in the key ring.
+func (m *KeyManager) ActiveAlgorithms() []string {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	preferred := []string{string(lockcrypto.AlgEdDSA), string(lockcrypto.AlgES256), string(lockcrypto.AlgRS256)}
+	out := make([]string, 0, len(m.active))
+	seen := make(map[string]struct{}, len(m.active))
+	for _, alg := range preferred {
+		if m.active[alg] != nil {
+			out = append(out, alg)
+			seen[alg] = struct{}{}
+		}
+	}
+	var extras []string
+	for alg, k := range m.active {
+		if k == nil {
+			continue
+		}
+		if _, ok := seen[alg]; !ok {
+			extras = append(extras, alg)
+		}
+	}
+	sort.Strings(extras)
+	return append(out, extras...)
 }
 
 // NewKeyManager constructs a KeyManager.
@@ -70,8 +107,15 @@ func (m *KeyManager) Reload(ctx context.Context, now time.Time) error {
 	verify := make(map[string]*loadedKey)
 	var pubSet []json.RawMessage
 
+	m.mu.RLock()
+	legacyRS256 := m.enableLegacyRS256
+	m.mu.RUnlock()
+
 	for _, k := range keys {
 		if k.Status == storage.KeyStatusRetired {
+			continue
+		}
+		if k.Alg == string(lockcrypto.AlgRS256) && !legacyRS256 {
 			continue
 		}
 		if k.Status == storage.KeyStatusVerifyOnly && k.ExpiresAt != nil && !k.ExpiresAt.After(now) {
@@ -116,18 +160,19 @@ func (m *KeyManager) Reload(ctx context.Context, now time.Time) error {
 	return nil
 }
 
-// VerifyStartup reloads keys and verifies at least one active RS256 and one active EdDSA key exist.
+// VerifyStartup reloads keys and verifies an active EdDSA key exists (and an
+// active RS256 key when legacy RS256 is explicitly enabled).
 func (m *KeyManager) VerifyStartup(ctx context.Context) error {
 	if err := m.Reload(ctx, time.Now().UTC()); err != nil {
 		return err
 	}
 	m.mu.RLock()
 	defer m.mu.RUnlock()
-	if m.active[string(lockcrypto.AlgRS256)] == nil {
-		return errors.New("no active RS256 signing key available")
-	}
 	if m.active[string(lockcrypto.AlgEdDSA)] == nil {
 		return errors.New("no active EdDSA signing key available")
+	}
+	if m.enableLegacyRS256 && m.active[string(lockcrypto.AlgRS256)] == nil {
+		return errors.New("no active RS256 signing key available (required when enable_legacy_rs256 is true)")
 	}
 	return nil
 }
@@ -175,7 +220,14 @@ func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) 
 // VerifyJWT parses and verifies a compact JWT against active and verify_only keys,
 // checking algorithm whitelist, key algorithm binding, signature, issuer, and expiration.
 func (m *KeyManager) VerifyJWT(tokenStr string) (map[string]any, error) {
-	parsed, err := jwt.ParseSigned(tokenStr, []jose.SignatureAlgorithm{jose.RS256, jose.EdDSA, jose.ES256})
+	m.mu.RLock()
+	legacyRS256 := m.enableLegacyRS256
+	m.mu.RUnlock()
+	allowedAlgs := []jose.SignatureAlgorithm{jose.EdDSA, jose.ES256}
+	if legacyRS256 {
+		allowedAlgs = append(allowedAlgs, jose.RS256)
+	}
+	parsed, err := jwt.ParseSigned(tokenStr, allowedAlgs)
 	if err != nil {
 		return nil, fmt.Errorf("parse jwt: %w", err)
 	}
@@ -230,6 +282,12 @@ func (m *KeyManager) PublicJWKS(ctx context.Context) ([]json.RawMessage, error) 
 // RotateKey generates a new signing key for alg, encrypts it with row-bound AAD,
 // promotes it to active (demoting prior active keys to verify_only), and reloads cache.
 func (m *KeyManager) RotateKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error) {
+	m.mu.RLock()
+	legacyRS256 := m.enableLegacyRS256
+	m.mu.RUnlock()
+	if alg == string(lockcrypto.AlgRS256) && !legacyRS256 {
+		return storage.SigningKey{}, errors.New("RS256 is disabled; enable security.enable_legacy_rs256 (ENABLE_LEGACY_RS256=true) to generate or rotate legacy RS256 keys")
+	}
 	if verifyGrace <= 0 {
 		verifyGrace = 7 * 24 * time.Hour
 	}

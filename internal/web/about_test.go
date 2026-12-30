@@ -371,10 +371,10 @@ func TestAboutPostureTier2AuthenticatedAndZeroRecon(t *testing.T) {
 		t.Fatalf("expected Password Only assurance, got %q", dto.SessionPosture.Assurance)
 	}
 
-	// Verify signing algorithm families surfaced without leaking KIDs.
+	// Verify RS256 is excluded by default even when present in storage, without leaking KIDs.
 	algCheck := findCheck(t, dto.Attestations, "token_crypto", "signing_alg_family")
-	if algCheck.Status != postureEnforced || !strings.Contains(algCheck.Detail, "EdDSA") || !strings.Contains(algCheck.Detail, "RS256") {
-		t.Fatalf("unexpected signing_alg_family check: %+v", algCheck)
+	if algCheck.Status != postureEnforced || !strings.Contains(algCheck.Detail, "EdDSA") || strings.Contains(algCheck.Detail, "RS256") {
+		t.Fatalf("expected EdDSA only (RS256 disabled by default), got: %+v", algCheck)
 	}
 	if c := findCheck(t, dto.Attestations, "credential_proxy", "proxy_trust"); c.Status != postureEnforced || c.Detail != "Explicit Allowlist Enforced" {
 		t.Fatalf("unexpected proxy_trust check: %+v", c)
@@ -395,7 +395,7 @@ func TestAboutPostureTier2AuthenticatedAndZeroRecon(t *testing.T) {
 		}
 	}
 
-	// Standards matrix includes all 6 required specs framed as "Implements / Aligned With".
+	// Standards matrix includes all 6 required specs framed dynamically as "ALIGNED".
 	wantSpecs := []string{
 		"RFC 9700", "RFC 7636", "OpenID Connect Core 1.0",
 		"W3C WebAuthn / FIDO2", "OWASP ASVS v4.0", "NIST SP 800-63B",
@@ -405,8 +405,8 @@ func TestAboutPostureTier2AuthenticatedAndZeroRecon(t *testing.T) {
 		for _, s := range dto.Standards {
 			if strings.Contains(s.Spec, want) {
 				found = true
-				if s.Alignment != "Implements / Aligned With" {
-					t.Fatalf("standard %q alignment=%q, want 'Implements / Aligned With'", s.Spec, s.Alignment)
+				if s.Alignment != "ALIGNED" || !s.Aligned {
+					t.Fatalf("standard %q alignment=%q aligned=%v, want 'ALIGNED'/true", s.Spec, s.Alignment, s.Aligned)
 				}
 			}
 		}
@@ -415,7 +415,7 @@ func TestAboutPostureTier2AuthenticatedAndZeroRecon(t *testing.T) {
 		}
 	}
 
-	// Verify MFA session assurance classification.
+	// Verify MFA and WebAuthn BE/BS session assurance classification.
 	now := time.Now().UTC()
 	mfaAt := now
 	mfaSess, err := ae.store.GetPrincipalByUsername(ctx, "alice")
@@ -432,14 +432,32 @@ func TestAboutPostureTier2AuthenticatedAndZeroRecon(t *testing.T) {
 	if pInfo.Assurance != "Password + MFA" {
 		t.Fatalf("expected Password + MFA, got %q", pInfo.Assurance)
 	}
-	hwkInfo := buildSessionPosture(storage.BrowserSession{
+	be0Info := buildSessionPosture(storage.BrowserSession{
+		SubjectPrincipalID: mfaSess.ID,
+		AuthSource:         "local",
+		AMR:                []string{"hwk", "be0", "user"},
+		ExpiresAt:          now.Add(24 * time.Hour),
+	}, ae.cfg, now)
+	if be0Info.Assurance != "Hardware-Bound Passkey (WebAuthn)" {
+		t.Fatalf("expected Hardware-Bound Passkey (WebAuthn) for be0, got %q", be0Info.Assurance)
+	}
+	be1Info := buildSessionPosture(storage.BrowserSession{
+		SubjectPrincipalID: mfaSess.ID,
+		AuthSource:         "local",
+		AMR:                []string{"swk", "be1", "user"},
+		ExpiresAt:          now.Add(24 * time.Hour),
+	}, ae.cfg, now)
+	if be1Info.Assurance != "Synced / Multi-Device Passkey (WebAuthn)" {
+		t.Fatalf("expected Synced / Multi-Device Passkey (WebAuthn) for be1, got %q", be1Info.Assurance)
+	}
+	legacyHWK := buildSessionPosture(storage.BrowserSession{
 		SubjectPrincipalID: mfaSess.ID,
 		AuthSource:         "local",
 		AMR:                []string{"hwk", "user"},
 		ExpiresAt:          now.Add(24 * time.Hour),
 	}, ae.cfg, now)
-	if hwkInfo.Assurance != "Hardware-Bound Passkey (WebAuthn)" {
-		t.Fatalf("expected Hardware-Bound Passkey (WebAuthn), got %q", hwkInfo.Assurance)
+	if legacyHWK.Assurance != "Passkey (WebAuthn)" {
+		t.Fatalf("expected generic Passkey (WebAuthn) when BE flag metadata unavailable, got %q", legacyHWK.Assurance)
 	}
 	fedInfo := buildSessionPosture(storage.BrowserSession{
 		SubjectPrincipalID: mfaSess.ID,
@@ -516,7 +534,88 @@ func TestAboutPostureLiveDegradation(t *testing.T) {
 	if proxyCheck := findCheck(t, dto.Attestations, "credential_proxy", "proxy_trust"); proxyCheck.Detail != "Degraded: Permissive" {
 		t.Fatalf("expected 'Degraded: Permissive', got %q", proxyCheck.Detail)
 	}
+	for _, s := range dto.Standards {
+		if strings.Contains(s.Spec, "W3C WebAuthn") || strings.Contains(s.Spec, "OWASP ASVS") {
+			if s.Alignment != "PARTIAL (DEV)" || s.Aligned {
+				t.Fatalf("expected %q to flip to PARTIAL (DEV) in degraded dev mode, got %q (%v)", s.Spec, s.Alignment, s.Aligned)
+			}
+		}
+	}
 	if strings.Contains(w.Body.String(), "legacy-pve-client") || strings.Contains(w.Body.String(), "0.0.0.0/0") {
 		t.Fatalf("degraded posture leaked client_id or CIDR: %s", w.Body.String())
+	}
+}
+
+func TestLegacyRS256OptInAndNoticesRedactionAndAdminStepUp(t *testing.T) {
+	ae := newAboutTestEnv(t, func(cfg *config.Config) {
+		cfg.Security.EnableLegacyRS256 = true
+		cfg.Security.AdminSensitiveMFAMaxAge = config.Duration(15 * time.Minute)
+	})
+	sessCookie := enrollAndLogin(t, ae.handler, ae.rawInv, "adminop")
+
+	// 1. When EnableLegacyRS256=true, RS256 surfaces alongside EdDSA.
+	req := httptest.NewRequest(http.MethodGet, "/api/about/posture", nil)
+	req.AddCookie(sessCookie)
+	w := httptest.NewRecorder()
+	ae.handler.ServeHTTP(w, req)
+	if w.Code != http.StatusOK {
+		t.Fatalf("posture status=%d", w.Code)
+	}
+	var dto postureAboutDTO
+	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
+		t.Fatal(err)
+	}
+	algCheck := findCheck(t, dto.Attestations, "token_crypto", "signing_alg_family")
+	if !strings.Contains(algCheck.Detail, "EdDSA") || !strings.Contains(algCheck.Detail, "RS256") {
+		t.Fatalf("expected EdDSA and RS256 when opted in, got %q", algCheck.Detail)
+	}
+
+	// 2. /notices must redact exact dependency versions and commit hashes.
+	nw := httptest.NewRecorder()
+	ae.handler.ServeHTTP(nw, httptest.NewRequest(http.MethodGet, "/notices", nil))
+	if nw.Code != http.StatusOK {
+		t.Fatalf("GET /notices status=%d", nw.Code)
+	}
+	noticesBody := nw.Body.String()
+	if !strings.Contains(noticesBody, "Apache License") || !strings.Contains(noticesBody, "github.com/go-chi/chi") {
+		t.Fatalf("expected license header and module names in /notices")
+	}
+	for _, leaked := range []string{" v0.", " v1.", " v2.", " v3.", " v4.", " v5.", "go1."} {
+		if strings.Contains(noticesBody, leaked) {
+			t.Fatalf("/notices leaked version marker %q", leaked)
+		}
+	}
+
+	// 3. Admin write endpoint enforces 15m step-up even when admin_require_mfa is false.
+	ctx := context.Background()
+	adminUser, err := ae.store.GetPrincipalByUsername(ctx, "adminop")
+	if err != nil {
+		t.Fatal(err)
+	}
+	staleRaw, staleHash, err := crypto.GenerateToken(32)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC()
+	staleTime := now.Add(-30 * time.Minute)
+	if err := ae.store.CreateSession(ctx, storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: staleHash,
+		SubjectPrincipalID: adminUser.ID, ActorPrincipalID: adminUser.ID,
+		AuthSource: "local", AMR: []string{"pwd"},
+		LastPasswordAt: &staleTime, LastSeenAt: now, ExpiresAt: now.Add(24 * time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	staleCookie := &http.Cookie{Name: SessionCookieName(ae.cfg.IsHTTPS()), Value: staleRaw}
+	csrfTok, csrfCookie := fetchCSRF(t, ae.handler, staleCookie)
+	mreq := httptest.NewRequest(http.MethodPost, "/api/v1/admin/groups", strings.NewReader(`{"slug":"test","display_name":"Test"}`))
+	mreq.Header.Set("Content-Type", "application/json")
+	mreq.Header.Set("X-LockPin-CSRF", csrfTok)
+	mreq.AddCookie(csrfCookie)
+	mreq.AddCookie(staleCookie)
+	mw := httptest.NewRecorder()
+	ae.handler.ServeHTTP(mw, mreq)
+	if mw.Code != http.StatusForbidden || !strings.Contains(mw.Body.String(), "admin_mfa_step_up_required") {
+		t.Fatalf("expected 403 step-up required on stale session, got %d body=%s", mw.Code, mw.Body.String())
 	}
 }

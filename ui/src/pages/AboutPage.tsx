@@ -60,6 +60,7 @@ interface StandardAlignment {
   spec: string;
   title: string;
   alignment: string;
+  aligned: boolean;
   summary: string;
 }
 
@@ -372,7 +373,9 @@ export function AboutPage() {
                           <Table.Tr>
                             <Table.Th>Specification</Table.Th>
                             <Table.Th>Scope</Table.Th>
-                            <Table.Th>Posture</Table.Th>
+                            <Table.Th w={160} style={{ whiteSpace: 'nowrap' }}>
+                              Posture
+                            </Table.Th>
                             <Table.Th>Active Controls</Table.Th>
                           </Table.Tr>
                         </Table.Thead>
@@ -384,7 +387,15 @@ export function AboutPage() {
                               </Table.Td>
                               <Table.Td>{std.title}</Table.Td>
                               <Table.Td style={{ whiteSpace: 'nowrap' }}>
-                                <Badge variant="light" color="cobalt" size="sm">
+                                <Badge
+                                  variant="light"
+                                  color={std.aligned ? 'teal' : 'orange'}
+                                  size="sm"
+                                  styles={{
+                                    root: { overflow: 'visible', maxWidth: 'none' },
+                                    label: { overflow: 'visible', textOverflow: 'clip' },
+                                  }}
+                                >
                                   {std.alignment}
                                 </Badge>
                               </Table.Td>

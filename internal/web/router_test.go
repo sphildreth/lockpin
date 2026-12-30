@@ -1824,6 +1824,9 @@ type testOIDCAdapter struct {
 func (a testOIDCAdapter) RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error) {
 	return a.keys.RotateKey(ctx, alg, verifyGrace, actorID, clientIP)
 }
+func (a testOIDCAdapter) ActiveSigningAlgorithms() []string {
+	return a.keys.ActiveAlgorithms()
+}
 
 func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 	ctx := context.Background()
@@ -1879,6 +1882,7 @@ func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 	totpSvc := methods.NewTOTPService(s, env, "LockPin")
 	loginSvc := login.NewService(s, dir, acc, pw, totpSvc, nil, cfg)
 	km := oidc.NewKeyManager(s, env, cfg.Issuer)
+	km.SetLegacyRS256(true)
 	if err := km.Reload(ctx, now); err != nil {
 		t.Fatal(err)
 	}

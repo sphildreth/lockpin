@@ -60,7 +60,8 @@ func buildCommands() []commandSpec {
 			Summary: "Initialize an empty database and print a one-time admin enrollment URL",
 			Usage:   "lockpin bootstrap [flags]",
 			Description: `Acquires the storage lock, verifies the database is uninitialized, creates the
-canonical 16-table schema, generates master-key-encrypted RS256 and EdDSA signing
+canonical 16-table schema, generates master-key-encrypted EdDSA and ES256 signing
+keys (plus RS256 only when security.enable_legacy_rs256 / ENABLE_LEGACY_RS256 is true),
 keys, creates a single-use 15-minute admin enrollment token, and writes the
 enrollment URL to stdout. Fails closed if the database is already initialized.`,
 			Flags: addCommonConfigFlags,
@@ -76,7 +77,7 @@ enrollment URL to stdout. Fails closed if the database is already initialized.`,
 			Summary: "Run the LockPin HTTP server and transactional outbox worker",
 			Usage:   "lockpin serve [flags]",
 			Description: `Verifies that storage is already bootstrapped and schema version matches, checks
-that the master key decrypts active RS256 and EdDSA signing keys, starts the
+that the master key decrypts active signing keys (EdDSA/ES256, plus RS256 when opted in), starts the
 background outbox dispatcher, and serves OIDC, Forward Auth, REST APIs, and the
 embedded React + Mantine SPA with graceful SIGINT/SIGTERM shutdown. Fails closed
 if the database is missing, empty, locked, or unreachable.`,
@@ -115,8 +116,8 @@ prints the previous and current schema versions.`,
 configuration and HTTPS issuer alignment, checks master_key_file permissions
 (must be 0600 or 0400), verifies notifications.telegram.bot_token_file
 permissions and token resolution when Telegram alerts are enabled, verifies
-storage connectivity and schema version, confirms active RS256 and EdDSA
-signing keys decrypt cleanly with the configured master key, and checks every
+storage connectivity and schema version, confirms active signing keys (EdDSA/ES256,
+plus RS256 when security.enable_legacy_rs256 / ENABLE_LEGACY_RS256 is true)
 runtime condition that can surface as Degraded on the /about ("Security &
 Trust") page (HTTPS/HSTS/cookies/WebAuthn origin binding, explicit
 trusted_proxies allowlist, Argon2id baseline, and S256 PKCE across enabled
@@ -158,7 +159,8 @@ recommended custom-format pg_dump command.`,
 			Summary: "Verify backup integrity and master-key signing key decryption",
 			Usage:   "lockpin verify-backup --file <path> [flags]",
 			Description: `Opens the backup database (for decentdb) or configured PostgreSQL store,
-verifies schema initialization, and confirms that active RS256 and EdDSA signing
+verifies schema initialization, and confirms that active signing keys decrypt
+cleanly with the configured master key.
 keys decrypt cleanly with the supplied master key.`,
 			Flags: func(fs *flag.FlagSet) {
 				addCommonConfigFlags(fs)

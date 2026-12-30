@@ -28,6 +28,23 @@ date or duration estimates.
   (`GET /api/about/posture`, `Cache-Control: no-store`, `Pragma: no-cache`)
   displaying caller-scoped session posture, live computed runtime security
   attestations, and the standards alignment matrix.
+- Opt-in `security.enable_legacy_rs256` (`ENABLE_LEGACY_RS256` /
+  `LOCKPIN_ENABLE_LEGACY_RS256`, defaulting to `false`): `EdDSA` and `ES256`
+  are now the sole active signing key families unless legacy `RS256` is
+  explicitly enabled.
+- Truthful WebAuthn passkey assurance detection using `AuthenticatorData`
+  `BE`/`BS` flags (`Hardware-Bound Passkey (WebAuthn)` when `BE=0`,
+  `Synced / Multi-Device Passkey (WebAuthn)` when `BE=1`, generic
+  `Passkey (WebAuthn)` when flag metadata is unavailable).
+- Dynamic Standards & Specifications Alignment badges (`ALIGNED` vs.
+  `PARTIAL (DEV)`) on `/about` derived from live runtime posture checks, with
+  non-truncating column layout.
+- Version-redacted `THIRD_PARTY_NOTICES` and `/notices` output (module names,
+  copyright, and license identifiers without exact dependency versions or commit
+  hashes) to prevent CVE fingerprinting.
+- Enforced 15-minute step-up freshness on mutating `/api/v1/admin/*` endpoints
+  even when `admin_require_mfa` is disabled (accepting `SESSION_TTL` as an alias
+  for `LOCKPIN_SESSION_MAX_LIFETIME`).
 - Expanded `lockpin doctor` (with optional `--strict` flag) to check all
   runtime conditions that can surface as `Degraded` on `/about` ("Security &
   Trust"): HTTPS/HSTS/`__Host-` cookies/WebAuthn HTTPS origin binding, explicit

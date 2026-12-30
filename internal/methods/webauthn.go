@@ -226,12 +226,15 @@ func (s *WebAuthnService) FinishLogin(ctx context.Context, principal storage.Pri
 	if err != nil {
 		return storage.WebAuthnCredential{}, false, err
 	}
+	be := parsedResponse.Response.AuthenticatorData.Flags.HasBackupEligible()
+	bs := parsedResponse.Response.AuthenticatorData.Flags.HasBackupState()
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	if err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, int64(cred.Authenticator.SignCount), cred.Flags.BackupState, now); err != nil {
+	if err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, int64(cred.Authenticator.SignCount), bs, now); err != nil {
 		return storage.WebAuthnCredential{}, false, err
 	}
 	stored.SignCount = int64(cred.Authenticator.SignCount)
-	stored.BackupState = cred.Flags.BackupState
+	stored.BackupEligible = be
+	stored.BackupState = bs
 	stored.LastUsedAt = &now
 	return stored, parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified(), nil
 }
@@ -283,10 +286,16 @@ func (s *WebAuthnService) FinishDiscoverableLogin(ctx context.Context, sessionJS
 	if err != nil {
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, err
 	}
+	be := parsedResponse.Response.AuthenticatorData.Flags.HasBackupEligible()
+	bs := parsedResponse.Response.AuthenticatorData.Flags.HasBackupState()
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	if err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, int64(cred.Authenticator.SignCount), cred.Flags.BackupState, now); err != nil {
+	if err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, int64(cred.Authenticator.SignCount), bs, now); err != nil {
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, err
 	}
+	stored.SignCount = int64(cred.Authenticator.SignCount)
+	stored.BackupEligible = be
+	stored.BackupState = bs
+	stored.LastUsedAt = &now
 	return matched, stored, parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified(), nil
 }
 

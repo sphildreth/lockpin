@@ -9,7 +9,7 @@ import {
   Stack,
   Text,
 } from '@mantine/core';
-import { IconLock, IconShieldCheck } from '@tabler/icons-react';
+import { IconLock, IconShieldCheck, IconWorld } from '@tabler/icons-react';
 
 interface PublicAboutInfo {
   display_name: string;
@@ -109,9 +109,13 @@ export function PublicTrustFooter() {
           <Paper withBorder p="sm" radius="md">
             <Stack gap={4}>
               <Group gap={6}>
-                <IconLock size={14} />
+                {info.canonical_origin.startsWith('https://') ? (
+                  <IconLock size={14} />
+                ) : (
+                  <IconWorld size={14} />
+                )}
                 <Text size="xs" fw={600} tt="uppercase" c="dimmed">
-                  Origin Verification Cue
+                  Expected Login Origin
                 </Text>
               </Group>
               {info.canonical_origin ? (
@@ -150,7 +154,7 @@ export function PublicTrustFooter() {
             </Text>
           </Stack>
 
-          <Paper bg="var(--mantine-color-default-hover)" p="xs" radius="sm">
+          <Paper withBorder bg="transparent" p="xs" radius="sm">
             <Text size="xs" c="dimmed" ta="center">
               {info.tier2_callout}
             </Text>

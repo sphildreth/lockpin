@@ -71,10 +71,17 @@ func isReservedJWTClaim(name string) bool {
 // BuildTokenClaims shapes ID/access token claims according to the client preset
 // and mapping rules, including Entra compatibility and RFC 8693 act claim.
 func BuildTokenClaims(in TokenClaimInput) map[string]any {
+	cleanAMR := make([]string, 0, len(in.AMR))
+	for _, a := range in.AMR {
+		if a == "be0" || a == "be1" {
+			continue
+		}
+		cleanAMR = append(cleanAMR, a)
+	}
 	claims := map[string]any{
 		"preferred_username": in.Principal.Username,
 		"name":               in.Principal.DisplayName,
-		"amr":                in.AMR,
+		"amr":                cleanAMR,
 	}
 	if !in.AuthTime.IsZero() {
 		claims["auth_time"] = in.AuthTime.UTC().Unix()

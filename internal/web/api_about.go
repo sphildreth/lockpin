@@ -68,6 +68,7 @@ type standardAlignmentDTO struct {
 	Spec      string `json:"spec"`
 	Title     string `json:"title"`
 	Alignment string `json:"alignment"`
+	Aligned   bool   `json:"aligned"`
 	Summary   string `json:"summary"`
 }
 
@@ -130,7 +131,7 @@ func (s *Server) handleAboutPosture(w http.ResponseWriter, r *http.Request) {
 		OverallStatus:   overall,
 		SessionPosture:  sessionPosture,
 		Attestations:    groups,
-		Standards:       standardsAlignmentMatrix(),
+		Standards:       standardsAlignmentMatrix(groups),
 	}
 	writeJSON(w, http.StatusOK, dto)
 }
@@ -171,14 +172,25 @@ func classifySessionAssurance(sess storage.BrowserSession) string {
 	if strings.HasPrefix(sess.AuthSource, "oidc:") {
 		return "Federated Upstream IdP"
 	}
-	hasHWK := sessionContainsAMR(sess.AMR, "hwk")
 	hasPWD := sessionContainsAMR(sess.AMR, "pwd")
+	hasBE0 := sessionContainsAMR(sess.AMR, "be0")
+	hasBE1 := sessionContainsAMR(sess.AMR, "be1")
+	hasSWK := sessionContainsAMR(sess.AMR, "swk")
+	hasHWK := sessionContainsAMR(sess.AMR, "hwk")
 	hasMFA := sessionContainsAMR(sess.AMR, "otp") || sessionContainsAMR(sess.AMR, "mfa")
 	switch {
-	case hasHWK && hasPWD:
+	case hasBE0 && hasPWD:
 		return "Password + Hardware-Bound Passkey (WebAuthn)"
-	case hasHWK:
+	case hasBE0:
 		return "Hardware-Bound Passkey (WebAuthn)"
+	case (hasBE1 || hasSWK) && hasPWD:
+		return "Password + Synced / Multi-Device Passkey (WebAuthn)"
+	case hasBE1 || hasSWK:
+		return "Synced / Multi-Device Passkey (WebAuthn)"
+	case hasHWK && hasPWD:
+		return "Password + Passkey (WebAuthn)"
+	case hasHWK:
+		return "Passkey (WebAuthn)"
 	case hasPWD && hasMFA:
 		return "Password + MFA"
 	case hasPWD:
@@ -425,45 +437,52 @@ func (s *Server) evaluatePKCEPosture(ctx context.Context) postureCheckDTO {
 }
 
 func (s *Server) evaluateSigningAlgPosture(ctx context.Context) postureCheckDTO {
-	keys, err := s.store.ListSigningKeys(ctx)
-	if err != nil {
-		return postureCheckDTO{
-			ID:     "signing_alg_family",
-			Label:  "Asymmetric Signing Algorithms",
-			Status: postureDegraded,
-			Detail: "Degraded: unable to inspect active signing families",
+	var families []string
+	if s.oidc != nil {
+		families = s.oidc.ActiveSigningAlgorithms()
+	} else {
+		keys, err := s.store.ListSigningKeys(ctx)
+		if err != nil {
+			return postureCheckDTO{
+				ID:     "signing_alg_family",
+				Label:  "Asymmetric Signing Algorithms",
+				Status: postureDegraded,
+				Detail: "Degraded: unable to inspect active signing families",
+			}
 		}
-	}
-	seen := make(map[string]struct{})
-	for _, k := range keys {
-		if k.Status == storage.KeyStatusActive && k.Alg != "" {
+		seen := make(map[string]struct{})
+		for _, k := range keys {
+			if k.Status != storage.KeyStatusActive || k.Alg == "" {
+				continue
+			}
+			if k.Alg == "RS256" && !s.cfg.Security.EnableLegacyRS256 {
+				continue
+			}
 			seen[k.Alg] = struct{}{}
 		}
+		preferred := []string{"EdDSA", "ES256", "RS256"}
+		for _, alg := range preferred {
+			if _, ok := seen[alg]; ok {
+				families = append(families, alg)
+				delete(seen, alg)
+			}
+		}
+		if len(seen) > 0 {
+			extras := make([]string, 0, len(seen))
+			for alg := range seen {
+				extras = append(extras, alg)
+			}
+			sort.Strings(extras)
+			families = append(families, extras...)
+		}
 	}
-	if len(seen) == 0 {
+	if len(families) == 0 {
 		return postureCheckDTO{
 			ID:     "signing_alg_family",
 			Label:  "Asymmetric Signing Algorithms",
 			Status: postureDegraded,
 			Detail: "Degraded: no active asymmetric signing family detected",
 		}
-	}
-
-	preferred := []string{"EdDSA", "ES256", "RS256"}
-	families := make([]string, 0, len(seen))
-	for _, alg := range preferred {
-		if _, ok := seen[alg]; ok {
-			families = append(families, alg)
-			delete(seen, alg)
-		}
-	}
-	if len(seen) > 0 {
-		extras := make([]string, 0, len(seen))
-		for alg := range seen {
-			extras = append(extras, alg)
-		}
-		sort.Strings(extras)
-		families = append(families, extras...)
 	}
 
 	return postureCheckDTO{
@@ -474,42 +493,70 @@ func (s *Server) evaluateSigningAlgPosture(ctx context.Context) postureCheckDTO 
 	}
 }
 
-func standardsAlignmentMatrix() []standardAlignmentDTO {
+func standardsAlignmentMatrix(groups []postureGroupDTO) []standardAlignmentDTO {
+	statusByID := make(map[string]string)
+	for _, g := range groups {
+		for _, c := range g.Checks {
+			statusByID[c.ID] = c.Status
+		}
+	}
+	eval := func(checkIDs ...string) (string, bool) {
+		for _, id := range checkIDs {
+			if st, ok := statusByID[id]; !ok || st != postureEnforced {
+				return "PARTIAL (DEV)", false
+			}
+		}
+		return "ALIGNED", true
+	}
+
+	rfc9700Label, rfc9700OK := eval("https_enforced", "exact_redirect_uri", "mandatory_pkce", "single_use_auth_codes", "legacy_grants_disabled", "refresh_token_rotation")
+	rfc7636Label, rfc7636OK := eval("mandatory_pkce")
+	oidcLabel, oidcOK := eval("https_enforced", "signing_alg_family", "jwks_rotation", "static_iss_pinning", "immutable_uuid_sub")
+	webauthnLabel, webauthnOK := eval("https_enforced", "webauthn_binding")
+	asvsLabel, asvsOK := eval("https_enforced", "hsts_active", "cookie_hardening", "referrer_policy", "csp_frame_ancestors", "password_kdf", "constant_time_verify", "proxy_trust")
+	nistLabel, nistOK := eval("https_enforced", "cookie_hardening", "password_kdf", "webauthn_binding")
+
 	return []standardAlignmentDTO{
 		{
 			Spec:      "RFC 9700",
 			Title:     "OAuth 2.0 Security Best Current Practice",
-			Alignment: "Implements / Aligned With",
+			Alignment: rfc9700Label,
+			Aligned:   rfc9700OK,
 			Summary:   "Exact redirect URI matching, disabled Implicit/ROPC grants, short-lived single-use codes, and refresh token rotation with reuse detection.",
 		},
 		{
 			Spec:      "RFC 7636",
 			Title:     "Proof Key for Code Exchange (Mandatory S256)",
-			Alignment: "Implements / Aligned With",
+			Alignment: rfc7636Label,
+			Aligned:   rfc7636OK,
 			Summary:   "S256 code challenge verification enforced by default for authorization code flows.",
 		},
 		{
 			Spec:      "OpenID Connect Core 1.0",
 			Title:     "Asymmetric ID Tokens, Nonce Binding & Immutable Sub",
-			Alignment: "Implements / Aligned With",
+			Alignment: oidcLabel,
+			Aligned:   oidcOK,
 			Summary:   "Asymmetrically signed ID tokens with static issuer pinning, nonce session binding, and immutable UUID sub identifiers.",
 		},
 		{
 			Spec:      "W3C WebAuthn / FIDO2",
 			Title:     "Phishing-Resistant Passkey Authentication",
-			Alignment: "Implements / Aligned With",
+			Alignment: webauthnLabel,
+			Aligned:   webauthnOK,
 			Summary:   "Origin- and RP-ID-bound passkey registration and assertion with user verification checks and signature counter tracking.",
 		},
 		{
 			Spec:      "OWASP ASVS v4.0 (Auth & Session)",
 			Title:     "Authentication & Session Management",
-			Alignment: "Implements / Aligned With",
+			Alignment: asvsLabel,
+			Aligned:   asvsOK,
 			Summary:   "Argon2id password storage, constant-time secret comparisons, session regeneration on login, and hardened cookies and HTTP security headers.",
 		},
 		{
 			Spec:      "NIST SP 800-63B",
 			Title:     "Digital Identity & Authenticator Lifecycle",
-			Alignment: "Implements / Aligned With",
+			Alignment: nistLabel,
+			Aligned:   nistOK,
 			Summary:   "Multi-factor assurance tracking, phishing-resistant authenticator support, single-use recovery codes, and session revocation controls.",
 		},
 	}

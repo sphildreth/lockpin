@@ -82,6 +82,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
 	loginSvc := login.NewService(s, dir, acc, pw, nil, nil, cfg)
 	km := NewKeyManager(s, env, cfg.Issuer)
+	km.SetLegacyRS256(true)
 	if err := km.VerifyStartup(ctx); err != nil {
 		t.Fatalf("VerifyStartup failed: %v", err)
 	}
@@ -557,6 +558,7 @@ func TestKeyManagerMultiReplicaRotation(t *testing.T) {
 
 	// Replica B shares the same underlying store and starts with pre-rotation keys.
 	kmB := NewKeyManager(te.store, te.keys.envelope, te.keys.issuer)
+	kmB.SetLegacyRS256(true)
 	if err := kmB.VerifyStartup(ctx); err != nil {
 		t.Fatal(err)
 	}

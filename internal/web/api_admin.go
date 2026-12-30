@@ -1359,12 +1359,16 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			Detail:   "LockPin is deny-by-default; users cannot sign into OIDC or Forward Auth apps until granted access.",
 		})
 	}
-	if !hasRS256 || !hasEdDSA {
+	if !hasEdDSA || (s.cfg.Security.EnableLegacyRS256 && !hasRS256) {
+		detail := "Expected at least one active EdDSA signing key."
+		if s.cfg.Security.EnableLegacyRS256 {
+			detail = "Expected at least one active EdDSA and one active RS256 signing key."
+		}
 		concerns = append(concerns, concernDTO{
 			Severity: "warning",
 			Code:     "signing_key_issue",
 			Title:    "Missing active OIDC signing key",
-			Detail:   "Expected at least one active RS256 and one active EdDSA signing key.",
+			Detail:   detail,
 		})
 	}
 	if recentErrors24h > 0 || recentDenied24h > 0 {

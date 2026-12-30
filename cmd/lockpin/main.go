@@ -275,20 +275,12 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	}
 	defer store.Close()
 
-	// Generate initial EdDSA, ES256, and RS256 signing keys encrypted with row-bound AAD.
-	rsaKP, err := crypto.GenerateSigningKey(crypto.AlgRS256)
-	if err != nil {
-		return err
-	}
+	// Generate initial EdDSA and ES256 signing keys (plus RS256 only if opted in).
 	edKP, err := crypto.GenerateSigningKey(crypto.AlgEdDSA)
 	if err != nil {
 		return err
 	}
 	esKP, err := crypto.GenerateSigningKey(crypto.AlgES256)
-	if err != nil {
-		return err
-	}
-	rsaCT, err := env.EncryptJWK(rsaKP.KID, string(rsaKP.Alg), rsaKP.PrivateKeyPEM)
 	if err != nil {
 		return err
 	}
@@ -308,10 +300,6 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	keys := []storage.SigningKey{
 		{
-			KID: rsaKP.KID, Alg: string(rsaKP.Alg), Status: storage.KeyStatusActive,
-			PublicJWKJSON: rsaKP.PublicJWKJSON, PrivateKeyCiphertext: rsaCT, CreatedAt: now,
-		},
-		{
 			KID: edKP.KID, Alg: string(edKP.Alg), Status: storage.KeyStatusActive,
 			PublicJWKJSON: edKP.PublicJWKJSON, PrivateKeyCiphertext: edCT, CreatedAt: now,
 		},
@@ -319,6 +307,22 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 			KID: esKP.KID, Alg: string(esKP.Alg), Status: storage.KeyStatusActive,
 			PublicJWKJSON: esKP.PublicJWKJSON, PrivateKeyCiphertext: esCT, CreatedAt: now,
 		},
+	}
+	var rsaKID string
+	if cfg.Security.EnableLegacyRS256 {
+		rsaKP, err := crypto.GenerateSigningKey(crypto.AlgRS256)
+		if err != nil {
+			return err
+		}
+		rsaCT, err := env.EncryptJWK(rsaKP.KID, string(rsaKP.Alg), rsaKP.PrivateKeyPEM)
+		if err != nil {
+			return err
+		}
+		keys = append(keys, storage.SigningKey{
+			KID: rsaKP.KID, Alg: string(rsaKP.Alg), Status: storage.KeyStatusActive,
+			PublicJWKJSON: rsaKP.PublicJWKJSON, PrivateKeyCiphertext: rsaCT, CreatedAt: now,
+		})
+		rsaKID = rsaKP.KID
 	}
 	invite := storage.Invitation{
 		ID:           crypto.NewUUIDv7(),
@@ -332,9 +336,11 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 
 	enrollURL := cfg.Issuer + "/enroll?token=" + rawInvite
 	fmt.Fprintf(stdout, "LockPin bootstrapped successfully.\n")
-	fmt.Fprintf(stdout, "RS256 KID: %s\n", rsaKP.KID)
 	fmt.Fprintf(stdout, "EdDSA KID: %s\n", edKP.KID)
 	fmt.Fprintf(stdout, "ES256 KID: %s\n", esKP.KID)
+	if rsaKID != "" {
+		fmt.Fprintf(stdout, "RS256 KID: %s\n", rsaKID)
+	}
 	fmt.Fprintf(stdout, "Admin enrollment URL (single-use, expires in 15m):\n%s\n", enrollURL)
 	return nil
 }
@@ -361,6 +367,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	defer store.Close()
 
 	km := oidc.NewKeyManager(store, env, cfg.Issuer)
+	km.SetLegacyRS256(cfg.Security.EnableLegacyRS256)
 	if err := km.VerifyStartup(ctx); err != nil {
 		return fmt.Errorf("signing key verification failed (check master key): %w", err)
 	}
@@ -540,6 +547,7 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 	defer store.Close()
 
 	km := oidc.NewKeyManager(store, env, cfg.Issuer)
+	km.SetLegacyRS256(cfg.Security.EnableLegacyRS256)
 	if err := km.VerifyStartup(ctx); err != nil {
 		return fmt.Errorf("backup key verification failed: %w", err)
 	}
@@ -547,7 +555,7 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Backup verified OK (%d signing keys; master key decrypts active RS256 & EdDSA keys).\n", len(keys))
+	fmt.Fprintf(stdout, "Backup verified OK (%d signing keys; master key decrypts active keys: %s).\n", len(keys), strings.Join(km.ActiveAlgorithms(), ", "))
 	return nil
 }
 
@@ -605,10 +613,11 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "[OK] storage initialized (schema version %d)\n", ver)
 
 	km := oidc.NewKeyManager(store, env, cfg.Issuer)
+	km.SetLegacyRS256(cfg.Security.EnableLegacyRS256)
 	if err := km.VerifyStartup(ctx); err != nil {
 		return fmt.Errorf("[FAIL] signing keys: %w", err)
 	}
-	fmt.Fprintf(stdout, "[OK] active RS256 and EdDSA signing keys decrypt cleanly\n")
+	fmt.Fprintf(stdout, "[OK] active signing keys decrypt cleanly (%s)\n", strings.Join(km.ActiveAlgorithms(), ", "))
 
 	// Security & Trust posture checks (mirrors /about live runtime attestations).
 	warnings := 0

@@ -70,7 +70,7 @@ lockpin/
 ## 3. Configuration & CLI Contract
 
 ### 3.1 CLI Subcommands
-* `lockpin bootstrap [--config lockpin.yaml]` — Acquires storage lock, verifies the database is uninitialized, runs initial schema migrations, generates initial encrypted `RS256` (2048/3072-bit) and `EdDSA` (`Ed25519`) signing keys, creates an initial single-use 15-minute admin enrollment token, writes the enrollment URL to `stdout`, and exits. Fails if storage is already initialized.
+* `lockpin bootstrap [--config lockpin.yaml]` — Acquires storage lock, verifies the database is uninitialized, runs initial schema migrations, generates initial encrypted `EdDSA` (`Ed25519`) and `ES256` (ECDSA P-256) signing keys (plus `RS256` only when `security.enable_legacy_rs256` / `ENABLE_LEGACY_RS256=true` is set), creates an initial single-use 15-minute admin enrollment token, writes the enrollment URL to `stdout`, and exits. Fails if storage is already initialized.
 * `lockpin serve [--config lockpin.yaml]` — Verifies storage is already bootstrapped and schema version matches (or applies safe forward point-migrations if explicitly configured), verifies master key decryption against active signing keys, starts the outbox worker, and serves HTTP. **Fails closed immediately** if the database is empty, missing, locked, or unmigrated.
 * `lockpin migrate [--config lockpin.yaml]` — Applies pending forward database schema migrations idempotently up to the binary's expected version and prints previous and current schema versions.
 * `lockpin backup [--config lockpin.yaml] --out <path>` — Produces a consistent **offline** backup for `decentdb` (`Checkpoint` + `SaveAs`; stop `lockpin serve` first due to the exclusive `flock`). For an online backup of a running DecentDB instance, use `POST /api/v1/admin/backup` (Admin → Overview). For `postgres`, checks `pg_dump` availability and prints the recommended command.
@@ -101,6 +101,7 @@ security:
   admin_mfa_max_age: "1h"
   admin_sensitive_mfa_max_age: "15m"
   account_reauth_window: "10m"
+  enable_legacy_rs256: false             # Opt-in only (ENABLE_LEGACY_RS256 / LOCKPIN_ENABLE_LEGACY_RS256)
   personas_enabled: false                # Hard v1 kill-switch; reserved for v2 non-prod Persona Mode
   password_min_length: 12
   argon2_memory_kib: 65536

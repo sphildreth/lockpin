@@ -104,7 +104,7 @@ func TestCLIBootstrapDoctorBackupVerifyAndNotices_T13_T24(t *testing.T) {
 	if err := run([]string{"doctor"}, &out, &errBuf); err != nil {
 		t.Fatalf("doctor failed: %v", err)
 	}
-	if !strings.Contains(out.String(), "[OK] active RS256 and EdDSA signing keys decrypt cleanly") {
+	if !strings.Contains(out.String(), "[OK] active signing keys decrypt cleanly (EdDSA, ES256)") {
 		t.Fatalf("unexpected doctor output: %s", out.String())
 	}
 

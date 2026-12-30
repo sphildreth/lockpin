@@ -52,7 +52,7 @@ type AssuranceResult struct {
 func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now time.Time) AssuranceResult {
 	switch app.AssurancePolicy {
 	case storage.AssurancePasskeyRequired:
-		if sess.LastWebAuthnAt == nil || !containsAMR(sess.AMR, "hwk") || (!containsAMR(sess.AMR, "user") && !containsAMR(sess.AMR, "pwd")) {
+		if sess.LastWebAuthnAt == nil || (!containsAMR(sess.AMR, "hwk") && !containsAMR(sess.AMR, "swk")) || (!containsAMR(sess.AMR, "user") && !containsAMR(sess.AMR, "pwd")) {
 			return AssuranceResult{Satisfied: false, RequiredStep: "step_up_passkey", Reason: "passkey_required"}
 		}
 		if app.MaxAuthAgeSeconds != nil && *app.MaxAuthAgeSeconds > 0 {

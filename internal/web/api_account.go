@@ -687,7 +687,7 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 		writeAPIError(w, http.StatusBadRequest, "re-auth transaction expired")
 		return
 	}
-	_, userVerified, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r)
+	cred, userVerified, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r)
 	if err != nil {
 		reasonCode := "webauthn_failed"
 		severity := "warning"
@@ -738,8 +738,23 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
 
-	if !sessionContainsAMR(sess.AMR, "hwk") {
-		sess.AMR = append(sess.AMR, "hwk")
+	cleanedAMR := make([]string, 0, len(sess.AMR)+3)
+	for _, a := range sess.AMR {
+		if a != "be0" && a != "be1" {
+			cleanedAMR = append(cleanedAMR, a)
+		}
+	}
+	sess.AMR = cleanedAMR
+	if cred.BackupEligible {
+		if !sessionContainsAMR(sess.AMR, "swk") {
+			sess.AMR = append(sess.AMR, "swk")
+		}
+		sess.AMR = append(sess.AMR, "be1")
+	} else {
+		if !sessionContainsAMR(sess.AMR, "hwk") {
+			sess.AMR = append(sess.AMR, "hwk")
+		}
+		sess.AMR = append(sess.AMR, "be0")
 	}
 	if userVerified && !sessionContainsAMR(sess.AMR, "user") {
 		sess.AMR = append(sess.AMR, "user")

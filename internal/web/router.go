@@ -55,6 +55,7 @@ type OIDCAdapter interface {
 	HandleUserInfo(w http.ResponseWriter, r *http.Request)
 	HandleEndSession(w http.ResponseWriter, r *http.Request)
 	RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error)
+	ActiveSigningAlgorithms() []string
 }
 
 // ServerDeps holds explicit dependencies injected from cmd/lockpin.

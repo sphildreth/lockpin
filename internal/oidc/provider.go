@@ -80,6 +80,10 @@ func NewProvider(
 // HandleDiscovery serves GET /.well-known/openid-configuration.
 func (p *Provider) HandleDiscovery(w http.ResponseWriter, _ *http.Request) {
 	iss := p.cfg.Issuer
+	algs := p.keys.ActiveAlgorithms()
+	if len(algs) == 0 {
+		algs = []string{"EdDSA", "ES256"}
+	}
 	doc := zoidc.DiscoveryConfiguration{
 		Issuer:                            iss,
 		AuthorizationEndpoint:             iss + "/oidc/authorize",
@@ -89,7 +93,7 @@ func (p *Provider) HandleDiscovery(w http.ResponseWriter, _ *http.Request) {
 		EndSessionEndpoint:                iss + "/oidc/end_session",
 		ResponseTypesSupported:            []string{"code"},
 		SubjectTypesSupported:             []string{"public"},
-		IDTokenSigningAlgValuesSupported:  []string{"EdDSA", "ES256", "RS256"},
+		IDTokenSigningAlgValuesSupported:  algs,
 		ScopesSupported:                   []string{"openid", "profile", "email", "offline_access", "groups", "roles"},
 		TokenEndpointAuthMethodsSupported: []zoidc.AuthMethod{zoidc.AuthMethodBasic, zoidc.AuthMethodPost, zoidc.AuthMethodNone},
 		ClaimsSupported:                   []string{"sub", "iss", "aud", "exp", "iat", "auth_time", "amr", "preferred_username", "name", "email", "email_verified", "groups", "roles", "oid", "tid", "scp", "act"},

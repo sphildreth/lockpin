@@ -623,17 +623,18 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		return AuthResult{}, err
 	}
 	var p storage.Principal
+	var cred storage.WebAuthnCredential
 	var userVerified bool
 	if tx.AuthenticatedPrincipalID != "" {
 		p, err = s.dir.GetPrincipal(ctx, tx.AuthenticatedPrincipalID)
 		if err != nil {
 			return AuthResult{}, err
 		}
-		if _, userVerified, err = s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r); err != nil {
+		if cred, userVerified, err = s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r); err != nil {
 			return AuthResult{}, err
 		}
 	} else {
-		p, _, userVerified, err = s.webauthn.FinishDiscoverableLogin(ctx, tx.WebAuthnSessionJSON, r)
+		p, cred, userVerified, err = s.webauthn.FinishDiscoverableLogin(ctx, tx.WebAuthnSessionJSON, r)
 		if err != nil {
 			return AuthResult{}, err
 		}
@@ -645,7 +646,19 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		return AuthResult{}, storage.ErrPrincipalDisabled
 	}
 
-	amr := appendUnique(tx.CompletedAMR, "hwk")
+	amr := make([]string, 0, len(tx.CompletedAMR)+3)
+	for _, a := range tx.CompletedAMR {
+		if a != "be0" && a != "be1" {
+			amr = append(amr, a)
+		}
+	}
+	if cred.BackupEligible {
+		amr = appendUnique(amr, "swk")
+		amr = appendUnique(amr, "be1")
+	} else {
+		amr = appendUnique(amr, "hwk")
+		amr = appendUnique(amr, "be0")
+	}
 	if userVerified {
 		amr = appendUnique(amr, "user")
 	}
@@ -658,7 +671,13 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 	if activeSess != nil && activeSess.SubjectPrincipalID == p.ID {
 		// Step-up on an existing session rotates the session token to prevent session fixation.
 		updatedSess := *activeSess
-		updatedSess.AMR = mergeAMR(updatedSess.AMR, amr)
+		cleaned := make([]string, 0, len(updatedSess.AMR))
+		for _, a := range updatedSess.AMR {
+			if a != "be0" && a != "be1" {
+				cleaned = append(cleaned, a)
+			}
+		}
+		updatedSess.AMR = mergeAMR(cleaned, amr)
 		if satisfiedMFA || contains(updatedSess.AMR, "pwd") {
 			updatedSess.LastMFAAt = &now
 		}

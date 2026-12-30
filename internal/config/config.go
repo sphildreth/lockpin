@@ -146,6 +146,7 @@ type SecurityConfig struct {
 	AdminMFAMaxAge          Duration        `yaml:"admin_mfa_max_age"`
 	AdminSensitiveMFAMaxAge Duration        `yaml:"admin_sensitive_mfa_max_age"`
 	AccountReauthWindow     Duration        `yaml:"account_reauth_window"`
+	EnableLegacyRS256       bool            `yaml:"enable_legacy_rs256"`
 	PersonasEnabled         bool            `yaml:"personas_enabled"`
 	PasswordMinLength       int             `yaml:"password_min_length"`
 	Argon2MemoryKiB         uint32          `yaml:"argon2_memory_kib"`
@@ -310,6 +311,12 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid LOCKPIN_SESSION_MAX_LIFETIME: %w", err)
 		}
 		cfg.Security.SessionMaxLifetime = Duration(d)
+	} else if v, ok := os.LookupEnv("SESSION_TTL"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid SESSION_TTL: %w", err)
+		}
+		cfg.Security.SessionMaxLifetime = Duration(d)
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_REQUIRE_MFA"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
@@ -338,6 +345,19 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_REAUTH_WINDOW: %w", err)
 		}
 		cfg.Security.AccountReauthWindow = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ENABLE_LEGACY_RS256"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ENABLE_LEGACY_RS256: %w", err)
+		}
+		cfg.Security.EnableLegacyRS256 = b
+	} else if v, ok := os.LookupEnv("ENABLE_LEGACY_RS256"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid ENABLE_LEGACY_RS256: %w", err)
+		}
+		cfg.Security.EnableLegacyRS256 = b
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_PERSONAS_ENABLED"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
