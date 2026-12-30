@@ -9,7 +9,7 @@ import (
 
 // LatestSchemaVersion is the canonical schema version implemented by both
 // storage providers.
-const LatestSchemaVersion = 3
+const LatestSchemaVersion = 4
 
 // Provider exposes LockPin's outcome-oriented persistence operations.
 // Implementations MUST keep all database/sql and driver imports private,
@@ -124,4 +124,9 @@ type Provider interface {
 	CheckAuthLockout(ctx context.Context, lockKey string, now time.Time) (locked bool, retryAfter time.Duration, err error)
 	RecordAuthFailure(ctx context.Context, params AuthFailureParams) (lockedNow bool, retryAfter time.Duration, err error)
 	ResetAuthLockout(ctx context.Context, lockKey string) error
+
+	// Emergency Lockdown ("Deadbolt Mode" / auth_lockdown_mode)
+	GetLockdownState(ctx context.Context) (LockdownState, error)
+	GetLockdownStats(ctx context.Context, now time.Time) (LockdownStats, error)
+	SetLockdownState(ctx context.Context, params SetLockdownParams) (SetLockdownResult, error)
 }

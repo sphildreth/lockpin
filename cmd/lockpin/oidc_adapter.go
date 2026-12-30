@@ -43,3 +43,6 @@ func (a *oidcWebAdapter) RotateSigningKey(ctx context.Context, alg string, verif
 func (a *oidcWebAdapter) ActiveSigningAlgorithms() []string {
 	return a.keys.ActiveAlgorithms()
 }
+func (a *oidcWebAdapter) ReloadSigningKeys(ctx context.Context) error {
+	return a.keys.Reload(ctx, time.Now().UTC())
+}

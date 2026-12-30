@@ -36,6 +36,9 @@ var migration002SQL string
 //go:embed migrations/003_security_invariants.sql
 var migration003SQL string
 
+//go:embed migrations/004_emergency_lockdown.sql
+var migration004SQL string
+
 var migrations = []struct {
 	version int
 	sql     string
@@ -43,6 +46,7 @@ var migrations = []struct {
 	{version: 1, sql: migration001SQL},
 	{version: 2, sql: migration002SQL},
 	{version: 3, sql: migration003SQL},
+	{version: 4, sql: migration004SQL},
 }
 
 // OpenOptions configures optional DecentDB engine parameters.
@@ -2607,6 +2611,186 @@ func (s *Store) ResetAuthLockout(ctx context.Context, lockKey string) error {
 	defer s.lockTx()()
 	_, err := s.db.ExecContext(ctx, `DELETE FROM auth_lockouts WHERE lock_key=$1`, lockKey)
 	return err
+}
+
+func (s *Store) GetLockdownState(ctx context.Context) (storage.LockdownState, error) {
+	defer s.lockTx()()
+	var st storage.LockdownState
+	var engaged sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT mode, reason, actor, source, engaged_at, updated_at FROM system_lockdown WHERE id = 1`).
+		Scan(&st.Mode, &st.Reason, &st.Actor, &st.Source, &engaged, &st.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storage.LockdownState{Mode: storage.LockdownNormal}, nil
+	}
+	if err != nil {
+		return storage.LockdownState{}, err
+	}
+	if st.Mode == "" {
+		st.Mode = storage.LockdownNormal
+	}
+	st.EngagedAt = fromNullTime(engaged)
+	st.UpdatedAt = st.UpdatedAt.UTC()
+	return st, nil
+}
+
+func (s *Store) GetLockdownStats(ctx context.Context, now time.Time) (storage.LockdownStats, error) {
+	defer s.lockTx()()
+	now = now.UTC().Truncate(time.Microsecond)
+	var stats storage.LockdownStats
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM browser_sessions WHERE revoked_at IS NULL AND expires_at > $1`, now).Scan(&stats.ActiveSessions); err != nil {
+		return storage.LockdownStats{}, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oidc_grants WHERE revoked_at IS NULL AND expires_at > $1`, now).Scan(&stats.ActiveRefreshGrants); err != nil {
+		return storage.LockdownStats{}, err
+	}
+	return stats, nil
+}
+
+func (s *Store) SetLockdownState(ctx context.Context, params storage.SetLockdownParams) (storage.SetLockdownResult, error) {
+	switch params.Mode {
+	case storage.LockdownNormal, storage.LockdownFreeze, storage.LockdownEvacuate:
+	default:
+		return storage.SetLockdownResult{}, fmt.Errorf("invalid lockdown mode %q", params.Mode)
+	}
+	now := params.Now.UTC().Truncate(time.Microsecond)
+	if params.Now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Microsecond)
+	}
+
+	defer s.lockTx()()
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	exists := true
+	fromMode := storage.LockdownNormal
+	var prevEngaged sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT mode, engaged_at FROM system_lockdown WHERE id = 1`).Scan(&fromMode, &prevEngaged); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			exists = false
+			fromMode = storage.LockdownNormal
+		} else {
+			return storage.SetLockdownResult{}, err
+		}
+	}
+
+	var engagedAt *time.Time
+	if params.Mode != storage.LockdownNormal {
+		if fromMode == storage.LockdownNormal || params.Mode == storage.LockdownEvacuate || !prevEngaged.Valid {
+			t := now
+			engagedAt = &t
+		} else {
+			engagedAt = fromNullTime(prevEngaged)
+		}
+	}
+
+	if !exists {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO system_lockdown (id, mode, reason, actor, source, engaged_at, updated_at) VALUES (1, $1, $2, $3, $4, $5, $6)`,
+			params.Mode, params.Reason, params.Actor, params.Source, nullTime(engagedAt), now); err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+	} else {
+		if _, err := tx.ExecContext(ctx, `UPDATE system_lockdown SET mode=$1, reason=$2, actor=$3, source=$4, engaged_at=$5, updated_at=$6 WHERE id = 1`,
+			params.Mode, params.Reason, params.Actor, params.Source, nullTime(engagedAt), now); err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+	}
+
+	res := storage.SetLockdownResult{
+		FromMode: fromMode,
+		State: storage.LockdownState{
+			Mode:      params.Mode,
+			Reason:    params.Reason,
+			Actor:     params.Actor,
+			Source:    params.Source,
+			EngagedAt: engagedAt,
+			UpdatedAt: now,
+		},
+	}
+
+	if params.Mode == storage.LockdownEvacuate || (params.Mode == storage.LockdownFreeze && params.RevokeSessions) {
+		revReason := "emergency_freeze"
+		if params.Mode == storage.LockdownEvacuate {
+			revReason = "emergency_evacuation"
+		}
+		sr, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at = $1 WHERE revoked_at IS NULL`, now)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.SessionsRevoked, _ = sr.RowsAffected()
+
+		gr, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at = $1, revocation_reason = $2 WHERE revoked_at IS NULL`, now, revReason)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.GrantsRevoked, _ = gr.RowsAffected()
+	}
+
+	if params.Mode == storage.LockdownEvacuate {
+		pr, err := tx.ExecContext(ctx, `DELETE FROM pending_auth_transactions WHERE consumed_at IS NULL`)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.PendingTxPurged, _ = pr.RowsAffected()
+
+		cr, err := tx.ExecContext(ctx, `DELETE FROM oidc_auth_codes WHERE consumed_at IS NULL`)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.AuthCodesPurged, _ = cr.RowsAffected()
+
+		kr, err := tx.ExecContext(ctx, `UPDATE signing_keys SET status = 'retired', rotated_at = $1, expires_at = $1 WHERE status != 'retired'`, now)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.SigningKeysRetired, _ = kr.RowsAffected()
+
+		for _, k := range params.ReplacementKeys {
+			createdAt := k.CreatedAt.UTC().Truncate(time.Microsecond)
+			if k.CreatedAt.IsZero() {
+				createdAt = now
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO signing_keys (kid, alg, status, public_jwk_json, private_key_ciphertext, created_at, rotated_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,NULL,NULL)`,
+				k.KID, k.Alg, storage.KeyStatusActive, k.PublicJWKJSON, k.PrivateKeyCiphertext, createdAt); err != nil {
+				return storage.SetLockdownResult{}, err
+			}
+			res.SigningKeysInstalled++
+		}
+	}
+
+	meta := mustJSON(map[string]any{
+		"severity":               "CRITICAL",
+		"from_mode":              res.FromMode,
+		"to_mode":                params.Mode,
+		"actor":                  params.Actor,
+		"source":                 params.Source,
+		"reason":                 params.Reason,
+		"sessions_revoked":       res.SessionsRevoked,
+		"grants_revoked":         res.GrantsRevoked,
+		"pending_tx_purged":      res.PendingTxPurged,
+		"auth_codes_purged":      res.AuthCodesPurged,
+		"signing_keys_retired":   res.SigningKeysRetired,
+		"signing_keys_installed": res.SigningKeysInstalled,
+	}, "{}")
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID:               crypto.NewUUIDv7(),
+		OccurredAt:       now,
+		EventType:        "security.lockdown_changed",
+		ActorPrincipalID: params.ActorPrincipalID,
+		IPAddr:           params.Source,
+		Outcome:          storage.AuditOutcomeSuccess,
+		ReasonCode:       params.Mode,
+		MetadataJSON:     meta,
+	}); err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+	return res, nil
 }
 
 func containsStr(slice []string, target string) bool {

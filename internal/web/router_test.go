@@ -1827,6 +1827,9 @@ func (a testOIDCAdapter) RotateSigningKey(ctx context.Context, alg string, verif
 func (a testOIDCAdapter) ActiveSigningAlgorithms() []string {
 	return a.keys.ActiveAlgorithms()
 }
+func (a testOIDCAdapter) ReloadSigningKeys(ctx context.Context) error {
+	return a.keys.Reload(ctx, time.Now().UTC())
+}
 
 func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 	ctx := context.Background()

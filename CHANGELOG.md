@@ -21,6 +21,24 @@ date or duration estimates.
   / `LOCKPIN_DECENTDB_ENCRYPT=true`, using a domain-separated HKDF-SHA256 subkey
   (`lockpin-decentdb-tde-v1`) derived from `LOCKPIN_MASTER_KEY_FILE` (encrypting
   `.ddb`, WAL, and backups with XChaCha20-Poly1305).
+- Two-stage Emergency Lockdown ("Deadbolt Mode" / `auth_lockdown_mode`:
+  `normal`, `freeze`, `evacuate`) persisted in schema v4 (`system_lockdown`
+  and `oidc_grants.revocation_reason`) across both DecentDB and PostgreSQL:
+  - High-priority lockdown middleware blocking `/login`, `/authorize`, `/token`,
+    `/userinfo`, `/auth/forward`, and `/api/v1/auth/*` with neutral `503`
+    responses (`Retry-After: 300`, `Cache-Control: no-store`,
+    `Pragma: no-cache`, zero incident detail leakage) while preserving
+    `/healthz`, OIDC discovery, logout, and `no-store, max-age=0` JWKS.
+  - Level 2 (`evacuate`) atomically revokes all browser sessions and refresh
+    token families, purges unconsumed auth codes and pending transactions,
+    rotates signing keys, and removes pre-evacuation keys from JWKS.
+  - Out-of-band CLI escape hatch (`lockpin lockdown status|lift|freeze|evacuate`
+    and `lockpin admin lockdown` alias) working over a `0600` local Unix control
+    socket or directly against the DB, plus `lockpin serve --lift-lockdown-on-boot`
+    / `LOCKPIN_EMERGENCY_LIFT_ON_BOOT=true` (surfaced as `Degraded` on `/about`
+    until unset).
+  - Admin UI "Emergency Lockdown (Deadbolt Mode)" card and confirmation modal
+    with pre-flight CLI recovery command and 5-minute step-up enforcement.
 - Two-tier "About & Security Posture" transparency system enforcing a strict
   Zero-Reconnaissance Policy via separate DTOs: Tier 1 unauthenticated footer
   and modal (`GET /api/about/public`) on `/login`, `/consent`, `/enroll`, and

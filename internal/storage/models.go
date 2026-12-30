@@ -46,6 +46,53 @@ const (
 	AuditOutcomeError   = "error"
 )
 
+// Emergency lockdown modes (auth_lockdown_mode).
+const (
+	LockdownNormal   = "normal"
+	LockdownFreeze   = "freeze"
+	LockdownEvacuate = "evacuate"
+)
+
+// LockdownState holds the persisted global auth_lockdown_mode state.
+type LockdownState struct {
+	Mode      string     `json:"mode"`
+	Reason    string     `json:"reason"`
+	Actor     string     `json:"actor"`
+	Source    string     `json:"source"`
+	EngagedAt *time.Time `json:"engaged_at,omitempty"`
+	UpdatedAt time.Time  `json:"updated_at"`
+}
+
+// LockdownStats holds live counts of active sessions and refresh token families.
+type LockdownStats struct {
+	ActiveSessions      int `json:"active_sessions"`
+	ActiveRefreshGrants int `json:"active_refresh_grants"`
+}
+
+// SetLockdownParams describes an atomic auth_lockdown_mode transition.
+type SetLockdownParams struct {
+	Mode             string
+	Reason           string
+	Actor            string
+	ActorPrincipalID string
+	Source           string
+	RevokeSessions   bool
+	ReplacementKeys  []SigningKey
+	Now              time.Time
+}
+
+// SetLockdownResult reports the transition outcome and affected record counts.
+type SetLockdownResult struct {
+	FromMode             string        `json:"from_mode"`
+	State                LockdownState `json:"state"`
+	SessionsRevoked      int64         `json:"sessions_revoked"`
+	GrantsRevoked        int64         `json:"grants_revoked"`
+	PendingTxPurged      int64         `json:"pending_tx_purged"`
+	AuthCodesPurged      int64         `json:"auth_codes_purged"`
+	SigningKeysRetired   int64         `json:"signing_keys_retired"`
+	SigningKeysInstalled int           `json:"signing_keys_installed"`
+}
+
 // Principal represents an immutable internal LockPin identity subject.
 type Principal struct {
 	ID            string

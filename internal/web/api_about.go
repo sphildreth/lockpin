@@ -363,26 +363,36 @@ func (s *Server) buildAttestationGroups(ctx context.Context) []postureGroupDTO {
 		proxyCheck.Detail = "Explicit Allowlist Enforced"
 	}
 
-	credProxyGroup := postureGroupDTO{
-		ID:    "credential_proxy",
-		Title: "Credential & Proxy Defenses",
-		Checks: []postureCheckDTO{
-			kdfCheck,
-			{
-				ID:     "constant_time_verify",
-				Label:  "Constant-Time Verification",
-				Status: postureEnforced,
-				Detail: "Constant-time comparison used for secret and token checks",
-			},
-			webauthnCheck,
-			{
-				ID:     "forward_auth_header_stripping",
-				Label:  "Forward-Auth Header Stripping",
-				Status: postureEnforced,
-				Detail: "Inbound client identity headers stripped before evaluation",
-			},
-			proxyCheck,
+	credChecks := []postureCheckDTO{
+		kdfCheck,
+		{
+			ID:     "constant_time_verify",
+			Label:  "Constant-Time Verification",
+			Status: postureEnforced,
+			Detail: "Constant-time comparison used for secret and token checks",
 		},
+		webauthnCheck,
+		{
+			ID:     "forward_auth_header_stripping",
+			Label:  "Forward-Auth Header Stripping",
+			Status: postureEnforced,
+			Detail: "Inbound client identity headers stripped before evaluation",
+		},
+		proxyCheck,
+	}
+	if s.lockdown != nil && s.lockdown.BootOverrideActive() {
+		credChecks = append(credChecks, postureCheckDTO{
+			ID:     "emergency_lift_override",
+			Label:  "Emergency Boot Lift Override",
+			Status: postureDegraded,
+			Detail: "Degraded: Emergency Lift Env Override Still Set (unset LOCKPIN_EMERGENCY_LIFT_ON_BOOT after recovery)",
+		})
+	}
+
+	credProxyGroup := postureGroupDTO{
+		ID:     "credential_proxy",
+		Title:  "Credential & Proxy Defenses",
+		Checks: credChecks,
 	}
 
 	return []postureGroupDTO{transportGroup, oidcGroup, cryptoGroup, credProxyGroup}

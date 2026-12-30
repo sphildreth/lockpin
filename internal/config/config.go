@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -85,6 +86,7 @@ func (d Duration) Std() time.Duration {
 // LoadOptions carries explicit runtime flags that are never accepted from YAML.
 type LoadOptions struct {
 	DevInsecureLocalhost bool
+	EmergencyLiftOnBoot  bool
 }
 
 // DefaultTelegramEvents returns the default allowlist of alertable security events.
@@ -98,6 +100,7 @@ func DefaultTelegramEvents() []string {
 		"credential.changed",
 		"admin.sessions.revoke_all",
 		"signing_key.rotated",
+		"security.lockdown_changed",
 	}
 }
 
@@ -105,6 +108,7 @@ func DefaultTelegramEvents() []string {
 type Config struct {
 	Issuer         string              `yaml:"issuer"`
 	ListenAddr     string              `yaml:"listen_addr"`
+	ControlSocket  string              `yaml:"control_socket"`
 	TrustedProxies []string            `yaml:"trusted_proxies"`
 	Security       SecurityConfig      `yaml:"security"`
 	Storage        StorageConfig       `yaml:"storage"`
@@ -114,6 +118,7 @@ type Config struct {
 
 	// Derived / runtime-only fields (never deserialized from YAML).
 	DevInsecureLocalhost bool           `yaml:"-"`
+	EmergencyLiftOnBoot  bool           `yaml:"-"`
 	TrustedProxyPrefixes []netip.Prefix `yaml:"-"`
 	issuerURL            *url.URL
 }
@@ -246,6 +251,7 @@ type SMTPConfig struct {
 func Load(path string, opts LoadOptions) (*Config, error) {
 	cfg := &Config{
 		DevInsecureLocalhost: opts.DevInsecureLocalhost,
+		EmergencyLiftOnBoot:  opts.EmergencyLiftOnBoot,
 	}
 
 	if path != "" {
@@ -275,6 +281,18 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_LISTEN_ADDR"); ok {
 		cfg.ListenAddr = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_CONTROL_SOCKET"); ok {
+		cfg.ControlSocket = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_EMERGENCY_LIFT_ON_BOOT"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_EMERGENCY_LIFT_ON_BOOT: %w", err)
+		}
+		if b {
+			cfg.EmergencyLiftOnBoot = true
+		}
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_TRUSTED_PROXIES"); ok {
 		trimmed := strings.TrimSpace(v)
@@ -814,6 +832,18 @@ func isLoopbackHostname(host string) bool {
 	}
 	addr, err := netip.ParseAddr(h)
 	return err == nil && addr.IsLoopback()
+}
+
+// EffectiveControlSocket returns the Unix domain socket path for out-of-band
+// local CLI control of Emergency Lockdown.
+func (c *Config) EffectiveControlSocket() string {
+	if strings.TrimSpace(c.ControlSocket) != "" {
+		return strings.TrimSpace(c.ControlSocket)
+	}
+	if c.Storage.Provider == ProviderDecentDB && strings.TrimSpace(c.Storage.DecentDB.Path) != "" {
+		return filepath.Join(filepath.Dir(c.Storage.DecentDB.Path), "lockpin.ctl.sock")
+	}
+	return ""
 }
 
 // IsTrustedProxy reports whether addr falls within any configured trusted_proxies CIDR.

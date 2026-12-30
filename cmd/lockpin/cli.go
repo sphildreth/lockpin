@@ -81,9 +81,13 @@ that the master key decrypts active signing keys (EdDSA/ES256, plus RS256 when o
 background outbox dispatcher, and serves OIDC, Forward Auth, REST APIs, and the
 embedded React + Mantine SPA with graceful SIGINT/SIGTERM shutdown. Fails closed
 if the database is missing, empty, locked, or unreachable.`,
-			Flags: addCommonConfigFlags,
+			Flags: func(fs *flag.FlagSet) {
+				addCommonConfigFlags(fs)
+				fs.Bool("lift-lockdown-on-boot", false, "lift any active freeze/evacuate lockdown on startup")
+			},
 			Examples: []string{
 				"lockpin serve --config /etc/lockpin/lockpin.yaml",
+				"lockpin serve --lift-lockdown-on-boot --config /etc/lockpin/lockpin.yaml",
 				"lockpin serve --dev-insecure-localhost",
 			},
 			EnvVars: commonEnvVars,
@@ -216,6 +220,48 @@ and which storage providers are compiled into this binary.`,
 				"lockpin version --short",
 			},
 			Run: cmdVersion,
+		},
+		{
+			Name:    "lockdown",
+			Summary: "Inspect, engage, or lift Emergency Lockdown (Deadbolt Mode) out-of-band",
+			Usage:   "lockpin lockdown <status|lift|freeze|evacuate> [flags]",
+			Description: `Out-of-band CLI escape hatch operating directly against the configured database
+or the running daemon's 0600 local Unix control socket (never requires HTTP/OIDC):
+  status    Print current auth_lockdown_mode, metadata, active KIDs, and counts (--json supported)
+  lift      Restore normal operation (idempotent; default reason provided)
+  freeze    Engage Level 1 Auth Freeze (optional --revoke-sessions)
+  evacuate  Engage Level 2 Hard Evacuation (wipes all sessions/tokens and rotates signing keys; requires --yes/--confirm non-interactively)
+
+Also aliased as "lockpin admin lockdown ...".`,
+			Flags: func(fs *flag.FlagSet) {
+				addCommonConfigFlags(fs)
+				fs.Bool("json", false, "output status as JSON (status subcommand)")
+				fs.String("reason", "", "incident or recovery reason string")
+				fs.Bool("revoke-sessions", false, "revoke active sessions and refresh tokens (freeze subcommand)")
+				fs.Bool("yes", false, "confirm destructive evacuation non-interactively")
+				fs.Bool("confirm", false, "confirm destructive evacuation non-interactively")
+			},
+			Examples: []string{
+				"lockpin lockdown status --config /etc/lockpin/lockpin.yaml",
+				"lockpin lockdown lift --reason \"Incident resolved\" --config /etc/lockpin/lockpin.yaml",
+				"lockpin lockdown freeze --reason \"Investigating alert\" --config /etc/lockpin/lockpin.yaml",
+				"lockpin lockdown evacuate --reason \"Key compromise\" --yes --config /etc/lockpin/lockpin.yaml",
+			},
+			EnvVars: commonEnvVars,
+			Run:     cmdLockdown,
+		},
+		{
+			Name:    "admin",
+			Summary: "Admin CLI command alias (supports: lockpin admin lockdown ...)",
+			Usage:   "lockpin admin lockdown <status|lift|freeze|evacuate> [flags]",
+			Description: `Alias namespace providing "lockpin admin lockdown ..." identically to
+"lockpin lockdown ...".`,
+			Examples: []string{
+				"lockpin admin lockdown status --config /etc/lockpin/lockpin.yaml",
+				"lockpin admin lockdown lift --reason \"Incident resolved\" --config /etc/lockpin/lockpin.yaml",
+			},
+			EnvVars: commonEnvVars,
+			Run:     cmdAdmin,
 		},
 		{
 			Name:    "help",

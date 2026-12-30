@@ -6,6 +6,7 @@ import {
   Badge,
   Button,
   Card,
+  Checkbox,
   Code,
   Container,
   Divider,
@@ -34,6 +35,7 @@ import {
   IconInfoCircle,
   IconKey,
   IconLayoutDashboard,
+  IconLock,
   IconRefresh,
   IconShieldCheck,
   IconTrash,
@@ -166,6 +168,19 @@ interface OverviewData {
   }>;
 }
 
+interface LockdownStatus {
+  mode: 'normal' | 'freeze' | 'evacuate';
+  reason: string;
+  actor: string;
+  source: string;
+  engaged_at?: string;
+  updated_at: string;
+  boot_override_active: boolean;
+  active_sessions: number;
+  active_refresh_grants: number;
+  active_kids: string[];
+}
+
 function formatUptime(sec: number): string {
   if (sec < 60) return `${sec}s`;
   const m = Math.floor(sec / 60);
@@ -261,6 +276,14 @@ export function AdminPage() {
   const [purgeAuditOpen, setPurgeAuditOpen] = useState(false);
   const [purgingAudit, setPurgingAudit] = useState(false);
 
+  // Emergency Lockdown (Deadbolt Mode) state
+  const [lockdown, setLockdown] = useState<LockdownStatus | null>(null);
+  const [lockdownModal, setLockdownModal] = useState<'freeze' | 'evacuate' | 'lift' | null>(null);
+  const [lockdownReason, setLockdownReason] = useState('');
+  const [lockdownRevokeSessions, setLockdownRevokeSessions] = useState(false);
+  const [lockdownConfirmText, setLockdownConfirmText] = useState('');
+  const [lockdownBusy, setLockdownBusy] = useState(false);
+
   useEffect(() => {
     void loadAll();
   }, []);
@@ -274,7 +297,7 @@ export function AdminPage() {
         return;
       }
       setCurrentAdminId(s.principal.id);
-      const [ov, p, g, a, k, au, pr] = await Promise.all([
+      const [ov, p, g, a, k, au, pr, ld] = await Promise.all([
         apiRequest<OverviewData>('/api/v1/admin/overview'),
         apiRequest<Principal[]>('/api/v1/admin/principals'),
         apiRequest<GroupRow[]>('/api/v1/admin/groups'),
@@ -287,6 +310,7 @@ export function AdminPage() {
             (auditSearch.trim() ? `&q=${encodeURIComponent(auditSearch.trim())}` : ''),
         ),
         apiRequest<PresetRow[]>('/api/v1/admin/presets'),
+        apiRequest<LockdownStatus>('/api/v1/admin/lockdown'),
       ]);
       setOverview(ov);
       setPrincipals(p || []);
@@ -295,8 +319,66 @@ export function AdminPage() {
       setKeys(k || []);
       setAudit(au || []);
       setPresets(pr || []);
+      setLockdown(ld);
     } catch (err) {
       setError(err instanceof ApiError ? err.message : 'Failed to load admin console');
+    }
+  }
+
+  async function onSubmitLockdown() {
+    if (!lockdownModal) return;
+    setError('');
+    setNotice('');
+    setLockdownBusy(true);
+    try {
+      if (lockdownModal === 'freeze') {
+        await apiRequest('/api/v1/admin/lockdown/freeze', {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: lockdownReason.trim(),
+            revoke_sessions: lockdownRevokeSessions,
+          }),
+        });
+        setNotice('Emergency Lockdown Level 1 (Auth Freeze) engaged.');
+        if (lockdownRevokeSessions) {
+          navigate('/login', { replace: true });
+          return;
+        }
+      } else if (lockdownModal === 'evacuate') {
+        await apiRequest('/api/v1/admin/lockdown/evacuate', {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: lockdownReason.trim(),
+            confirm: lockdownConfirmText.trim(),
+          }),
+        });
+        setLockdownModal(null);
+        navigate('/login', { replace: true });
+        return;
+      } else {
+        await apiRequest('/api/v1/admin/lockdown/lift', {
+          method: 'POST',
+          body: JSON.stringify({
+            reason: lockdownReason.trim(),
+          }),
+        });
+        setNotice('Emergency Lockdown lifted — normal operation restored.');
+      }
+      setLockdownModal(null);
+      setLockdownReason('');
+      setLockdownRevokeSessions(false);
+      setLockdownConfirmText('');
+      await loadAll();
+    } catch (err) {
+      if (err instanceof ApiError && err.code === 'admin_mfa_step_up_required') {
+        setLockdownModal(null);
+        setReauthOpen(true);
+        setReauthError(err.message);
+        return;
+      }
+      setError(err instanceof ApiError ? err.message : 'Lockdown transition failed');
+    } finally {
+      setLockdownBusy(false);
     }
   }
 
@@ -930,6 +1012,34 @@ export function AdminPage() {
       <AppShell.Main>
         <Container size="xl">
           <Stack gap="md">
+            {lockdown && lockdown.mode !== 'normal' && (
+              <Alert
+                color="red"
+                variant="filled"
+                icon={<IconLock size={18} />}
+                title={`Emergency Lockdown Active (${lockdown.mode === 'evacuate' ? 'LEVEL 2: EVACUATE' : 'LEVEL 1: AUTH FREEZE'})`}
+              >
+                <Group justify="space-between" align="center" wrap="wrap" gap="sm">
+                  <Text size="sm">
+                    {lockdown.reason || 'Authentication endpoints are halted.'}
+                    {lockdown.actor ? ` · Engaged by ${lockdown.actor}` : ''}
+                  </Text>
+                  <Button
+                    size="xs"
+                    variant="white"
+                    color="red"
+                    onClick={() => {
+                      setLockdownReason('');
+                      setLockdownConfirmText('');
+                      setLockdownRevokeSessions(false);
+                      setLockdownModal('lift');
+                    }}
+                  >
+                    Lift Lockdown
+                  </Button>
+                </Group>
+              </Alert>
+            )}
             {error && (
               <Alert color="red" role="alert" withCloseButton onClose={() => setError('')}>
                 <Stack gap="xs">
@@ -1050,6 +1160,98 @@ export function AdminPage() {
                         ))}
                       </Stack>
                     )}
+
+                    <Card withBorder radius="md" p="md">
+                      <Stack gap="sm">
+                        <Group justify="space-between" align="flex-start" wrap="wrap" gap="sm">
+                          <Stack gap={2}>
+                            <Group gap="xs">
+                              <IconLock size={18} />
+                              <Title order={5}>Emergency Lockdown (Deadbolt Mode)</Title>
+                              <Badge
+                                color={
+                                  lockdown?.mode === 'evacuate'
+                                    ? 'red'
+                                    : lockdown?.mode === 'freeze'
+                                      ? 'orange'
+                                      : 'teal'
+                                }
+                                variant="light"
+                              >
+                                {lockdown?.mode === 'evacuate'
+                                  ? 'EVACUATE (LEVEL 2)'
+                                  : lockdown?.mode === 'freeze'
+                                    ? 'FREEZE (LEVEL 1)'
+                                    : 'NORMAL'}
+                              </Badge>
+                            </Group>
+                            <Text size="xs" c="dimmed">
+                              Halt new authentications (Level 1) or wipe all sessions, revoke all
+                              refresh tokens, and rotate signing keys (Level 2). Requires fresh
+                              step-up verification (&lt;= 5 min).
+                            </Text>
+                          </Stack>
+                          <Group gap="xs">
+                            {lockdown?.mode === 'freeze' && (
+                              <Button
+                                size="xs"
+                                color="teal"
+                                variant="light"
+                                onClick={() => {
+                                  setLockdownReason('');
+                                  setLockdownConfirmText('');
+                                  setLockdownRevokeSessions(false);
+                                  setLockdownModal('lift');
+                                }}
+                              >
+                                Lift Lockdown
+                              </Button>
+                            )}
+                            <Button
+                              size="xs"
+                              color="orange"
+                              variant="light"
+                              disabled={lockdown?.mode === 'freeze'}
+                              onClick={() => {
+                                setLockdownReason('');
+                                setLockdownConfirmText('');
+                                setLockdownRevokeSessions(false);
+                                setLockdownModal('freeze');
+                              }}
+                            >
+                              Level 1: Auth Freeze
+                            </Button>
+                            <Button
+                              size="xs"
+                              color="red"
+                              onClick={() => {
+                                setLockdownReason('');
+                                setLockdownConfirmText('');
+                                setLockdownRevokeSessions(false);
+                                setLockdownModal('evacuate');
+                              }}
+                            >
+                              Level 2: Hard Evacuation
+                            </Button>
+                          </Group>
+                        </Group>
+                        {lockdown && (
+                          <Group gap="md" wrap="wrap">
+                            <Text size="xs" c="dimmed">
+                              Active sessions: <strong>{lockdown.active_sessions}</strong>
+                            </Text>
+                            <Text size="xs" c="dimmed">
+                              Active refresh grants: <strong>{lockdown.active_refresh_grants}</strong>
+                            </Text>
+                            {lockdown.boot_override_active && (
+                              <Badge color="orange" variant="outline" size="xs">
+                                LOCKPIN_EMERGENCY_LIFT_ON_BOOT active — unset after recovery
+                              </Badge>
+                            )}
+                          </Group>
+                        )}
+                      </Stack>
+                    </Card>
 
                     <SimpleGrid cols={{ base: 2, sm: 3, lg: 6 }} spacing="md">
                       <Paper withBorder p="md" radius="md">
@@ -2193,6 +2395,96 @@ export function AdminPage() {
               )}
             </Table.Tbody>
           </Table>
+        </Stack>
+      </Modal>
+
+      {/* Emergency Lockdown (Deadbolt Mode) Confirmation Modal */}
+      <Modal
+        opened={lockdownModal !== null}
+        onClose={() => setLockdownModal(null)}
+        title={
+          lockdownModal === 'evacuate'
+            ? 'Emergency Lockdown — Level 2: Hard Evacuation'
+            : lockdownModal === 'freeze'
+              ? 'Emergency Lockdown — Level 1: Auth Freeze'
+              : 'Lift Emergency Lockdown'
+        }
+        size="md"
+        centered
+      >
+        <Stack gap="md">
+          <Alert
+            color={lockdownModal === 'evacuate' ? 'red' : lockdownModal === 'freeze' ? 'orange' : 'teal'}
+            icon={<IconAlertTriangle size={16} />}
+            title={
+              lockdownModal === 'evacuate'
+                ? 'Destructive action — your admin session will be terminated'
+                : lockdownModal === 'freeze'
+                  ? 'Halts all new logins, authorizations, tokens, and forward-auth'
+                  : 'Restores normal authentication traffic'
+            }
+          >
+            {lockdownModal === 'evacuate'
+              ? 'Immediately revokes every browser session and refresh token family, purges pending auth codes/challenges, rotates signing keys, and removes pre-incident keys from JWKS. Web recovery is disabled — you must lift evacuation via the CLI escape hatch.'
+              : lockdownModal === 'freeze'
+                ? 'Blocks /login, /authorize, /token, /userinfo, and /auth/forward with neutral 503 responses. Existing valid admin sessions remain able to lift freeze unless you revoke sessions below.'
+                : 'Transitions auth_lockdown_mode back to normal so /login, /authorize, and /token resume immediately.'}
+          </Alert>
+
+          <Paper withBorder p="sm" radius="md">
+            <Stack gap={4}>
+              <Text size="xs" fw={600} tt="uppercase" c="dimmed">
+                Out-of-Band CLI Escape Hatch (Save Before Confirming)
+              </Text>
+              <Code block>lockpin lockdown lift --reason &quot;Incident resolved&quot;</Code>
+            </Stack>
+          </Paper>
+
+          <TextInput
+            label="Incident / Change Reason"
+            placeholder={
+              lockdownModal === 'lift' ? 'Incident resolved' : 'Describe why lockdown is being engaged'
+            }
+            value={lockdownReason}
+            onChange={(e) => setLockdownReason(e.currentTarget.value)}
+          />
+
+          {lockdownModal === 'freeze' && (
+            <Checkbox
+              label="Revoke active sessions & refresh tokens"
+              description="Optional: also terminate all existing sessions and refresh token families (including yours)."
+              checked={lockdownRevokeSessions}
+              onChange={(e) => setLockdownRevokeSessions(e.currentTarget.checked)}
+            />
+          )}
+
+          {lockdownModal === 'evacuate' && (
+            <TextInput
+              label='Type "EVACUATE" to confirm'
+              placeholder="EVACUATE"
+              value={lockdownConfirmText}
+              onChange={(e) => setLockdownConfirmText(e.currentTarget.value)}
+              required
+            />
+          )}
+
+          <Group justify="flex-end">
+            <Button variant="default" onClick={() => setLockdownModal(null)}>
+              Cancel
+            </Button>
+            <Button
+              color={lockdownModal === 'evacuate' ? 'red' : lockdownModal === 'freeze' ? 'orange' : 'teal'}
+              loading={lockdownBusy}
+              disabled={lockdownModal === 'evacuate' && lockdownConfirmText.trim() !== 'EVACUATE'}
+              onClick={() => void onSubmitLockdown()}
+            >
+              {lockdownModal === 'evacuate'
+                ? 'Execute Hard Evacuation'
+                : lockdownModal === 'freeze'
+                  ? 'Engage Auth Freeze'
+                  : 'Lift Lockdown'}
+            </Button>
+          </Group>
         </Stack>
       </Modal>
 

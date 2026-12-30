@@ -1000,6 +1000,10 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 			t.Fatalf("expected 0 listed audit events after purge, got %d err=%v", len(listed), err)
 		}
 	})
+
+	t.Run("EmergencyLockdown", func(t *testing.T) {
+		testEmergencyLockdown(t, newStore)
+	})
 }
 
 func testSigningKeys(t *testing.T) []storage.SigningKey {
@@ -1146,5 +1150,171 @@ func runDeleteAppParity(t *testing.T, newStore func(t *testing.T) storage.Provid
 	}
 	if _, err := s.GetPendingTxByRefHash(ctx, txHash, now); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("expected pending tx cleaned up after DeleteApplication, got %v", err)
+	}
+}
+
+func testEmergencyLockdown(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Default state is normal.
+	st, err := s.GetLockdownState(ctx)
+	if err != nil {
+		t.Fatalf("GetLockdownState default: %v", err)
+	}
+	if st.Mode != storage.LockdownNormal {
+		t.Fatalf("expected default mode normal, got %q", st.Mode)
+	}
+
+	p, err := s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+		Principal: storage.Principal{
+			ID: crypto.NewUUIDv7(), Kind: storage.PrincipalKindHuman,
+			Username: "lockdown-user", DisplayName: "Lockdown User",
+			Email: "lockdown@example.com", Status: storage.PrincipalStatusActive,
+		},
+		Identity: storage.PrincipalIdentity{
+			ID: crypto.NewUUIDv7(), Provider: "local", ExternalSubject: crypto.NewUUIDv7(), LinkedAt: now,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := s.CreateApplication(ctx, storage.Application{
+		ID: crypto.NewUUIDv7(), Slug: "lockdown-app", DisplayName: "Lockdown App",
+		Mode: storage.AppModeOIDC, Preset: "custom", AssurancePolicy: storage.AssuranceStandard,
+		AllowedPrincipalKinds: []string{"human"}, AllowedAuthSources: []string{"local"}, Enabled: true,
+	}, &storage.OIDCClient{
+		ClientID: "lockdown-client", ClientType: "confidential",
+		RedirectURIs: []string{"https://rp.example.com/cb"},
+		GrantTypes:   []string{"authorization_code", "refresh_token"}, RequirePKCE: true, SigningAlg: "EdDSA",
+	}, p.ID, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, sessHash, _ := crypto.GenerateToken(32)
+	if err := s.CreateSession(ctx, storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: sessHash,
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+		AuthSource: "local", AMR: []string{"pwd"},
+		LastSeenAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, txHash, _ := crypto.GenerateToken(32)
+	if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+		ID: crypto.NewUUIDv7(), TxRefSHA256: txHash, ApplicationID: app.ID,
+		OIDCParamsJSON: "{}", ExpiresAt: now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, codeHash, _ := crypto.GenerateToken(32)
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: codeHash, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			RedirectURI: "https://rp.example.com/cb", Scopes: []string{"openid"},
+			AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, rtHash, _ := crypto.GenerateToken(32)
+	if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+		CodeSHA256: codeHash, ClientID: "lockdown-client", RedirectURI: "https://rp.example.com/cb",
+		InitialRefreshHash: rtHash, RefreshExpiresAt: now.Add(24 * time.Hour),
+		Now: now, ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Create a second unconsumed auth code to test purge during evacuate.
+	_, codeHash2, _ := crypto.GenerateToken(32)
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: codeHash2, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			RedirectURI: "https://rp.example.com/cb", Scopes: []string{"openid"},
+			AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Level 1: freeze without revoking sessions preserves active session & grant.
+	res, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownFreeze, Reason: "investigating alert",
+		Actor: "admin_user:" + p.ID, ActorPrincipalID: p.ID, Source: "127.0.0.1", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("SetLockdownState(freeze): %v", err)
+	}
+	if res.FromMode != storage.LockdownNormal || res.State.Mode != storage.LockdownFreeze {
+		t.Fatalf("unexpected freeze transition: %+v", res)
+	}
+	stats, err := s.GetLockdownStats(ctx, now)
+	if err != nil || stats.ActiveSessions != 1 || stats.ActiveRefreshGrants != 1 {
+		t.Fatalf("expected 1 active session and 1 grant after non-revoking freeze, got %+v err=%v", stats, err)
+	}
+
+	// Level 2: evacuate revokes all sessions & grants, purges pending tx & auth codes, retires old keys & installs new key.
+	newKP, err := crypto.GenerateSigningKey(crypto.AlgEdDSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evRes, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownEvacuate, Reason: "confirmed compromise",
+		Actor: "cli_local:root@host", Source: "tty", Now: now.Add(time.Second),
+		ReplacementKeys: []storage.SigningKey{{
+			KID: newKP.KID, Alg: string(newKP.Alg), Status: storage.KeyStatusActive,
+			PublicJWKJSON: newKP.PublicJWKJSON, PrivateKeyCiphertext: []byte("enc-new"), CreatedAt: now.Add(time.Second),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("SetLockdownState(evacuate): %v", err)
+	}
+	if evRes.SessionsRevoked < 1 || evRes.GrantsRevoked < 1 || evRes.PendingTxPurged < 1 || evRes.AuthCodesPurged < 1 || evRes.SigningKeysRetired < 1 || evRes.SigningKeysInstalled != 1 {
+		t.Fatalf("unexpected evacuate counts: %+v", evRes)
+	}
+	statsAfter, err := s.GetLockdownStats(ctx, now.Add(time.Second))
+	if err != nil || statsAfter.ActiveSessions != 0 || statsAfter.ActiveRefreshGrants != 0 {
+		t.Fatalf("expected 0 active sessions and 0 grants after evacuate, got %+v err=%v", statsAfter, err)
+	}
+	keys, err := s.ListSigningKeys(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeCount int
+	var activeKID string
+	for _, k := range keys {
+		if k.Status == storage.KeyStatusActive {
+			activeCount++
+			activeKID = k.KID
+		}
+	}
+	if activeCount != 1 || activeKID != newKP.KID {
+		t.Fatalf("expected only new key %q active after evacuate, got count=%d kid=%q", newKP.KID, activeCount, activeKID)
+	}
+
+	// Lift back to normal.
+	liftRes, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownNormal, Reason: "incident resolved",
+		Actor: "cli_local:root@host", Source: "cli", Now: now.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("SetLockdownState(normal): %v", err)
+	}
+	if liftRes.FromMode != storage.LockdownEvacuate || liftRes.State.Mode != storage.LockdownNormal {
+		t.Fatalf("unexpected lift transition: %+v", liftRes)
+	}
+	stFinal, err := s.GetLockdownState(ctx)
+	if err != nil || stFinal.Mode != storage.LockdownNormal || stFinal.EngagedAt != nil {
+		t.Fatalf("expected normal state with nil engaged_at, got %+v err=%v", stFinal, err)
+	}
+	audits, err := s.ListAuditEvents(ctx, storage.AuditFilter{EventType: "security.lockdown_changed", Limit: 10})
+	if err != nil || len(audits) != 3 {
+		t.Fatalf("expected 3 security.lockdown_changed audit events, got %d err=%v", len(audits), err)
 	}
 }

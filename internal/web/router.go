@@ -38,6 +38,7 @@ type Server struct {
 	alerts    *events.AlertEnqueuer
 	telegram  *events.TelegramDispatcher
 	logger    *slog.Logger
+	lockdown  *LockdownManager
 	csrfKey   []byte
 	distFS    fs.FS
 	startedAt time.Time
@@ -56,6 +57,7 @@ type OIDCAdapter interface {
 	HandleEndSession(w http.ResponseWriter, r *http.Request)
 	RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error)
 	ActiveSigningAlgorithms() []string
+	ReloadSigningKeys(ctx context.Context) error
 }
 
 // ServerDeps holds explicit dependencies injected from cmd/lockpin.
@@ -91,7 +93,7 @@ func NewServer(deps ServerDeps) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{
+	srv := &Server{
 		cfg:       deps.Config,
 		store:     deps.Store,
 		dir:       deps.Directory,
@@ -109,12 +111,18 @@ func NewServer(deps ServerDeps) *Server {
 		startedAt: time.Now().UTC(),
 		lockouts:  newAccountLockoutTracker(deps.Config.Security.RateLimit, deps.Store),
 	}
+	srv.lockdown = NewLockdownManager(deps.Config, deps.Store, deps.Envelope, deps.OIDC, deps.Alerts, logger)
+	return srv
 }
+
+// Lockdown returns the server's LockdownManager for boot failsafe, polling, and local IPC.
+func (s *Server) Lockdown() *LockdownManager { return s.lockdown }
 
 // Handler builds the full chi HTTP handler enforcing route boundaries per SPEC.md Section 7.1.
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(SecurityHeaders(s.cfg))
+	r.Use(s.LockdownMiddleware)
 
 	rlCfg := s.cfg.Security.RateLimit.WithDefaults()
 	generalRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
@@ -232,6 +240,14 @@ func (s *Server) Handler() http.Handler {
 			adm.Get("/keys", s.handleAdminListKeys)
 			adm.Get("/audit", s.handleAdminListAudit)
 			adm.Get("/audit/export", s.handleAdminExportAudit)
+			adm.Get("/lockdown", s.handleAdminLockdownStatus)
+
+			adm.Group(func(ld chi.Router) {
+				ld.Use(s.requireLockdownStepUp)
+				ld.Post("/lockdown/freeze", s.handleAdminLockdownFreeze)
+				ld.Post("/lockdown/evacuate", s.handleAdminLockdownEvacuate)
+				ld.Post("/lockdown/lift", s.handleAdminLockdownLift)
+			})
 
 			adm.Group(func(mut chi.Router) {
 				mut.Use(s.requireSensitiveAdminMFA)

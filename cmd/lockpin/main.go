@@ -346,9 +346,15 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 }
 
 func cmdServe(args []string, stdout, stderr io.Writer) error {
-	cfg, shown, err := parseConfigFlags(specByName("serve"), args, stdout, stderr, nil)
+	var liftOnBoot bool
+	cfg, shown, err := parseConfigFlags(specByName("serve"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.BoolVar(&liftOnBoot, "lift-lockdown-on-boot", false, "lift any active freeze/evacuate lockdown on startup")
+	})
 	if err != nil || shown {
 		return err
+	}
+	if liftOnBoot {
+		cfg.EmergencyLiftOnBoot = true
 	}
 	logger := config.NewLogger(cfg.Logging, stderr)
 	env, err := loadEnvelope(cfg)
@@ -433,6 +439,17 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		Telegram:  tgDisp,
 		Logger:    logger,
 	})
+
+	if err := webSrv.Lockdown().ApplyBootFailsafe(ctx); err != nil {
+		return fmt.Errorf("apply lockdown boot failsafe: %w", err)
+	}
+	webSrv.Lockdown().StartPoller(ctx, time.Second)
+
+	cleanupCTL, err := startLockdownControlSocket(ctx, cfg.EffectiveControlSocket(), store, webSrv.Lockdown(), cfg.Security.EnableLegacyRS256)
+	if err != nil {
+		return err
+	}
+	defer cleanupCTL()
 
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,

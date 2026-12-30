@@ -16,6 +16,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/config"
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/storage"
+	"github.com/sphildreth/lockpin/internal/web"
 )
 
 func writeKeyFile(t *testing.T, dir string) (string, string) {
@@ -470,5 +471,120 @@ func TestCLIDoctorSecurityPostureChecks(t *testing.T) {
 	out.Reset()
 	if err := run([]string{"doctor", "--strict"}, &out, &errBuf); err == nil {
 		t.Fatal("expected doctor --strict to fail with legacy non-PKCE client")
+	}
+}
+
+func TestCLILockdownEscapeHatchAndSocket(t *testing.T) {
+	if strings.Contains(compiledProviders, "nodecentdb") {
+		t.Skip("decentdb disabled in this build")
+	}
+	clearLockPinEnv(t)
+	dir := t.TempDir()
+	keyPath, _ := writeKeyFile(t, dir)
+	dbPath := filepath.Join(dir, "lockpin.ddb")
+
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.lab.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", dbPath)
+	t.Setenv("LOCKPIN_MASTER_KEY_FILE", keyPath)
+
+	var out, errBuf bytes.Buffer
+	if err := run([]string{"bootstrap"}, &out, &errBuf); err != nil {
+		t.Fatalf("bootstrap failed: %v", err)
+	}
+
+	// 1. Direct DB: status (JSON), freeze, idempotent lift, non-interactive evacuate guard, evacuate --yes, admin alias lift.
+	out.Reset()
+	if err := run([]string{"lockdown", "status", "--json"}, &out, &errBuf); err != nil {
+		t.Fatalf("lockdown status --json failed: %v", err)
+	}
+	if !strings.Contains(out.String(), `"mode": "normal"`) {
+		t.Fatalf("expected normal mode in status json, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"lockdown", "lift"}, &out, &errBuf); err != nil {
+		t.Fatalf("idempotent lift failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "already in normal operating mode") {
+		t.Fatalf("expected idempotent message, got:\n%s", out.String())
+	}
+
+	out.Reset()
+	if err := run([]string{"lockdown", "freeze", "--reason", "ssh incident"}, &out, &errBuf); err != nil {
+		t.Fatalf("lockdown freeze failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Level 1 Auth Freeze engaged") {
+		t.Fatalf("unexpected freeze output:\n%s", out.String())
+	}
+
+	if err := run([]string{"lockdown", "evacuate", "--reason", "no confirm"}, &out, &errBuf); err == nil {
+		t.Fatal("expected non-interactive evacuate without --yes/--confirm to fail")
+	}
+
+	out.Reset()
+	if err := run([]string{"lockdown", "evacuate", "--reason", "breach", "--yes"}, &out, &errBuf); err != nil {
+		t.Fatalf("lockdown evacuate --yes failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Level 2 Hard Evacuation complete") {
+		t.Fatalf("unexpected evacuate output:\n%s", out.String())
+	}
+
+	// Alias: lockpin admin lockdown lift (with default reason).
+	out.Reset()
+	if err := run([]string{"admin", "lockdown", "lift"}, &out, &errBuf); err != nil {
+		t.Fatalf("admin lockdown lift failed: %v", err)
+	}
+	if !strings.Contains(out.String(), "Emergency lockdown lifted (evacuate -> normal)") {
+		t.Fatalf("unexpected lift output:\n%s", out.String())
+	}
+
+	// 2. Live 0600 Unix control socket while server holds the DB volume lock.
+	cfg, err := config.Load("", config.LoadOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	env, err := loadEnvelope(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	store, err := openStorage(ctx, cfg, env, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer store.Close()
+
+	lm := web.NewLockdownManager(cfg, store, env, nil, nil, nil)
+	sockPath := cfg.EffectiveControlSocket()
+	cleanup, err := startLockdownControlSocket(ctx, sockPath, store, lm, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer cleanup()
+
+	info, err := os.Stat(sockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if perm := info.Mode().Perm(); perm != 0o600 {
+		t.Fatalf("expected control socket mode 0600, got %04o", perm)
+	}
+
+	out.Reset()
+	if err := run([]string{"lockdown", "freeze", "--reason", "via socket"}, &out, &errBuf); err != nil {
+		t.Fatalf("lockdown freeze via socket failed: %v", err)
+	}
+	if st := lm.State(); st.Mode != storage.LockdownFreeze {
+		t.Fatalf("expected in-memory LockdownManager updated to freeze, got %q", st.Mode)
+	}
+
+	out.Reset()
+	if err := run([]string{"lockdown", "lift", "--reason", "socket resolved"}, &out, &errBuf); err != nil {
+		t.Fatalf("lockdown lift via socket failed: %v", err)
+	}
+	if st := lm.State(); st.Mode != storage.LockdownNormal {
+		t.Fatalf("expected in-memory LockdownManager updated to normal, got %q", st.Mode)
 	}
 }
