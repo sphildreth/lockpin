@@ -287,6 +287,7 @@ jobs:
           fi
           gh release create "${GITHUB_REF_NAME}" \
             dist/*.tar.gz dist/SHA256SUMS \
+            --repo "${GITHUB_REPOSITORY}" \
             --title "LockPin ${GITHUB_REF_NAME}" \
             --generate-notes \
             ${PRERELEASE_FLAG}
