@@ -66,6 +66,10 @@ date or duration estimates.
 
 ### Security
 
+- Upgraded minimum Go toolchain to `1.27.5` (resolving stdlib advisories
+  `GO-2026-7052`, `GO-2026-7051`, `GO-2026-7049`, `GO-2026-7038`,
+  `GO-2026-7037`, `GO-2026-6859`, and `GO-2026-6809`) and
+  `github.com/jackc/pgx/v5` to `v5.9.2` (resolving `GO-2026-5004`).
 - Made TOTP replay prevention persistent and atomic via
   `credentials_totp.last_used_step` compare-and-swap (`RecordTOTPStepIfNewer`)
   across restarts and PostgreSQL replicas (`M1`).

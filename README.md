@@ -16,7 +16,7 @@
   <a href="https://github.com/sphildreth/lockpin/actions/workflows/release.yml"><img src="https://github.com/sphildreth/lockpin/actions/workflows/release.yml/badge.svg" alt="Release workflow status" /></a>
   <a href="https://github.com/sphildreth/lockpin/releases"><img src="https://img.shields.io/github/v/release/sphildreth/lockpin" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1E5AA8.svg" alt="License: Apache-2.0" /></a>
-  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.2-00ADD8.svg" alt="Go 1.27.2" /></a>
+  <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.5-00ADD8.svg" alt="Go 1.27.5" /></a>
   <a href="ui/package.json"><img src="https://img.shields.io/badge/UI-React%2018%20%C2%B7%20Mantine%207-339AF0.svg" alt="UI: React 18 and Mantine 7" /></a>
   <a href="internal/storage/provider.go"><img src="https://img.shields.io/badge/storage-DecentDB%20%C2%B7%20PostgreSQL-2E7D32.svg" alt="Storage: DecentDB and PostgreSQL" /></a>
   <a href="design/SPEC.md"><img src="https://img.shields.io/badge/protocol-OpenID%20Connect%201.0-E09F24.svg" alt="Protocol: OpenID Connect 1.0" /></a>
@@ -87,7 +87,7 @@ docker pull ghcr.io/sphildreth/lockpin:latest
 
 ### Prerequisites (Source Builds)
 
-- **Go 1.27.2+** (per [`go.mod`](go.mod), for source builds)
+- **Go 1.27.5+** (per [`go.mod`](go.mod), for source builds)
 - **Node.js 24+** and `npm` (only when rebuilding the embedded frontend in `ui/`)
 - **C toolchain + `libdecentdb.so`** (`v3.3.0`) for the default dual-engine build (`decentdb` + `postgres`); if `libdecentdb.so` is not installed in `/usr/local/lib`, pass `DECENTDB_LIB_DIR=/path/to/dir` (or `CGO_LDFLAGS`) — or build with `-tags nodecentdb` (`CGO_ENABLED=0`) for a pure-Go PostgreSQL-only binary (no sibling `decentdb` Go checkout required; `decentdb-go/v3` `v3.3.0` is pinned in `go.mod`).
 
@@ -252,7 +252,7 @@ flowchart TD
 
 | Layer | Technology | License |
 | :--- | :--- | :--- |
-| Language & Runtime | Go 1.27.2 | BSD-3-Clause |
+| Language & Runtime | Go 1.27.5 | BSD-3-Clause |
 | HTTP Router | `github.com/go-chi/chi/v5` | MIT |
 | OIDC Types & JWT | `github.com/zitadel/oidc/v3`, `github.com/go-jose/go-jose/v4` | Apache-2.0 |
 | WebAuthn / Passkeys | `github.com/go-webauthn/webauthn` | BSD-3-Clause |
