@@ -71,6 +71,10 @@ date or duration estimates.
 
 ### Changed
 
+- Updated Go dependencies (`github.com/jackc/pgx/v5` to `v5.14.1`,
+  `golang.org/x/crypto` to `v0.62.0`, and compatible indirect refreshes) and
+  frontend icons (`@tabler/icons-react` to `3.64.0`); refreshed `README.md`,
+  `lockpin.example.yaml`, `design/SPEC.md`, and `design/PROD.md`.
 - Default new OIDC applications and the `custom`/`grafana` presets to `EdDSA`
   (keeping `RS256` available for legacy RP compatibility).
 - Raise the configurable Argon2id validation floor to 64 MiB memory, 3 iterations,

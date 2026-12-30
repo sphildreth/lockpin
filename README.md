@@ -13,6 +13,7 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/sphildreth/lockpin/actions/workflows/ci.yml"><img src="https://github.com/sphildreth/lockpin/actions/workflows/ci.yml/badge.svg" alt="CI workflow status" /></a>
   <a href="https://github.com/sphildreth/lockpin/actions/workflows/release.yml"><img src="https://github.com/sphildreth/lockpin/actions/workflows/release.yml/badge.svg" alt="Release workflow status" /></a>
   <a href="https://github.com/sphildreth/lockpin/releases"><img src="https://img.shields.io/github/v/release/sphildreth/lockpin" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1E5AA8.svg" alt="License: Apache-2.0" /></a>
@@ -25,6 +26,7 @@
 <p align="center">
   <a href="#features">Features</a> ·
   <a href="#quick-start">Quick Start</a> ·
+  <a href="#emergency-lockdown-deadbolt-mode">Lockdown</a> ·
   <a href="#forward-auth">Forward Auth</a> ·
   <a href="#configuration">Configuration</a> ·
   <a href="#architecture">Architecture</a> ·
@@ -37,7 +39,7 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
 
 - No Redis, no Docker socket access, and no runtime Node.js server.
 - Explicit day-0 initialization (`lockpin bootstrap`) and fail-closed startup (`lockpin serve`).
-- 100% OSI-approved FOSS dependency graph verified by [`scripts/generate-notices.sh`](scripts/generate-notices.sh) and served directly from `GET /notices` and `lockpin notices`.
+- 100% OSI-approved FOSS dependency graph verified by [`scripts/generate-notices.sh`](scripts/generate-notices.sh) and served directly from `GET /notices` and `lockpin notices` (with exact dependency versions and commit hashes redacted to prevent CVE fingerprinting).
 
 <p align="center">
   <img src="docs/assets/readme/login.png" alt="LockPin sign-in screen showing the cobalt brand theme and password authentication form" width="48%" />
@@ -51,21 +53,25 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
 
 - **Identity & Directory (`internal/directory`):** Immutable UUIDv7 principals (`human` and `service`, plus schema-ready `synthetic` gated behind `security.personas_enabled=false`), separated `principal_identities` (no implicit email linking), Unicode NFKC + lowercase unique usernames, flat groups, and single-use expiring invitations.
 - **Authentication Factors (`internal/methods`, `internal/login`):**
-  - Argon2id password hashing (`m=65536, t=3, p=2` default; RFC 9106 floor enforced) with configurable minimum length (>= 12).
-  - WebAuthn / FIDO2 passkeys and hardware security keys (`go-webauthn/webauthn`) with strict `RPID`/`Origin` alignment and `sign_count` clone detection.
+  - Argon2id password hashing (`m=65536, t=3, p=2` default and enforced floor) with configurable minimum length (>= 12).
+  - WebAuthn / FIDO2 passkeys and hardware security keys (`go-webauthn/webauthn`) with strict `RPID`/`Origin` alignment, `sign_count` clone detection, and truthful `AuthenticatorData` `BE`/`BS` flag tracking (`Hardware-Bound Passkey` when `BE=0`, `Synced / Multi-Device Passkey` when `BE=1`, generic `Passkey` on legacy metadata).
   - RFC 6238 TOTP (`pquerna/otp`) with locally rendered PNG QR codes (no external QR API calls) and single-use hashed recovery codes.
   - Server-bound transaction state machine driving password, passkey, TOTP, recovery code, and step-up MFA flows.
-- **OpenID Connect 1.0 Provider (`internal/oidc`):** Discovery (`/.well-known/openid-configuration`), JWKS (`/oidc/jwks`), Authorization Code flow with mandatory `S256` PKCE for public clients and by default for confidential clients (per-client opt-out only for legacy confidential apps; verified atomically inside `RedeemCode` before grant creation, burning codes on failure), `prompt=login`, `prompt=none`, and `max_age` handling, `RS256` and `EdDSA` signing with multi-replica key cache refresh and rotation, Refresh Token rotation with family replay revocation, Client Credentials grant, UserInfo, and RP-Initiated Logout.
-- **Application Presets & Access Control (`internal/access`):** Deny-by-default group/principal grants, per-application assurance tiers (`standard`, `mfa_required`, `passkey_required`) with `max_auth_age_seconds` step-up windows, validated **Branding Image URLs** (`icon`, allowing empty, root-relative `/...`, or `http(s)://` URLs; unsafe schemes rejected), and built-in presets for **Proxmox VE/PBS**, **Vaultwarden**, **Jellyfin**, **Grafana**, **pgAdmin**, and **`entra_compat`** (`oid`, `tid`, `roles`, `scp`, UPN `preferred_username`).
-- **Reverse-Proxy Forward Auth (`GET /auth/forward`):** Built-in subrequest endpoint for Caddy, Traefik, and Nginx enforcing group and assurance policies, stripping spoofed `X-LockPin-*` headers, restricting redirects to registered app hosts, performing single-use cross-host handoffs (`__lockpin_fa` under a dedicated `forward_auth_handoff` transaction kind) that mint app-scoped cookies (`__Host-lockpin_fa_<slug>`, rejected on IdP and `/api/v1/*` routes), and honoring `X-Forwarded-*` only from `trusted_proxies` CIDRs.
+- **OpenID Connect 1.0 Provider (`internal/oidc`):** Discovery (`/.well-known/openid-configuration`), JWKS (`/oidc/jwks` and `/.well-known/jwks.json`), Authorization Code flow with required non-empty `state` and mandatory `S256` PKCE for public clients and by default for confidential clients (per-client opt-out only for legacy confidential apps; verified atomically inside `RedeemCode` before grant creation, burning codes on failure), auth-code replay grant-family revocation (`oidc.code_replay_detected`), `prompt=login`, `prompt=none`, and `max_age` handling, **`EdDSA` and `ES256` default signing** (with legacy `RS256` strictly opt-in via `security.enable_legacy_rs256` / `ENABLE_LEGACY_RS256=true`), multi-replica key cache refresh and rotation, Refresh Token rotation with multi-generation replay history (`oidc_refresh_token_history`) and family revocation, Client Credentials grant, UserInfo, and RP-Initiated Logout.
+- **Application Presets & Access Control (`internal/access`):** Deny-by-default group/principal grants, per-application assurance tiers (`standard`, `mfa_required`, `passkey_required`, accepting both `hwk` and `swk` passkeys) with `max_auth_age_seconds` step-up windows, validated **Branding Image URLs** (`icon`, allowing empty, root-relative `/...`, or `http(s)://` URLs; unsafe schemes rejected), and built-in presets for **Proxmox VE/PBS**, **Vaultwarden**, **Jellyfin**, **Grafana**, **pgAdmin**, and **`entra_compat`** (`oid`, `tid`, `roles`, `scp`, UPN `preferred_username`).
+- **Reverse-Proxy Forward Auth (`GET /auth/forward`):** Built-in subrequest endpoint for Caddy, Traefik, and Nginx enforcing group and assurance policies, stripping spoofed `X-LockPin-*` and `Remote-*` headers, restricting redirects to registered app hosts, performing single-use cross-host handoffs (`__lockpin_fa` under a dedicated `forward_auth_handoff` transaction kind) that mint app-scoped cookies (`__Host-lockpin_fa_<slug>`, rejected on IdP and `/api/v1/*` routes), and honoring `X-Forwarded-*` only from `trusted_proxies` CIDRs.
+- **Two-Tier "About & Security Posture" (`internal/web`, `ui/src/pages/AboutPage.tsx`):**
+  - **Tier 1 (Unauthenticated):** Minimal footer and zero-external-asset `"Security & Standards"` modal (`GET /api/about/public`) on `/login`, `/consent`, `/enroll`, and `/recover`, showing the static server-configured expected login origin (never reflected from `Host`), capability pills, cookie notice, and Tier 2 callout.
+  - **Tier 2 (Authenticated `/about`):** Dedicated lazy-loaded `"Security & Trust"` view (`GET /api/about/posture`, `Cache-Control: no-store`, `Pragma: no-cache`) enforcing strict Zero-Reconnaissance DTO redaction across caller-scoped session posture, live computed runtime security attestations (`Enforced` vs. `Degraded`), and a dynamic standards alignment table (`ALIGNED` vs. `PARTIAL (DEV)`).
+- **Two-Stage Emergency Lockdown ("Deadbolt Mode" / `auth_lockdown_mode`):** Schema v4 durable state (`normal`, `freeze`, `evacuate`) shared across DB and atomic in-memory cache (`1s` polling + local `0600` Unix control socket), halting auth endpoints with neutral zero-recon `503` responses (`Retry-After: 300`, `Cache-Control: no-store`, `Pragma: no-cache`), atomically wiping sessions/grants/pending auth codes and rotating signing keys (purging pre-evacuation keys from JWKS) on `evacuate`, requiring 5-minute step-up verification in `/admin`, and paired with the out-of-band `lockpin lockdown` CLI escape hatch and `LOCKPIN_EMERGENCY_LIFT_ON_BOOT` failsafe.
 - **Unified Portal & Lazy-Loaded Admin SPA (`ui/`):**
   - **User Account Overview & Security (`/account`, `/account/security`):** Application launcher displaying app branding icons, overview dashboard (`GET /api/v1/account/overview`) with last authenticated time, current vs. previous sign-in IP change alerts, MFA/recovery/session concerns, Recent Activity table, and self-service passkey, TOTP, password, and session management (requiring fresh re-authentication via `POST /api/v1/account/reauth` and revoking other sessions on credential changes).
   - **Lazy-Loaded Admin Console (`/admin/*`):**
-    - **Overview** tab (`GET /api/v1/admin/overview`): system status and uptime, KPIs (principals, sessions, apps, MFA adoption, signing keys, 24h issues), actionable concerns, recent error/denied audit events, online DecentDB **Download Backup** button (`POST /api/v1/admin/backup`), and Telegram **Send Test Alert** button (`POST /api/v1/admin/notifications/test`).
+    - **Overview** tab (`GET /api/v1/admin/overview`): system status and uptime, KPIs, actionable concerns, **Emergency Lockdown (Deadbolt Mode)** card and pre-flight confirmation modal with copy-paste CLI recovery command, online DecentDB **Download Backup** button (`POST /api/v1/admin/backup`), and Telegram **Send Test Alert** button (`POST /api/v1/admin/notifications/test`).
     - **Principals & Invites:** create, edit, enable, and disable users (with self-demote and self-disable lockout guards), plus a dedicated **User Profile Detail** view (`/admin/principals/:id` via `GET /api/v1/admin/principals/:id`) showing stats, application grants, credentials, recent audit events, and immediate revoke-all-sessions.
     - **Groups & Applications:** create, delete, and manage group memberships; create, edit (including Branding Image URL with live preview thumbnail), and delete applications; rotate OIDC client secrets; manage group/principal access grants; and copy a ready-to-use Caddy `forward_auth` snippet for forward-auth apps.
-    - **Operations:** active `RS256` / `EdDSA` signing key rotation and server-backed sortable/filterable **Audit Log** (`GET /api/v1/admin/audit` with free-text `q` search, `outcome`, `actor_id`, `subject_id`, `application_id`, allowlisted `sort_by`/`sort_dir`, and Subject profile links).
-- **Security & Operations:** HKDF-SHA256 + AES-256-GCM envelope encryption with row-bound AAD for stored JWK private keys, TOTP secrets, and encrypted outbox payloads (purged to `{}` immediately on delivery); strict startup `master_key_file` permission enforcement (`0600`/`0400`); `__Host-` `HttpOnly` `SameSite=Lax` cookies; deterministic HKDF-derived CSRF HMAC key (`lockpin-csrf-v1`) with `Sec-Fetch-Site` + `X-LockPin-CSRF`; atomic single-use `ConsumePendingTx`; ordered Schema v2 migrations (`lockpin migrate`); right-to-left `X-Forwarded-For` parsing for `trusted_proxies`; CSP `img-src` scoped to `'self' data: https:` (plus `http:` only in non-HTTPS dev mode); bounded request bodies (`64 KiB`) on `/oidc/token` and WebAuthn finish endpoints; real WebAuthn User Verification (`UV`) tracking in `amr`; dummy Argon2id timing equalization and generic login errors to prevent username enumeration; admin MFA & freshness policies (`security.admin_require_mfa`, `security.admin_mfa_max_age`, `security.admin_sensitive_mfa_max_age`) and account credential re-auth (`security.account_reauth_window`); strict service-layer enum validation with fail-closed assurance evaluation; configuration-driven brute-force protection (`security.rate_limit`: tiered per-IP rate limiting, DB-backed per-`(account, IP)` exponential cooldown lockouts, `Retry-After` headers, and `auth.rate_limited` audit events); persistent TOTP step replay prevention (`credentials_totp.last_used_step`); HKDF-keyed HMAC-SHA256 recovery codes bound to `principal_id` (with legacy SHA-256 fallback); transactional audit + outbox worker (`internal/events`) with zero network I/O inside DB transactions delivering optional SMTP emails (`email.*`) and Telegram security alerts (`notifications.telegram` / `alert.security`, `alert.test` with HTML escaping, token redaction, and per-`(event, target, ip)` deduplication); and exclusive `flock` volume locking for DecentDB.
+    - **Operations:** active `EdDSA` / `ES256` (and opt-in `RS256`) signing key rotation and server-backed sortable/filterable **Audit Log** (`GET /api/v1/admin/audit`) with **Export** (`GET /api/v1/admin/audit/export`) and **Purge** (`DELETE /api/v1/admin/audit`).
+- **Security & Operations:** HKDF-SHA256 + AES-256-GCM envelope encryption with row-bound AAD for stored JWK private keys, TOTP secrets, and encrypted outbox payloads (purged to `{}` immediately on delivery); opt-in DecentDB Transparent Data Encryption (`storage.decentdb.encrypt` / `LOCKPIN_DECENTDB_ENCRYPT=true`, XChaCha20-Poly1305); strict startup `master_key_file` permission enforcement (`0600`/`0400`); `__Host-` `HttpOnly` `SameSite=Lax` session cookies and `SameSite=Strict` CSRF cookie (`__Host-lockpin_csrf`); deterministic HKDF-derived CSRF HMAC key (`lockpin-csrf-v1`) with `Sec-Fetch-Site` + `X-LockPin-CSRF`; ordered Schema v4 migrations (`lockpin migrate`); right-to-left `X-Forwarded-For` parsing for `trusted_proxies`; CSP `img-src` scoped to `'self' data: https:` (plus `http:` only in non-HTTPS dev mode); bounded request bodies (`64 KiB`) on `/oidc/token` and WebAuthn finish endpoints; dummy Argon2id timing equalization; admin MFA & freshness policies (including unconditional 15-minute step-up freshness on mutating `/api/v1/admin/*` endpoints); brute-force protection (`security.rate_limit`); persistent TOTP step replay prevention; HKDF-keyed HMAC-SHA256 recovery codes; transactional audit + outbox worker (`internal/events`) delivering optional SMTP emails and Telegram security alerts (including `security.lockdown_changed`); and exclusive `flock` volume locking for DecentDB.
 
 ### Planned for v2 (Not Yet Implemented)
 
@@ -113,12 +119,7 @@ docker build -t lockpin:local .
 
 CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pushes to `main` and pull requests, executing `npm --prefix ui audit --omit=dev`, `./scripts/do-prechecks.py --postgres` against PostgreSQL 18, `govulncheck`, the embedded `internal/web/dist` sync check, and a standalone `Dockerfile` smoke build.
 
-Automated releases are defined in [`.github/workflows/release.yml`](.github/workflows/release.yml) (triggered on `v*` tag pushes, or `workflow_dispatch` for dry-run verification). Each release:
-
-1. Runs FOSS license verification ([`scripts/generate-notices.sh`](scripts/generate-notices.sh)), `go vet`, and `go test -race -count=1 ./...` against both DecentDB and PostgreSQL 18.
-2. Builds `linux/amd64` and `linux/arm64` tarballs for both dual-engine (`decentdb` + `postgres` with `$ORIGIN/../lib` rpath and bundled `libdecentdb.so`) and pure-Go `postgres-only` binaries, accompanied by `SHA256SUMS`.
-3. Publishes multi-arch (`linux/amd64`, `linux/arm64`) container images to `ghcr.io/sphildreth/lockpin` using [`Dockerfile.release`](Dockerfile.release) (`gcr.io/distroless/cc-debian13:nonroot`, dual-engine).
-4. Creates the GitHub Release (automatically marked `--prerelease` when the tag contains `-`).
+Automated releases are defined in [`.github/workflows/release.yml`](.github/workflows/release.yml) (triggered on `v*` tag pushes, or `workflow_dispatch` for dry-run verification). Each release builds `linux/amd64` and `linux/arm64` tarballs (dual-engine and pure-Go `postgres-only`) with `SHA256SUMS`, publishes multi-arch container images to `ghcr.io/sphildreth/lockpin` via [`Dockerfile.release`](Dockerfile.release), and creates the GitHub Release.
 
 ## Quick Start
 
@@ -139,7 +140,7 @@ export LOCKPIN_MASTER_KEY_FILE="./data/master.key"
 # 3. Explicitly initialize the database and print the one-time admin enrollment link
 ./bin/lockpin bootstrap --dev-insecure-localhost
 
-# 4. Run startup diagnostics
+# 4. Run startup & Security & Trust posture diagnostics
 ./bin/lockpin doctor --dev-insecure-localhost
 
 # 5. Start the server
@@ -147,6 +148,29 @@ export LOCKPIN_MASTER_KEY_FILE="./data/master.key"
 ```
 
 Open the printed `/enroll?token=...` URL in your browser to create the first system administrator account, then sign in at `http://localhost:8080/login`. In production, terminate TLS in front of LockPin and use an `https://` issuer without `--dev-insecure-localhost`.
+
+## Emergency Lockdown (Deadbolt Mode)
+
+LockPin persists a two-stage `auth_lockdown_mode` (`normal`, `freeze`, `evacuate`) in storage and caches it in memory with `1s` polling plus a `0600` local Unix control socket so out-of-band CLI actions apply immediately without restarting the server:
+
+- **Level 1 (`freeze`):** Blocks `/login`, `/authorize`, `/token`, `/userinfo`, `/introspect`, `/auth/forward`, and `/api/v1/auth/*` with neutral `503` responses (`Retry-After: 300`, `Cache-Control: no-store`, `Pragma: no-cache`, zero incident detail leakage) while keeping `/healthz`, discovery, logout, `no-store` JWKS, and existing valid admin sessions on `/admin` available.
+- **Level 2 (`evacuate`):** Applies all Level 1 blocks plus atomically revokes every browser session and refresh token family, purges pending auth codes/transactions, rotates signing keys, removes pre-evacuation keys from `/.well-known/jwks.json`, and blocks `/api/v1/admin/*`. Recovery requires the CLI escape hatch:
+
+```sh
+# Inspect status (supports --json)
+lockpin lockdown status --config /etc/lockpin/lockpin.yaml
+
+# Engage Level 1 Auth Freeze (optional --revoke-sessions)
+lockpin lockdown freeze --reason "Investigating alert" --config /etc/lockpin/lockpin.yaml
+
+# Engage Level 2 Hard Evacuation (requires --yes or --confirm non-interactively)
+lockpin lockdown evacuate --reason "Key compromise" --yes --config /etc/lockpin/lockpin.yaml
+
+# Crucial escape hatch: restore normal operation (idempotent; also aliased as `lockpin admin lockdown lift`)
+lockpin lockdown lift --reason "Incident resolved" --config /etc/lockpin/lockpin.yaml
+```
+
+For container platforms with restricted `exec` access, set `LOCKPIN_EMERGENCY_LIFT_ON_BOOT=true` (or pass `lockpin serve --lift-lockdown-on-boot`) once to lift lockdown during startup. `/about` displays a `Degraded` warning until the override is removed.
 
 ## Forward Auth
 
@@ -170,18 +194,19 @@ Running `lockpin` with no arguments prints full help text for every command (usa
 
 | Command | Purpose |
 | :--- | :--- |
-| `lockpin bootstrap [--config lockpin.yaml]` | Initializes an empty database, generates encrypted `RS256` & `EdDSA` signing keys, prints a single-use 15-minute admin enrollment URL, and exits. Fails if already initialized. |
-| `lockpin serve [--config lockpin.yaml]` | Verifies the database is initialized and active signing keys decrypt with the master key, starts the outbox worker, and serves HTTP with graceful shutdown. **Fails closed** on missing, empty, locked, or mismatched storage. |
-| `lockpin migrate [--config lockpin.yaml]` | Applies pending forward database schema migrations idempotently up to the binary's expected version and prints the previous and current versions. |
-| `lockpin doctor [--config lockpin.yaml]` | Validates config, HTTPS issuer alignment, `master_key_file` permissions (`0600`/`0400`), `notifications.telegram.bot_token_file` permissions and resolution when Telegram is enabled, database initialization, and signing key decryption. |
-| `lockpin backup [--config lockpin.yaml] --out <path>` | Produces a consistent **offline** backup for `decentdb` (`Checkpoint` + `SaveAs`; stop `lockpin serve` first, or use `POST /api/v1/admin/backup` / Admin → Overview for an online backup of a running server). For `postgres`, checks `pg_dump` readiness and prints the exact command. |
-| `lockpin verify-backup [--config lockpin.yaml] --file <path>` | Opens the backup and confirms active `RS256` and `EdDSA` signing keys decrypt cleanly under the configured master key. |
-| `lockpin keygen [--out <path>] [--force]` | Generates a 32-byte (64-char hex) master encryption key. Writes mode `0600` to `--out` (refusing to overwrite without `--force`) or prints to stdout. |
-| `lockpin notices` | Prints the embedded third-party license attribution archive (also served at `GET /notices`). |
+| `lockpin bootstrap [--config lockpin.yaml]` | Initializes an empty database, generates encrypted `EdDSA` & `ES256` signing keys (plus `RS256` only when `security.enable_legacy_rs256` is enabled), prints a single-use 15-minute admin enrollment URL, and exits. Fails if already initialized. |
+| `lockpin serve [--config lockpin.yaml] [--lift-lockdown-on-boot]` | Verifies the database is initialized and active signing keys decrypt with the master key, starts the outbox worker, `1s` lockdown poller, and `0600` control socket, and serves HTTP with graceful shutdown. **Fails closed** on missing, empty, locked, or mismatched storage. |
+| `lockpin migrate [--config lockpin.yaml]` | Applies pending forward database schema migrations idempotently up to Schema v4 and prints the previous and current versions. |
+| `lockpin doctor [--config lockpin.yaml] [--strict]` | Validates config, HTTPS issuer alignment, `master_key_file` permissions (`0600`/`0400`), Telegram token permissions/resolution, database initialization, signing key decryption, and every runtime condition that can surface as `Degraded` on `/about` (HTTPS/HSTS/cookies/WebAuthn origin binding, explicit `trusted_proxies` allowlist, Argon2id baseline, and S256 PKCE across enabled OIDC clients). `--strict` exits non-zero on any posture warning. |
+| `lockpin lockdown <status\|lift\|freeze\|evacuate> [flags]` | Out-of-band Emergency Lockdown escape hatch (also aliased as `lockpin admin lockdown`) operating via the `0600` Unix control socket or directly against the DB. |
+| `lockpin backup [--config lockpin.yaml] --out <path>` | Produces a consistent **offline** backup for `decentdb` (`Checkpoint` + `SaveAs`; stop `lockpin serve` first, or use `POST /api/v1/admin/backup` / Admin → Overview for an online backup). For `postgres`, checks `pg_dump` readiness and prints the command. |
+| `lockpin verify-backup [--config lockpin.yaml] --file <path>` | Opens the backup and confirms active signing keys decrypt cleanly under the configured master key. |
+| `lockpin keygen [--out <path>] [--force]` | Generates a 32-byte (64-char hex) master encryption key (`0600` when written to `--out`, refusing to overwrite without `--force`). |
+| `lockpin notices` | Prints the embedded, version-redacted third-party license attribution archive (also served at `GET /notices`). |
 | `lockpin version [--short]` | Prints the version string, Go runtime, OS/arch, and compiled storage providers (or only the version with `--short`). |
 | `lockpin help [command]` | Shows the command overview or detailed help, flags, examples, and env vars for a single command. |
 
-All config-loading commands (`bootstrap`, `serve`, `migrate`, `doctor`, `backup`, `verify-backup`) also accept `--dev-insecure-localhost` for `http://localhost` development only.
+All config-loading commands (`bootstrap`, `serve`, `migrate`, `doctor`, `lockdown`, `backup`, `verify-backup`) also accept `--dev-insecure-localhost` for `http://localhost` development only.
 
 ## Configuration
 
@@ -191,43 +216,33 @@ Copy [`lockpin.example.yaml`](lockpin.example.yaml) to `lockpin.yaml` and supply
 | :--- | :--- | :--- | :--- |
 | `issuer` | `LOCKPIN_ISSUER` | *(required)* | Exact `https://` origin without trailing slash (used for OIDC discovery & WebAuthn `RPID`/`Origin`). |
 | `listen_addr` | `LOCKPIN_LISTEN_ADDR` | `0.0.0.0:8080` | HTTP bind address. |
+| `control_socket` | `LOCKPIN_CONTROL_SOCKET` | `<decentdb_dir>/lockpin.ctl.sock` (DecentDB) | Optional `0600` Unix control socket for out-of-band `lockpin lockdown` commands. |
+| *(boot flag only)* | `LOCKPIN_EMERGENCY_LIFT_ON_BOOT` | `false` | One-shot failsafe lifting active lockdown on startup (`--lift-lockdown-on-boot`); surfaces `Degraded` on `/about` until unset. |
 | `trusted_proxies` | `LOCKPIN_TRUSTED_PROXIES` | `[]` | Comma-separated CIDRs/IPs allowed to supply `X-Forwarded-*` headers. |
 | `security.master_key_file` | `LOCKPIN_MASTER_KEY_FILE` / `LOCKPIN_MASTER_KEY` | *(required)* | Raw 32-byte or 64-char hex key (`0600` or `0400` permissions). |
 | `security.session_idle_timeout` | `LOCKPIN_SESSION_IDLE_TIMEOUT` | `12h` | Idle expiration for browser sessions. |
-| `security.session_max_lifetime` | `LOCKPIN_SESSION_MAX_LIFETIME` | `168h` | Must be `>= session_idle_timeout`. |
+| `security.session_max_lifetime` | `LOCKPIN_SESSION_MAX_LIFETIME` / `SESSION_TTL` | `168h` | Must be `>= session_idle_timeout`. |
 | `security.admin_require_mfa` | `LOCKPIN_ADMIN_REQUIRE_MFA` | `true` | Require MFA verification for all `/api/v1/admin/*` endpoints. |
 | `security.admin_mfa_max_age` | `LOCKPIN_ADMIN_MFA_MAX_AGE` | `1h` | Maximum MFA age for general admin API requests. |
-| `security.admin_sensitive_mfa_max_age` | `LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE` | `15m` | Tighter MFA age for key rotation, online backup, admin/user edits, and app/grant mutations. |
-| `security.account_reauth_window` | `LOCKPIN_ACCOUNT_REAUTH_WINDOW` | `10m` | Required fresh auth window before changing passwords (`POST /api/v1/account/password`) or modifying TOTP, passkeys, or recovery codes (`POST /api/v1/account/reauth`). |
+| `security.admin_sensitive_mfa_max_age` | `LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE` | `15m` | Tighter freshness window enforced on all mutating `/api/v1/admin/*` endpoints (even when `admin_require_mfa` is `false`). |
+| `security.account_reauth_window` | `LOCKPIN_ACCOUNT_REAUTH_WINDOW` | `10m` | Required fresh auth window before changing passwords or modifying TOTP, passkeys, or recovery codes. |
+| `security.enable_legacy_rs256` | `LOCKPIN_ENABLE_LEGACY_RS256` / `ENABLE_LEGACY_RS256` | `false` | Opt-in only: loads/generates legacy `RS256` signing keys alongside `EdDSA` and `ES256`. |
 | `security.personas_enabled` | `LOCKPIN_PERSONAS_ENABLED` | `false` | Hard v1 kill-switch keeping `synthetic` principals disabled. |
-| `security.rate_limit.general_requests_per_window` | `LOCKPIN_RATE_LIMIT_GENERAL_REQUESTS` | `60` | Process-local per-IP limit for `/oidc/token`, `/api/v1/auth/tx`, and `/api/v1/auth/webauthn/*`. |
-| `security.rate_limit.credential_requests_per_window` | `LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS` | `10` | Process-local per-IP limit for `/password`, `/totp`, `/recovery`, `/enroll`, `/account/password`, and `/account/reauth`. |
-| `security.rate_limit.window` | `LOCKPIN_RATE_LIMIT_WINDOW` | `1m` | Window length for per-IP rate limiters. |
-| `security.rate_limit.max_tracked_keys` | `LOCKPIN_RATE_LIMIT_MAX_TRACKED_KEYS` | `4096` | Bound on in-memory per-IP rate-limiter entries (and in-memory lockout fallback). |
-| `security.rate_limit.account_lockout_threshold` | `LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD` | `5` | Consecutive failures per `(account, IP)` pair before exponential lockout (persisted in `auth_lockouts` across restarts and PostgreSQL replicas). |
-| `security.rate_limit.account_lockout_window` | `LOCKPIN_ACCOUNT_LOCKOUT_WINDOW` | `15m` | Failure counting window for account lockout. |
-| `security.rate_limit.account_lockout_base_duration` | `LOCKPIN_ACCOUNT_LOCKOUT_BASE_DURATION` | `1m` | Initial cooldown duration on lockout (doubles per repeat lockout). |
-| `security.rate_limit.account_lockout_max_duration` | `LOCKPIN_ACCOUNT_LOCKOUT_MAX_DURATION` | `15m` | Maximum cooldown duration on repeated lockouts. |
+| `security.rate_limit.*` | `LOCKPIN_RATE_LIMIT_*` / `LOCKPIN_ACCOUNT_LOCKOUT_*` | `60`/`10` per `1m`, lockout `5` in `15m` | Tiered per-IP rate limiting and persistent per-`(account, IP)` exponential cooldowns. |
 | `storage.provider` | `LOCKPIN_STORAGE_PROVIDER` | *(required)* | Explicitly `decentdb` or `postgres`; never auto-switches. |
 | `storage.decentdb.path` | `LOCKPIN_DECENTDB_PATH` | *(required for decentdb)* | Path to `.ddb` file (uses `<path>.lock` exclusive `flock`). |
+| `storage.decentdb.encrypt` | `LOCKPIN_DECENTDB_ENCRYPT` | `false` | Optional XChaCha20-Poly1305 TDE derived from master key via HKDF (`lockpin-decentdb-tde-v1`). |
 | `storage.postgres.dsn_file` | `LOCKPIN_POSTGRES_DSN_FILE` / `LOCKPIN_POSTGRES_DSN` | *(required for postgres)* | PostgreSQL connection string. |
 | `logging.level` / `format` | `LOCKPIN_LOG_LEVEL` / `LOCKPIN_LOG_FORMAT` | `info` / `json` | `log/slog` level (`debug`–`error`) and format (`json` or `text`). |
 | `smtp.enabled` | `LOCKPIN_SMTP_ENABLED` | `false` | Optional SMTP delivery for transactional outbox emails (`email.invite`, `email.recovery`). |
-| `notifications.telegram.enabled` | `LOCKPIN_TELEGRAM_ENABLED` | `false` | Optional Telegram Bot API delivery for security alerts (`alert.security`, `alert.test`). |
-| `notifications.telegram.bot_token_file` | `LOCKPIN_TELEGRAM_BOT_TOKEN_FILE` / `LOCKPIN_TELEGRAM_BOT_TOKEN` | *(required if enabled)* | Path to bot token (`0600` or `0400` permissions) or env override; never logged or exposed in the UI. |
-| `notifications.telegram.chat_id` | `LOCKPIN_TELEGRAM_CHAT_ID` | *(required if enabled)* | Target user, group, or supergroup/channel ID. |
-| `notifications.telegram.thread_id` | `LOCKPIN_TELEGRAM_THREAD_ID` | `0` | Optional forum topic ID for Telegram supergroups. |
-| `notifications.telegram.api_base_url` | `LOCKPIN_TELEGRAM_API_BASE_URL` | `https://api.telegram.org` | Telegram Bot API base URL (HTTPS required except localhost dev). |
-| `notifications.telegram.timeout` | `LOCKPIN_TELEGRAM_TIMEOUT` | `10s` | Per-request HTTP timeout for Telegram delivery. |
-| `notifications.telegram.dedup_window` | `LOCKPIN_TELEGRAM_DEDUP_WINDOW` | `5m` | Cooldown per `(event_type, target, ip)` to suppress alert storms. |
-| `notifications.telegram.events` | `LOCKPIN_TELEGRAM_EVENTS` | *(security defaults)* | Comma-separated allowlist of event types (`auth.rate_limited`, `oidc.refresh_reuse_detected`, `admin.access_denied`, `credential.webauthn_failed`, `auth.webauthn_failed`, `credential.changed`, `admin.sessions.revoke_all`, `signing_key.rotated`). |
+| `notifications.telegram.*` | `LOCKPIN_TELEGRAM_*` | `enabled: false` | Optional Telegram Bot API security alerts (`auth.rate_limited`, `oidc.refresh_reuse_detected`, `admin.access_denied`, `credential.webauthn_failed`, `auth.webauthn_failed`, `credential.changed`, `admin.sessions.revoke_all`, `signing_key.rotated`, `security.lockdown_changed`). |
 
 ## Architecture
 
 ```mermaid
 flowchart TD
     RP["OIDC Relying Parties"] -->|"/.well-known/*, /oidc/*"| Web["internal/web (chi + embedded SPA)"]
-    Browser["User / Admin Browser"] -->|"UI, /api/v1/*"| Web
+    Browser["User / Admin Browser"] -->|"UI, /api/v1/*, /api/about/*"| Web
     Proxy["Caddy / Traefik / Nginx"] -->|"/auth/forward"| Web
 
     Web --> OIDC["internal/oidc (zitadel/oidc adapter)"]
@@ -250,16 +265,16 @@ flowchart TD
 
 ### Tech Stack
 
-| Layer | Technology | License |
-| :--- | :--- | :--- |
-| Language & Runtime | Go 1.27.5 | BSD-3-Clause |
-| HTTP Router | `github.com/go-chi/chi/v5` | MIT |
-| OIDC Types & JWT | `github.com/zitadel/oidc/v3`, `github.com/go-jose/go-jose/v4` | Apache-2.0 |
-| WebAuthn / Passkeys | `github.com/go-webauthn/webauthn` | BSD-3-Clause |
-| TOTP | `github.com/pquerna/otp` | Apache-2.0 |
-| Cryptography | `golang.org/x/crypto` (Argon2id) + Go stdlib (HKDF, AES-256-GCM, RSA, Ed25519) | BSD-3-Clause |
-| Storage | DecentDB (`decentdb-go/v3` `v3.3.0`), PostgreSQL (`github.com/jackc/pgx/v5`) | Apache-2.0 / MIT |
-| Frontend | React 18, React Router 7, TypeScript, Vite 6, Mantine 7, Tabler Icons | MIT / Apache-2.0 |
+| Layer | Technology | Version | License |
+| :--- | :--- | :--- | :--- |
+| Language & Runtime | Go | `1.27.5` | BSD-3-Clause |
+| HTTP Router | `github.com/go-chi/chi/v5` | `v5.5.0` | MIT |
+| OIDC Types & JWT | `github.com/zitadel/oidc/v3`, `github.com/go-jose/go-jose/v4` | `v3.57.1` / `v4.1.9` | Apache-2.0 |
+| WebAuthn / Passkeys | `github.com/go-webauthn/webauthn` | `v0.18.2` | BSD-3-Clause |
+| TOTP | `github.com/pquerna/otp` | `v1.5.0` | Apache-2.0 |
+| Cryptography | `golang.org/x/crypto` (Argon2id) + Go stdlib (HKDF, AES-256-GCM, Ed25519, ECDSA P-256, RSA) | `v0.62.0` | BSD-3-Clause |
+| Storage | DecentDB (`decentdb-go/v3`), PostgreSQL (`github.com/jackc/pgx/v5`) | `v3.3.0` / `v5.14.1` | Apache-2.0 / MIT |
+| Frontend | React, React Router, TypeScript, Vite, Mantine, Tabler Icons | `18` / `7` / `5.9` / `6` / `7` / `3.64` | MIT / Apache-2.0 |
 
 ## Development
 
@@ -290,27 +305,11 @@ make verify-foss
 
 Key repository paths:
 
-- `cmd/lockpin/` — CLI entrypoint and explicit dependency wiring
+- `cmd/lockpin/` — CLI entrypoint, `lockdown` escape hatch, `0600` control socket, and explicit wiring
 - `internal/config/` — YAML & `LOCKPIN_*` env loader and strict validation
 - `internal/crypto/` — Master key envelope encryption, Argon2id, tokens, JWKs, UUIDv7
-- `internal/storage/` — Provider contracts, `decentdb`, `postgres`, and shared `contracttest`
+- `internal/storage/` — Provider contracts, `decentdb`, `postgres`, and shared `contracttest` (Schema v4)
 - `internal/directory/`, `internal/access/`, `internal/events/`, `internal/methods/`, `internal/login/` — Core domain packages
 - `internal/oidc/` — Anti-corruption adapter keeping third-party OIDC types isolated
-- `internal/web/` — HTTP router, CSRF/security middleware, Forward Auth, embedded `dist/`
+- `internal/web/` — HTTP router, Lockdown & CSRF/security middleware, About & Security Posture APIs, Forward Auth, embedded `dist/`
 - `ui/` — Vite + React + TypeScript + Mantine source and brand assets (`ui/public/`, `ui/src/theme.ts`)
-
-## Documentation & Status
-
-- [`AGENTS.md`](AGENTS.md) — Contributor and coding-agent rules, build prerequisites, and quality gates
-- [`CHANGELOG.md`](CHANGELOG.md) — Release and capability history (Keep a Changelog / SemVer 2.0.0)
-- [`design/PROD.md`](design/PROD.md) — Product Requirements Document (`FR-01`–`FR-22`)
-- [`design/SPEC.md`](design/SPEC.md) — Technical Architecture, Schema v2, and test matrix (`T01`–`T24`)
-- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Push/PR CI (`--postgres`, `npm audit`, `govulncheck`, `dist` sync, Docker smoke build)
-- [`.github/workflows/release.yml`](.github/workflows/release.yml) — Automated multi-arch release and GHCR publishing workflow
-- [`Dockerfile.release`](Dockerfile.release) — Multi-arch dual-engine release container image (`gcr.io/distroless/cc-debian13:nonroot`)
-- [`assets/README.md`](assets/README.md) — Brand kit, SVGs, favicons, and design tokens
-- [`THIRD_PARTY_NOTICES`](THIRD_PARTY_NOTICES) — Generated license attribution for compiled Go modules and npm packages
-
-## License
-
-Licensed under the [Apache License, Version 2.0](LICENSE).

@@ -89,6 +89,7 @@ Secrets must be supplied via file paths (`*_file`) or environment variables (`LO
 ```yaml
 issuer: "https://auth.lab.example.com"   # Must be HTTPS (except explicit --dev-insecure-localhost)
 listen_addr: "0.0.0.0:8080"
+# control_socket: "/var/lib/lockpin/lockpin.ctl.sock" # Optional 0600 Unix socket for out-of-band CLI lockdown control
 
 trusted_proxies:
   - "127.0.0.1/32"
@@ -157,6 +158,7 @@ notifications:
       - "credential.changed"
       - "admin.sessions.revoke_all"
       - "signing_key.rotated"
+      - "security.lockdown_changed"
 ```
 
 ---
@@ -231,7 +233,7 @@ Timestamps are stored in UTC with millisecond or microsecond precision preserved
     * `expires_at` (TIMESTAMP — max 10 minutes), `consumed_at` (TIMESTAMP NULL)
 13. **`oidc_auth_codes` & `oidc_grants`**
     * `oidc_auth_codes`: `code_sha256` (`BYTEA` PK), `application_id` (FK), `subject_principal_id` (FK), `actor_principal_id` (FK), `auth_source` (`TEXT`), `redirect_uri` (`TEXT`), `scopes` (`TEXT`), `nonce` (`TEXT`), `amr` (`TEXT`), `auth_time` (TIMESTAMP), `code_challenge` (`TEXT`), `code_challenge_method` (`TEXT`), `expires_at` (TIMESTAMP — 60s), `consumed_at` (TIMESTAMP NULL), `granted_family_id` (`TEXT NULL` — revokes issued grant family on code replay).
-    * `oidc_grants` *(Refresh token families)*: `id` (UUIDv7 PK), `family_id` (UUIDv7), `current_token_sha256` (`BYTEA UNIQUE`), `previous_token_sha256` (`BYTEA NULL` — legacy replay detection fallback), `application_id` (FK), `subject_principal_id` (FK), `actor_principal_id` (FK), `auth_source` (`TEXT`), `scopes` (`TEXT`), `amr` (`TEXT`), `auth_time` (TIMESTAMP), `expires_at`, `revoked_at`.
+    * `oidc_grants` *(Refresh token families)*: `id` (UUIDv7 PK), `family_id` (UUIDv7), `current_token_sha256` (`BYTEA UNIQUE`), `previous_token_sha256` (`BYTEA NULL` — legacy replay detection fallback), `application_id` (FK), `subject_principal_id` (FK), `actor_principal_id` (FK), `auth_source` (`TEXT`), `scopes` (`TEXT`), `amr` (`TEXT`), `auth_time` (TIMESTAMP), `expires_at`, `revoked_at`, `revocation_reason` (`TEXT` — Schema v4, e.g. `'emergency_evacuation'` or `'emergency_freeze'`).
     * `oidc_refresh_token_history`: `token_sha256` (PK), `family_id`, `application_id`, `subject_principal_id`, `actor_principal_id`, `rotated_at` — retains rotated refresh token hashes for multi-generation replay detection and family revocation.
 14. **`signing_keys`**
     * `kid` (`TEXT` PK), `alg` (`'RS256'` | `'EdDSA'` | `'ES256'`), `status` (`'active'` | `'verify_only'` | `'retired'`), `public_jwk_json` (`TEXT`), `private_key_ciphertext` (`BYTEA` — AES-256-GCM encrypted with `kid`+`alg` as AAD), `created_at`, `rotated_at`, `expires_at`.
@@ -240,6 +242,8 @@ Timestamps are stored in UTC with millisecond or microsecond precision preserved
 16. **`audit_events` & `outbox_messages`** *(Written inside the mutating domain transaction)*
     * `audit_events`: `id` (UUIDv7 PK), `occurred_at`, `event_type` (`TEXT`), `actor_principal_id` (UUID NULL), `subject_principal_id` (UUID NULL), `application_id` (UUID NULL), `ip_addr` (`TEXT`), `outcome` (`'success'` | `'denied'` | `'error'`), `reason_code` (`TEXT`), `metadata_json` (`TEXT` — strictly scrubbed of secrets).
     * `outbox_messages`: `id` (UUIDv7 PK), `topic` (`'email.invite'` | `'email.recovery'` | `'alert.security'` | `'alert.test'`), `payload_json` (`TEXT`), `attempts` (`INT`), `next_attempt_at` (TIMESTAMP), `locked_until` (TIMESTAMP NULL), `delivered_at` (TIMESTAMP NULL), `last_error` (`TEXT`).
+17. **`system_lockdown`** *(Schema v4 — global two-stage Emergency Lockdown / `auth_lockdown_mode`)*
+    * `id` (`INT` PK fixed to `1`), `mode` (`TEXT`: `'normal'` | `'freeze'` | `'evacuate'`), `reason` (`TEXT`), `actor` (`TEXT`), `source` (`TEXT`), `engaged_at` (TIMESTAMP NULL), `updated_at` (TIMESTAMP).
 
 ---
 
@@ -459,14 +463,14 @@ LockPin requires 100% OSI-approved Free and Open-Source licensing across every c
 
 | Layer | Component | Version Baseline | License |
 | :--- | :--- | :--- | :--- |
-| **Core Language** | Go Standard Library & Toolchain | Go 1.27.2+ (pinned in CI via `go.mod`) | BSD-3-Clause |
+| **Core Language** | Go Standard Library & Toolchain | Go 1.27.5+ (pinned in CI via `go.mod`) | BSD-3-Clause |
 | **OIDC Types** | `github.com/zitadel/oidc/v3` (`pkg/oidc` types only) | `v3.57.1` | Apache-2.0 |
 | **JOSE / JWT** | `github.com/go-jose/go-jose/v4` | `v4.1.9` | Apache-2.0 |
 | **WebAuthn / Passkeys** | `github.com/go-webauthn/webauthn` | `v0.18.2` | BSD-3-Clause |
 | **TOTP** | `github.com/pquerna/otp` | `v1.5.0` | Apache-2.0 |
-| **PostgreSQL Driver** | `github.com/jackc/pgx/v5` | `v5.7.2` | MIT |
-| **Cryptography** | `golang.org/x/crypto` (Argon2id, HKDF, Ed25519) | `v0.57.0` | BSD-3-Clause |
-| **Embedded Storage** | `DecentDB` + `decentdb-go` binding | Launch baseline | Apache-2.0 |
+| **PostgreSQL Driver** | `github.com/jackc/pgx/v5` | `v5.14.1` | MIT |
+| **Cryptography** | `golang.org/x/crypto` (Argon2id, HKDF, Ed25519) | `v0.62.0` | BSD-3-Clause |
+| **Embedded Storage** | `DecentDB` + `decentdb-go/v3` binding | `v3.3.0` | Apache-2.0 |
 | **HTTP Router** | `github.com/go-chi/chi/v5` | `v5.5.0` | MIT |
 | **Frontend UI** | `React`, `Vite`, `Mantine`, `@tabler/icons-react` | Pinned lockfile | MIT |
 | **Frontend Compiler** | `TypeScript` | Pinned lockfile | Apache-2.0 |

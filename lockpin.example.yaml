@@ -3,6 +3,7 @@
 
 issuer: "https://auth.lab.example.com"   # Must be HTTPS (except explicit --dev-insecure-localhost)
 listen_addr: "0.0.0.0:8080"
+# control_socket: "/var/lib/lockpin/lockpin.ctl.sock" # Optional 0600 Unix socket for out-of-band CLI lockdown control
 
 trusted_proxies:
   - "127.0.0.1/32"
@@ -16,6 +17,7 @@ security:
   admin_mfa_max_age: "1h"                # Maximum MFA freshness for general admin access
   admin_sensitive_mfa_max_age: "15m"     # Tighter MFA freshness for key rotation, backup, admin/app edits
   account_reauth_window: "10m"           # Fresh auth window before modifying TOTP, passkeys, or recovery codes
+  enable_legacy_rs256: false             # Opt-in only (ENABLE_LEGACY_RS256 / LOCKPIN_ENABLE_LEGACY_RS256)
   personas_enabled: false                # Hard v1 kill-switch; reserved for v2 non-prod Persona Mode
   password_min_length: 12
   argon2_memory_kib: 65536
@@ -35,6 +37,7 @@ storage:
   provider: "decentdb"                   # Required: "decentdb" or "postgres" (never auto-switches)
   decentdb:
     path: "/var/lib/lockpin/lockpin.ddb"
+    encrypt: false                       # Optional: enable XChaCha20-Poly1305 TDE (LOCKPIN_DECENTDB_ENCRYPT)
   postgres:
     dsn_file: "/run/secrets/lockpin_pg_dsn"
     max_open_conns: 15
@@ -69,3 +72,4 @@ notifications:
       - "credential.changed"
       - "admin.sessions.revoke_all"
       - "signing_key.rotated"
+      - "security.lockdown_changed"
