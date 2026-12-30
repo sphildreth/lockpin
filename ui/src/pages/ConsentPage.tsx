@@ -13,6 +13,7 @@ import {
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError, apiRequest } from '../api';
 import { LockPinLogo } from '../components/LockPinLogo';
+import { PublicTrustFooter } from '../components/PublicTrustFooter';
 
 interface TxInfo {
   tx_id: string;
@@ -81,6 +82,7 @@ export function ConsentPage() {
                 <Button onClick={() => navigate('/account')}>Return to portal</Button>
               </>
             )}
+            <PublicTrustFooter />
           </Stack>
         </Card>
       </Container>

@@ -16,6 +16,8 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"sort"
+	"strings"
 	"syscall"
 	"time"
 
@@ -33,7 +35,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/web"
 )
 
-var version = "1.1.0-dev"
+var version = "1.2.0-dev"
 
 func main() {
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
@@ -83,13 +85,20 @@ func run(args []string, stdout, stderr io.Writer) error {
 	return spec.Run(args[1:], stdout, stderr)
 }
 
-func openStorage(ctx context.Context, cfg *config.Config, raw bool) (storage.Provider, error) {
+func openStorage(ctx context.Context, cfg *config.Config, env *crypto.Envelope, raw bool) (storage.Provider, error) {
 	switch cfg.Storage.Provider {
 	case config.ProviderDecentDB:
-		if raw {
-			return decentdb.OpenRaw(ctx, cfg.Storage.DecentDB.Path)
+		var opts decentdb.OpenOptions
+		if cfg.Storage.DecentDB.Encrypt {
+			if env == nil {
+				return nil, errors.New("master key envelope required when storage.decentdb.encrypt is enabled")
+			}
+			opts.EncryptionKeyHex = env.DecentDBKeyHex()
 		}
-		return decentdb.Open(ctx, cfg.Storage.DecentDB.Path)
+		if raw {
+			return decentdb.OpenRawWithOptions(ctx, cfg.Storage.DecentDB.Path, opts)
+		}
+		return decentdb.OpenWithOptions(ctx, cfg.Storage.DecentDB.Path, opts)
 	case config.ProviderPostgres:
 		dsn, err := cfg.ResolvePostgresDSN()
 		if err != nil {
@@ -212,10 +221,17 @@ func cmdMigrate(args []string, stdout, stderr io.Writer) error {
 	if err != nil || shown {
 		return err
 	}
+	var env *crypto.Envelope
+	if cfg.Storage.Provider == config.ProviderDecentDB && cfg.Storage.DecentDB.Encrypt {
+		env, err = loadEnvelope(cfg)
+		if err != nil {
+			return err
+		}
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	store, err := openStorage(ctx, cfg, true)
+	store, err := openStorage(ctx, cfg, env, true)
 	if err != nil {
 		return err
 	}
@@ -253,26 +269,26 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 
-	store, err := openStorage(ctx, cfg, true)
+	store, err := openStorage(ctx, cfg, env, true)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 
-	// Generate initial RS256 and EdDSA signing keys encrypted with row-bound AAD.
-	rsaKP, err := crypto.GenerateSigningKey(crypto.AlgRS256)
-	if err != nil {
-		return err
-	}
+	// Generate initial EdDSA and ES256 signing keys (plus RS256 only if opted in).
 	edKP, err := crypto.GenerateSigningKey(crypto.AlgEdDSA)
 	if err != nil {
 		return err
 	}
-	rsaCT, err := env.EncryptJWK(rsaKP.KID, string(rsaKP.Alg), rsaKP.PrivateKeyPEM)
+	esKP, err := crypto.GenerateSigningKey(crypto.AlgES256)
 	if err != nil {
 		return err
 	}
 	edCT, err := env.EncryptJWK(edKP.KID, string(edKP.Alg), edKP.PrivateKeyPEM)
+	if err != nil {
+		return err
+	}
+	esCT, err := env.EncryptJWK(esKP.KID, string(esKP.Alg), esKP.PrivateKeyPEM)
 	if err != nil {
 		return err
 	}
@@ -284,13 +300,29 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	now := time.Now().UTC().Truncate(time.Microsecond)
 	keys := []storage.SigningKey{
 		{
-			KID: rsaKP.KID, Alg: string(rsaKP.Alg), Status: storage.KeyStatusActive,
-			PublicJWKJSON: rsaKP.PublicJWKJSON, PrivateKeyCiphertext: rsaCT, CreatedAt: now,
-		},
-		{
 			KID: edKP.KID, Alg: string(edKP.Alg), Status: storage.KeyStatusActive,
 			PublicJWKJSON: edKP.PublicJWKJSON, PrivateKeyCiphertext: edCT, CreatedAt: now,
 		},
+		{
+			KID: esKP.KID, Alg: string(esKP.Alg), Status: storage.KeyStatusActive,
+			PublicJWKJSON: esKP.PublicJWKJSON, PrivateKeyCiphertext: esCT, CreatedAt: now,
+		},
+	}
+	var rsaKID string
+	if cfg.Security.EnableLegacyRS256 {
+		rsaKP, err := crypto.GenerateSigningKey(crypto.AlgRS256)
+		if err != nil {
+			return err
+		}
+		rsaCT, err := env.EncryptJWK(rsaKP.KID, string(rsaKP.Alg), rsaKP.PrivateKeyPEM)
+		if err != nil {
+			return err
+		}
+		keys = append(keys, storage.SigningKey{
+			KID: rsaKP.KID, Alg: string(rsaKP.Alg), Status: storage.KeyStatusActive,
+			PublicJWKJSON: rsaKP.PublicJWKJSON, PrivateKeyCiphertext: rsaCT, CreatedAt: now,
+		})
+		rsaKID = rsaKP.KID
 	}
 	invite := storage.Invitation{
 		ID:           crypto.NewUUIDv7(),
@@ -304,16 +336,25 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 
 	enrollURL := cfg.Issuer + "/enroll?token=" + rawInvite
 	fmt.Fprintf(stdout, "LockPin bootstrapped successfully.\n")
-	fmt.Fprintf(stdout, "RS256 KID: %s\n", rsaKP.KID)
 	fmt.Fprintf(stdout, "EdDSA KID: %s\n", edKP.KID)
+	fmt.Fprintf(stdout, "ES256 KID: %s\n", esKP.KID)
+	if rsaKID != "" {
+		fmt.Fprintf(stdout, "RS256 KID: %s\n", rsaKID)
+	}
 	fmt.Fprintf(stdout, "Admin enrollment URL (single-use, expires in 15m):\n%s\n", enrollURL)
 	return nil
 }
 
 func cmdServe(args []string, stdout, stderr io.Writer) error {
-	cfg, shown, err := parseConfigFlags(specByName("serve"), args, stdout, stderr, nil)
+	var liftOnBoot bool
+	cfg, shown, err := parseConfigFlags(specByName("serve"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.BoolVar(&liftOnBoot, "lift-lockdown-on-boot", false, "lift any active freeze/evacuate lockdown on startup")
+	})
 	if err != nil || shown {
 		return err
+	}
+	if liftOnBoot {
+		cfg.EmergencyLiftOnBoot = true
 	}
 	logger := config.NewLogger(cfg.Logging, stderr)
 	env, err := loadEnvelope(cfg)
@@ -325,13 +366,14 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 	defer stop()
 
 	// Fail closed: Open never creates/auto-bootstraps an empty or missing database.
-	store, err := openStorage(ctx, cfg, false)
+	store, err := openStorage(ctx, cfg, env, false)
 	if err != nil {
 		return err
 	}
 	defer store.Close()
 
 	km := oidc.NewKeyManager(store, env, cfg.Issuer)
+	km.SetLegacyRS256(cfg.Security.EnableLegacyRS256)
 	if err := km.VerifyStartup(ctx); err != nil {
 		return fmt.Errorf("signing key verification failed (check master key): %w", err)
 	}
@@ -398,6 +440,17 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		Logger:    logger,
 	})
 
+	if err := webSrv.Lockdown().ApplyBootFailsafe(ctx); err != nil {
+		return fmt.Errorf("apply lockdown boot failsafe: %w", err)
+	}
+	webSrv.Lockdown().StartPoller(ctx, time.Second)
+
+	cleanupCTL, err := startLockdownControlSocket(ctx, cfg.EffectiveControlSocket(), store, webSrv.Lockdown(), cfg.Security.EnableLegacyRS256)
+	if err != nil {
+		return err
+	}
+	defer cleanupCTL()
+
 	httpSrv := &http.Server{
 		Addr:              cfg.ListenAddr,
 		Handler:           webSrv.Handler(),
@@ -454,7 +507,14 @@ func cmdBackup(args []string, stdout, stderr io.Writer) error {
 	if outPath == "" {
 		return newUsageErr("--out <path> is required for decentdb backup")
 	}
-	store, err := openStorage(ctx, cfg, false)
+	var env *crypto.Envelope
+	if cfg.Storage.DecentDB.Encrypt {
+		env, err = loadEnvelope(cfg)
+		if err != nil {
+			return err
+		}
+	}
+	store, err := openStorage(ctx, cfg, env, false)
 	if err != nil {
 		if errors.Is(err, storage.ErrVolumeLocked) {
 			return fmt.Errorf("%w: stop `lockpin serve` before running `lockpin backup` on DecentDB, or trigger an online backup via POST /api/v1/admin/backup (Admin -> Overview)", err)
@@ -490,9 +550,13 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 		if backupFile == "" {
 			return newUsageErr("--file <path> is required for decentdb verify-backup")
 		}
-		store, err = decentdb.Open(ctx, backupFile)
+		var opts decentdb.OpenOptions
+		if cfg.Storage.DecentDB.Encrypt {
+			opts.EncryptionKeyHex = env.DecentDBKeyHex()
+		}
+		store, err = decentdb.OpenWithOptions(ctx, backupFile, opts)
 	} else {
-		store, err = openStorage(ctx, cfg, false)
+		store, err = openStorage(ctx, cfg, env, false)
 	}
 	if err != nil {
 		return err
@@ -500,6 +564,7 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 	defer store.Close()
 
 	km := oidc.NewKeyManager(store, env, cfg.Issuer)
+	km.SetLegacyRS256(cfg.Security.EnableLegacyRS256)
 	if err := km.VerifyStartup(ctx); err != nil {
 		return fmt.Errorf("backup key verification failed: %w", err)
 	}
@@ -507,12 +572,15 @@ func cmdVerifyBackup(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
-	fmt.Fprintf(stdout, "Backup verified OK (%d signing keys; master key decrypts active RS256 & EdDSA keys).\n", len(keys))
+	fmt.Fprintf(stdout, "Backup verified OK (%d signing keys; master key decrypts active keys: %s).\n", len(keys), strings.Join(km.ActiveAlgorithms(), ", "))
 	return nil
 }
 
 func cmdDoctor(args []string, stdout, stderr io.Writer) error {
-	cfg, shown, err := parseConfigFlags(specByName("doctor"), args, stdout, stderr, nil)
+	var strict bool
+	cfg, shown, err := parseConfigFlags(specByName("doctor"), args, stdout, stderr, func(fs *flag.FlagSet) {
+		fs.BoolVar(&strict, "strict", false, "exit non-zero if any Security & Trust posture check is degraded")
+	})
 	if err != nil || shown {
 		return err
 	}
@@ -545,11 +613,15 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
-	store, err := openStorage(ctx, cfg, false)
+	store, err := openStorage(ctx, cfg, env, false)
 	if err != nil {
 		return fmt.Errorf("[FAIL] storage: %w", err)
 	}
 	defer store.Close()
+
+	if cfg.Storage.Provider == config.ProviderDecentDB && cfg.Storage.DecentDB.Encrypt {
+		fmt.Fprintf(stdout, "[OK] decentdb transparent data encryption enabled\n")
+	}
 
 	ver, err := store.SchemaVersion(ctx)
 	if err != nil {
@@ -558,9 +630,80 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "[OK] storage initialized (schema version %d)\n", ver)
 
 	km := oidc.NewKeyManager(store, env, cfg.Issuer)
+	km.SetLegacyRS256(cfg.Security.EnableLegacyRS256)
 	if err := km.VerifyStartup(ctx); err != nil {
 		return fmt.Errorf("[FAIL] signing keys: %w", err)
 	}
-	fmt.Fprintf(stdout, "[OK] active RS256 and EdDSA signing keys decrypt cleanly\n")
+	fmt.Fprintf(stdout, "[OK] active signing keys decrypt cleanly (%s)\n", strings.Join(km.ActiveAlgorithms(), ", "))
+
+	// Security & Trust posture checks (mirrors /about live runtime attestations).
+	warnings := 0
+
+	if cfg.IsHTTPS() && !cfg.DevInsecureLocalhost && cfg.WebAuthnRPID() != "" && cfg.IssuerOrigin() != "" {
+		fmt.Fprintf(stdout, "[OK] transport, HSTS, __Host- cookies, and WebAuthn HTTPS origin binding enforced\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] transport/cookies/WebAuthn degraded: non-HTTPS issuer or --dev-insecure-localhost active (disables HTTPS enforcement, HSTS, __Host-/Secure cookies, and HTTPS WebAuthn origin binding; configure an https:// issuer without --dev-insecure-localhost for production)\n")
+	}
+
+	if cfg.HasExplicitProxyAllowlist() {
+		fmt.Fprintf(stdout, "[OK] proxy trust explicit allowlist enforced (%d CIDR(s))\n", len(cfg.TrustedProxyPrefixes))
+	} else if len(cfg.TrustedProxyPrefixes) == 0 {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies is empty (Security & Trust shows \"Degraded: Permissive\"; set trusted_proxies / LOCKPIN_TRUSTED_PROXIES to explicit reverse-proxy CIDRs such as 127.0.0.1/32)\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies contains a wildcard CIDR (0.0.0.0/0 or ::/0) (Security & Trust shows \"Degraded: Permissive\"; replace with explicit reverse-proxy CIDRs)\n")
+	}
+
+	if cfg.Security.Argon2MemoryKiB >= config.MinArgon2MemoryKiB &&
+		cfg.Security.Argon2Iterations >= config.MinArgon2Iterations &&
+		cfg.Security.Argon2Parallelism >= config.MinArgon2Parallelism {
+		fmt.Fprintf(stdout, "[OK] password KDF baseline enforced (Argon2id)\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] password KDF degraded: Argon2id parameters below hardened baseline\n")
+	}
+
+	apps, err := store.ListApplications(ctx)
+	if err != nil {
+		return fmt.Errorf("[FAIL] list applications for PKCE check: %w", err)
+	}
+	clients, err := store.ListOIDCClients(ctx)
+	if err != nil {
+		return fmt.Errorf("[FAIL] list OIDC clients for PKCE check: %w", err)
+	}
+	enabledOIDCSlug := make(map[string]string, len(apps))
+	for _, app := range apps {
+		if app.Enabled && app.Mode == storage.AppModeOIDC {
+			enabledOIDCSlug[app.ID] = app.Slug
+		}
+	}
+	var nonPKCE []string
+	for _, cl := range clients {
+		slug, ok := enabledOIDCSlug[cl.ApplicationID]
+		if !ok {
+			continue
+		}
+		if !cl.RequirePKCE && cl.ClientType != "public" {
+			nonPKCE = append(nonPKCE, slug)
+		}
+	}
+	sort.Strings(nonPKCE)
+	if len(nonPKCE) == 0 {
+		fmt.Fprintf(stdout, "[OK] mandatory S256 PKCE enforced across all enabled OIDC clients\n")
+	} else {
+		warnings++
+		fmt.Fprintf(stdout, "[WARN] mandatory PKCE degraded: %d enabled OIDC client(s) allow non-PKCE flows (%s) (enable require_pkce in Admin -> Applications if supported by the relying party)\n", len(nonPKCE), strings.Join(nonPKCE, ", "))
+	}
+
+	if warnings == 0 {
+		fmt.Fprintf(stdout, "[OK] Security & Trust posture: ENFORCED (all runtime attestations passing)\n")
+		return nil
+	}
+	fmt.Fprintf(stdout, "[WARN] Security & Trust posture: DEGRADED (%d warning(s) above will surface as Degraded on /about)\n", warnings)
+	if strict {
+		return fmt.Errorf("doctor --strict failed: %d security posture warning(s) detected", warnings)
+	}
 	return nil
 }

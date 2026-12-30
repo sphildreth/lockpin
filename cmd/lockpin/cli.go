@@ -60,7 +60,8 @@ func buildCommands() []commandSpec {
 			Summary: "Initialize an empty database and print a one-time admin enrollment URL",
 			Usage:   "lockpin bootstrap [flags]",
 			Description: `Acquires the storage lock, verifies the database is uninitialized, creates the
-canonical 16-table schema, generates master-key-encrypted RS256 and EdDSA signing
+canonical 16-table schema, generates master-key-encrypted EdDSA and ES256 signing
+keys (plus RS256 only when security.enable_legacy_rs256 / ENABLE_LEGACY_RS256 is true),
 keys, creates a single-use 15-minute admin enrollment token, and writes the
 enrollment URL to stdout. Fails closed if the database is already initialized.`,
 			Flags: addCommonConfigFlags,
@@ -76,13 +77,17 @@ enrollment URL to stdout. Fails closed if the database is already initialized.`,
 			Summary: "Run the LockPin HTTP server and transactional outbox worker",
 			Usage:   "lockpin serve [flags]",
 			Description: `Verifies that storage is already bootstrapped and schema version matches, checks
-that the master key decrypts active RS256 and EdDSA signing keys, starts the
+that the master key decrypts active signing keys (EdDSA/ES256, plus RS256 when opted in), starts the
 background outbox dispatcher, and serves OIDC, Forward Auth, REST APIs, and the
 embedded React + Mantine SPA with graceful SIGINT/SIGTERM shutdown. Fails closed
 if the database is missing, empty, locked, or unreachable.`,
-			Flags: addCommonConfigFlags,
+			Flags: func(fs *flag.FlagSet) {
+				addCommonConfigFlags(fs)
+				fs.Bool("lift-lockdown-on-boot", false, "lift any active freeze/evacuate lockdown on startup")
+			},
 			Examples: []string{
 				"lockpin serve --config /etc/lockpin/lockpin.yaml",
+				"lockpin serve --lift-lockdown-on-boot --config /etc/lockpin/lockpin.yaml",
 				"lockpin serve --dev-insecure-localhost",
 			},
 			EnvVars: commonEnvVars,
@@ -109,17 +114,25 @@ prints the previous and current schema versions.`,
 		},
 		{
 			Name:    "doctor",
-			Summary: "Validate config, master key permissions, storage, and signing keys",
+			Summary: "Validate config, keys, storage, and Security & Trust posture",
 			Usage:   "lockpin doctor [flags]",
-			Description: `Runs non-destructive readiness diagnostics: validates configuration and HTTPS
-issuer alignment, checks master_key_file permissions (must be 0600 or 0400),
-verifies notifications.telegram.bot_token_file permissions and token resolution
-when Telegram alerts are enabled, verifies storage connectivity and schema
-version, and confirms active RS256 and EdDSA signing keys decrypt cleanly with
-the configured master key.`,
-			Flags: addCommonConfigFlags,
+			Description: `Runs non-destructive readiness and security posture diagnostics: validates
+configuration and HTTPS issuer alignment, checks master_key_file permissions
+(must be 0600 or 0400), verifies notifications.telegram.bot_token_file
+permissions and token resolution when Telegram alerts are enabled, verifies
+storage connectivity and schema version, confirms active signing keys (EdDSA/ES256,
+plus RS256 when security.enable_legacy_rs256 / ENABLE_LEGACY_RS256 is true)
+runtime condition that can surface as Degraded on the /about ("Security &
+Trust") page (HTTPS/HSTS/cookies/WebAuthn origin binding, explicit
+trusted_proxies allowlist, Argon2id baseline, and S256 PKCE across enabled
+OIDC clients). Pass --strict to exit non-zero on any posture warning.`,
+			Flags: func(fs *flag.FlagSet) {
+				addCommonConfigFlags(fs)
+				fs.Bool("strict", false, "exit non-zero if any Security & Trust posture check is degraded")
+			},
 			Examples: []string{
 				"lockpin doctor --config /etc/lockpin/lockpin.yaml",
+				"lockpin doctor --strict --config /etc/lockpin/lockpin.yaml",
 				"lockpin doctor --dev-insecure-localhost",
 			},
 			EnvVars: commonEnvVars,
@@ -150,7 +163,8 @@ recommended custom-format pg_dump command.`,
 			Summary: "Verify backup integrity and master-key signing key decryption",
 			Usage:   "lockpin verify-backup --file <path> [flags]",
 			Description: `Opens the backup database (for decentdb) or configured PostgreSQL store,
-verifies schema initialization, and confirms that active RS256 and EdDSA signing
+verifies schema initialization, and confirms that active signing keys decrypt
+cleanly with the configured master key.
 keys decrypt cleanly with the supplied master key.`,
 			Flags: func(fs *flag.FlagSet) {
 				addCommonConfigFlags(fs)
@@ -206,6 +220,48 @@ and which storage providers are compiled into this binary.`,
 				"lockpin version --short",
 			},
 			Run: cmdVersion,
+		},
+		{
+			Name:    "lockdown",
+			Summary: "Inspect, engage, or lift Emergency Lockdown (Deadbolt Mode) out-of-band",
+			Usage:   "lockpin lockdown <status|lift|freeze|evacuate> [flags]",
+			Description: `Out-of-band CLI escape hatch operating directly against the configured database
+or the running daemon's 0600 local Unix control socket (never requires HTTP/OIDC):
+  status    Print current auth_lockdown_mode, metadata, active KIDs, and counts (--json supported)
+  lift      Restore normal operation (idempotent; default reason provided)
+  freeze    Engage Level 1 Auth Freeze (optional --revoke-sessions)
+  evacuate  Engage Level 2 Hard Evacuation (wipes all sessions/tokens and rotates signing keys; requires --yes/--confirm non-interactively)
+
+Also aliased as "lockpin admin lockdown ...".`,
+			Flags: func(fs *flag.FlagSet) {
+				addCommonConfigFlags(fs)
+				fs.Bool("json", false, "output status as JSON (status subcommand)")
+				fs.String("reason", "", "incident or recovery reason string")
+				fs.Bool("revoke-sessions", false, "revoke active sessions and refresh tokens (freeze subcommand)")
+				fs.Bool("yes", false, "confirm destructive evacuation non-interactively")
+				fs.Bool("confirm", false, "confirm destructive evacuation non-interactively")
+			},
+			Examples: []string{
+				"lockpin lockdown status --config /etc/lockpin/lockpin.yaml",
+				"lockpin lockdown lift --reason \"Incident resolved\" --config /etc/lockpin/lockpin.yaml",
+				"lockpin lockdown freeze --reason \"Investigating alert\" --config /etc/lockpin/lockpin.yaml",
+				"lockpin lockdown evacuate --reason \"Key compromise\" --yes --config /etc/lockpin/lockpin.yaml",
+			},
+			EnvVars: commonEnvVars,
+			Run:     cmdLockdown,
+		},
+		{
+			Name:    "admin",
+			Summary: "Admin CLI command alias (supports: lockpin admin lockdown ...)",
+			Usage:   "lockpin admin lockdown <status|lift|freeze|evacuate> [flags]",
+			Description: `Alias namespace providing "lockpin admin lockdown ..." identically to
+"lockpin lockdown ...".`,
+			Examples: []string{
+				"lockpin admin lockdown status --config /etc/lockpin/lockpin.yaml",
+				"lockpin admin lockdown lift --reason \"Incident resolved\" --config /etc/lockpin/lockpin.yaml",
+			},
+			EnvVars: commonEnvVars,
+			Run:     cmdAdmin,
 		},
 		{
 			Name:    "help",

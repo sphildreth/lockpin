@@ -35,9 +35,11 @@ func ForwardAuthHandler(
 	loginSvc *login.Service,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Always strip any spoofed client X-LockPin-* headers before processing.
+		// Always strip spoofed client X-LockPin-* and Remote-* headers before processing.
 		for k := range r.Header {
-			if strings.HasPrefix(strings.ToLower(k), "x-lockpin-") {
+			lk := strings.ToLower(k)
+			if strings.HasPrefix(lk, "x-lockpin-") ||
+				lk == "remote-user" || lk == "remote-email" || lk == "remote-name" || lk == "remote-groups" {
 				r.Header.Del(k)
 			}
 		}

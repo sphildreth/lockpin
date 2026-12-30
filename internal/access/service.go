@@ -52,7 +52,7 @@ type AssuranceResult struct {
 func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now time.Time) AssuranceResult {
 	switch app.AssurancePolicy {
 	case storage.AssurancePasskeyRequired:
-		if sess.LastWebAuthnAt == nil || !containsAMR(sess.AMR, "hwk") || (!containsAMR(sess.AMR, "user") && !containsAMR(sess.AMR, "pwd")) {
+		if sess.LastWebAuthnAt == nil || (!containsAMR(sess.AMR, "hwk") && !containsAMR(sess.AMR, "swk")) || (!containsAMR(sess.AMR, "user") && !containsAMR(sess.AMR, "pwd")) {
 			return AssuranceResult{Satisfied: false, RequiredStep: "step_up_passkey", Reason: "passkey_required"}
 		}
 		if app.MaxAuthAgeSeconds != nil && *app.MaxAuthAgeSeconds > 0 {
@@ -156,9 +156,9 @@ func ValidateApplicationSettings(app storage.Application, client *storage.OIDCCl
 			return fmt.Errorf("invalid client_type %q (must be confidential or public)", client.ClientType)
 		}
 		switch client.SigningAlg {
-		case "RS256", "EdDSA":
+		case "RS256", "EdDSA", "ES256":
 		default:
-			return fmt.Errorf("invalid signing_alg %q (must be RS256 or EdDSA)", client.SigningAlg)
+			return fmt.Errorf("invalid signing_alg %q (must be EdDSA, ES256, or RS256)", client.SigningAlg)
 		}
 		if len(client.GrantTypes) == 0 {
 			return errors.New("grant_types must not be empty")
@@ -361,7 +361,7 @@ func (s *Service) CreateApplication(ctx context.Context, in CreateAppInput) (Cre
 		}
 		alg := in.SigningAlg
 		if alg == "" {
-			alg = "RS256"
+			alg = "EdDSA"
 			if hasPreset && preset.SigningAlg != "" {
 				alg = preset.SigningAlg
 			}

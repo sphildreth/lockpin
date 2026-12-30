@@ -69,7 +69,7 @@ func (s *Server) issueCSRFToken(w http.ResponseWriter, r *http.Request) string {
 		MaxAge:   86400,
 		HttpOnly: true,
 		Secure:   s.cfg.IsHTTPS(),
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 	})
 	return tok
 }
@@ -174,28 +174,51 @@ func (s *Server) requireAdmin(next http.Handler) http.Handler {
 }
 
 // requireSensitiveAdminMFA enforces the tighter admin_sensitive_mfa_max_age window
-// on mutating admin routes (applied directly at route registration so it cannot drift).
+// (default 15m) on mutating admin routes (applied directly at route registration so
+// it cannot drift). When admin_require_mfa is disabled, it still enforces step-up
+// freshness against the session's most recent authentication timestamp so long-lived
+// SSO sessions must re-authenticate before high-privilege mutations.
 func (s *Server) requireSensitiveAdminMFA(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if s.cfg.Security.AdminMFARequired() {
+		maxAge := s.cfg.Security.AdminSensitiveMFAMaxAge.Std()
+		if maxAge > 0 {
 			sess, p, ok := s.currentSession(r)
 			if !ok {
 				writeAPIError(w, http.StatusUnauthorized, "authentication required")
 				return
 			}
-			maxAge := s.cfg.Security.AdminSensitiveMFAMaxAge.Std()
-			if maxAge > 0 {
-				latest := sessionMFATime(sess)
-				if latest == nil || time.Now().UTC().Sub(*latest) > maxAge {
-					s.denyAdminAccess(w, r, sess, p, "mfa_step_up_required", http.StatusForbidden,
-						"Recent MFA verification is required for this admin action",
-						"admin_mfa_step_up_required")
-					return
+			var latest *time.Time
+			if s.cfg.Security.AdminMFARequired() {
+				latest = sessionMFATime(sess)
+			} else {
+				latest = sessionAuthTime(sess)
+			}
+			if latest == nil || time.Now().UTC().Sub(*latest) > maxAge {
+				msg := "Recent authentication is required for this admin action"
+				if s.cfg.Security.AdminMFARequired() {
+					msg = "Recent MFA verification is required for this admin action"
 				}
+				s.denyAdminAccess(w, r, sess, p, "mfa_step_up_required", http.StatusForbidden,
+					msg, "admin_mfa_step_up_required")
+				return
 			}
 		}
 		next.ServeHTTP(w, r)
 	})
+}
+
+func sessionAuthTime(sess storage.BrowserSession) *time.Time {
+	var latest *time.Time
+	for _, cand := range []*time.Time{sess.LastPasswordAt, sess.LastMFAAt, sess.LastWebAuthnAt} {
+		if cand == nil {
+			continue
+		}
+		if latest == nil || cand.After(*latest) {
+			t := *cand
+			latest = &t
+		}
+	}
+	return latest
 }
 
 func (s *Server) denyAdminAccess(w http.ResponseWriter, r *http.Request, sess storage.BrowserSession, p storage.Principal, reason string, status int, msg, code string) {

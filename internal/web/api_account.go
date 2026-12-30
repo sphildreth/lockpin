@@ -4,6 +4,7 @@ package web
 
 import (
 	"context"
+	"crypto/subtle"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -16,6 +17,7 @@ import (
 	"github.com/sphildreth/lockpin/internal/crypto"
 	"github.com/sphildreth/lockpin/internal/events"
 	"github.com/sphildreth/lockpin/internal/login"
+	"github.com/sphildreth/lockpin/internal/methods"
 	"github.com/sphildreth/lockpin/internal/storage"
 )
 
@@ -396,7 +398,12 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	s.revokeOtherSessions(r, p.ID, currentSess.ID, now)
+	if newRaw, newSess, err := s.login.RotateSession(ctx, currentSess, ip, r.UserAgent(), now); err == nil {
+		SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
+		s.revokeOtherSessions(r, p.ID, newSess.ID, now)
+	} else {
+		s.revokeOtherSessions(r, p.ID, currentSess.ID, now)
+	}
 	s.alerts.Notify(ctx, events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
@@ -491,8 +498,13 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	reauthLockKey := "reauth:" + p.ID + ":ip:" + ip
+	reauthAcctKey := "acct:reauth:" + p.ID
 	if s.lockouts != nil {
 		if locked, retryAfter := s.lockouts.Check(ctx, reauthLockKey, now); locked {
+			writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+			return
+		}
+		if locked, retryAfter := s.lockouts.Check(ctx, reauthAcctKey, now); locked {
 			writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
 			return
 		}
@@ -509,7 +521,13 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 			ReasonCode:         reason,
 		})
 		if s.lockouts != nil {
-			if lockedNow, retryAfter := s.lockouts.RecordFailure(ctx, reauthLockKey, now); lockedNow {
+			lockedIP, retryIP := s.lockouts.RecordFailure(ctx, reauthLockKey, now)
+			lockedAcct, retryAcct := s.lockouts.RecordFailure(ctx, reauthAcctKey, now)
+			if lockedIP || lockedAcct {
+				retryAfter := retryIP
+				if retryAcct > retryAfter {
+					retryAfter = retryAcct
+				}
 				s.recordLockoutAudit(r, now, p.ID, "reauth", retryAfter)
 				writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
 				return
@@ -581,13 +599,16 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	}
 	if s.lockouts != nil {
 		s.lockouts.Reset(ctx, reauthLockKey)
+		s.lockouts.Reset(ctx, reauthAcctKey)
 	}
 
 	sess.LastSeenAt = now
-	if err := s.store.UpdateSessionActivity(ctx, sess); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to update session")
+	newRaw, _, err := s.login.RotateSession(ctx, sess, ip, r.UserAgent(), now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to rotate session")
 		return
 	}
+	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 		ID:                 crypto.NewUUIDv7(),
 		OccurredAt:         now,
@@ -643,6 +664,19 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 	now := time.Now().UTC()
 	ip := ClientIP(r, s.cfg)
 
+	reauthLockKey := "reauth:" + p.ID + ":ip:" + ip
+	reauthAcctKey := "acct:reauth:" + p.ID
+	if s.lockouts != nil {
+		if locked, retryAfter := s.lockouts.Check(ctx, reauthLockKey, now); locked {
+			writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+			return
+		}
+		if locked, retryAfter := s.lockouts.Check(ctx, reauthAcctKey, now); locked {
+			writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+			return
+		}
+	}
+
 	rawTx := ReadCookie(r, TxCookieName(s.cfg.IsHTTPS()))
 	if rawTx == "" {
 		writeAPIError(w, http.StatusBadRequest, "missing re-auth transaction")
@@ -653,15 +687,50 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 		writeAPIError(w, http.StatusBadRequest, "re-auth transaction expired")
 		return
 	}
-	_, userVerified, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r)
+	cred, userVerified, err := s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r)
 	if err != nil {
+		reasonCode := "webauthn_failed"
+		severity := "warning"
+		detail := "Account WebAuthn re-authentication assertion failed."
+		if errors.Is(err, methods.ErrAuthenticatorCloned) {
+			reasonCode = "authenticator_cloned"
+			severity = "critical"
+			detail = "WebAuthn authenticator clone warning detected during re-authentication (signCount anomaly)."
+		}
+		s.logger.Warn("account webauthn reauth failed", "principal_id", p.ID, "reason_code", reasonCode, "error", err)
 		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "account.reauth_failed",
 			ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: ip,
-			Outcome: storage.AuditOutcomeDenied, ReasonCode: "webauthn_failed",
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: reasonCode,
 		})
+		s.alerts.Notify(ctx, events.AlertPayload{
+			Severity:   severity,
+			EventType:  "account.reauth_failed",
+			ReasonCode: reasonCode,
+			Target:     p.Username,
+			IPAddr:     ip,
+			Detail:     detail,
+			OccurredAt: now,
+		})
+		if s.lockouts != nil {
+			lockedIP, retryIP := s.lockouts.RecordFailure(ctx, reauthLockKey, now)
+			lockedAcct, retryAcct := s.lockouts.RecordFailure(ctx, reauthAcctKey, now)
+			if lockedIP || lockedAcct {
+				retryAfter := retryIP
+				if retryAcct > retryAfter {
+					retryAfter = retryAcct
+				}
+				s.recordLockoutAudit(r, now, p.ID, "reauth_webauthn", retryAfter)
+				writeRateLimited(w, retryAfter, "too many failed re-authentication attempts; try again later")
+				return
+			}
+		}
 		writeAPIError(w, http.StatusUnauthorized, err.Error())
 		return
+	}
+	if s.lockouts != nil {
+		s.lockouts.Reset(ctx, reauthLockKey)
+		s.lockouts.Reset(ctx, reauthAcctKey)
 	}
 	if err := s.store.ConsumePendingTx(ctx, tx.ID, now); err != nil {
 		writeAPIError(w, http.StatusBadRequest, "re-auth transaction already used or expired")
@@ -669,8 +738,23 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
 
-	if !sessionContainsAMR(sess.AMR, "hwk") {
-		sess.AMR = append(sess.AMR, "hwk")
+	cleanedAMR := make([]string, 0, len(sess.AMR)+3)
+	for _, a := range sess.AMR {
+		if a != "be0" && a != "be1" {
+			cleanedAMR = append(cleanedAMR, a)
+		}
+	}
+	sess.AMR = cleanedAMR
+	if cred.BackupEligible {
+		if !sessionContainsAMR(sess.AMR, "swk") {
+			sess.AMR = append(sess.AMR, "swk")
+		}
+		sess.AMR = append(sess.AMR, "be1")
+	} else {
+		if !sessionContainsAMR(sess.AMR, "hwk") {
+			sess.AMR = append(sess.AMR, "hwk")
+		}
+		sess.AMR = append(sess.AMR, "be0")
 	}
 	if userVerified && !sessionContainsAMR(sess.AMR, "user") {
 		sess.AMR = append(sess.AMR, "user")
@@ -680,10 +764,12 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 		sess.LastMFAAt = &now
 	}
 	sess.LastSeenAt = now
-	if err := s.store.UpdateSessionActivity(ctx, sess); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to update session")
+	newRaw, _, err := s.login.RotateSession(ctx, sess, ip, r.UserAgent(), now)
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to rotate session")
 		return
 	}
+	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
 		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "account.reauth",
 		ActorPrincipalID: p.ID, SubjectPrincipalID: p.ID, IPAddr: ip,
@@ -751,7 +837,7 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 			_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
 		}
 		if payload.PendingTOTPSecret != "" {
-			if req.Secret != "" && req.Secret != payload.PendingTOTPSecret {
+			if req.Secret != "" && subtle.ConstantTimeCompare([]byte(req.Secret), []byte(payload.PendingTOTPSecret)) != 1 {
 				writeAPIError(w, http.StatusBadRequest, "TOTP secret does not match enrollment session")
 				return
 			}
@@ -773,8 +859,13 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 	if !sessionContainsAMR(sess.AMR, "otp") {
 		sess.AMR = append(sess.AMR, "otp")
 	}
-	_ = s.store.UpdateSessionActivity(r.Context(), sess)
-	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	if newRaw, newSess, err := s.login.RotateSession(r.Context(), sess, ip, r.UserAgent(), now); err == nil {
+		SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
+		s.revokeOtherSessions(r, p.ID, newSess.ID, now)
+	} else {
+		_ = s.store.UpdateSessionActivity(r.Context(), sess)
+		s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",

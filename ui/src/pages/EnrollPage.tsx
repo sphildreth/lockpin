@@ -15,6 +15,7 @@ import { IconAlertCircle, IconUserPlus } from '@tabler/icons-react';
 import { useNavigate, useSearchParams } from 'react-router-dom';
 import { ApiError, apiRequest, fetchSession } from '../api';
 import { LockPinLogo } from '../components/LockPinLogo';
+import { PublicTrustFooter } from '../components/PublicTrustFooter';
 
 export function EnrollPage() {
   const [params] = useSearchParams();
@@ -114,6 +115,7 @@ export function EnrollPage() {
             <Text size="xs" c="dimmed" ta="center">
               After creating your account you can register passkeys or an authenticator app.
             </Text>
+            <PublicTrustFooter />
           </Stack>
         </Card>
       </Container>

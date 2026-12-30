@@ -66,9 +66,9 @@ func newTestServer(t *testing.T) (http.Handler, storage.Provider, string) {
 			SessionMaxLifetime: config.Duration(168 * time.Hour),
 			AdminRequireMFA:    func() *bool { b := false; return &b }(),
 			PasswordMinLength:  12,
-			Argon2MemoryKiB:    19456,
-			Argon2Iterations:   2,
-			Argon2Parallelism:  1,
+			Argon2MemoryKiB:    65536,
+			Argon2Iterations:   3,
+			Argon2Parallelism:  2,
 		},
 		Storage: config.StorageConfig{
 			Provider: config.ProviderDecentDB,
@@ -721,17 +721,31 @@ func TestPasswordChangeRequiresCurrentAndRevokesOtherSessions(t *testing.T) {
 	}, sess1); w.Code != http.StatusUnauthorized {
 		t.Fatalf("expected 401 with wrong current_password, got %d %s", w.Code, w.Body.String())
 	}
-	// Valid change -> 200, sess1 remains valid, sess2 is revoked.
-	if w := doJSON(http.MethodPost, "/api/v1/account/password", map[string]string{
+	// Valid change -> 200, sess1 is rotated (old token revoked, new cookie valid), sess2 is revoked.
+	pwChangeW := doJSON(http.MethodPost, "/api/v1/account/password", map[string]string{
 		"current_password": "old secret password", "new_password": "new secret password 123",
-	}, sess1); w.Code != http.StatusOK {
-		t.Fatalf("expected 200 on password change, got %d %s", w.Code, w.Body.String())
+	}, sess1)
+	if pwChangeW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on password change, got %d %s", pwChangeW.Code, pwChangeW.Body.String())
 	}
-	var s1, s2 struct{ Authenticated bool }
-	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/v1/session", nil, sess1).Body.Bytes(), &s1)
+	var newSess1 *http.Cookie
+	for _, c := range pwChangeW.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			newSess1 = c
+		}
+	}
+	if newSess1 == nil || newSess1.Value == sess1.Value {
+		t.Fatalf("expected rotated session cookie on password change, old=%q new=%v", sess1.Value, newSess1)
+	}
+	var sOld, sNew, s2 struct{ Authenticated bool }
+	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/v1/session", nil, sess1).Body.Bytes(), &sOld)
+	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/v1/session", nil, newSess1).Body.Bytes(), &sNew)
 	_ = json.Unmarshal(doJSON(http.MethodGet, "/api/v1/session", nil, sess2).Body.Bytes(), &s2)
-	if !s1.Authenticated {
-		t.Fatal("expected current session to remain authenticated")
+	if sOld.Authenticated {
+		t.Fatal("expected old session token to be revoked after password change rotation")
+	}
+	if !sNew.Authenticated {
+		t.Fatal("expected rotated current session to remain authenticated")
 	}
 	if s2.Authenticated {
 		t.Fatal("expected other session to be revoked after password change")
@@ -1115,12 +1129,12 @@ func TestBruteForceRateLimitingAndAccountLockout(t *testing.T) {
 	if locked, _ := restartedTracker.Check(context.Background(), "user:alice:ip:203.0.113.10", time.Now().UTC()); !locked {
 		t.Fatal("expected lockout state to persist across tracker restarts")
 	}
-	// A legitimate sign-in from a DIFFERENT IP is NOT blocked (prevents targeted DoS).
+	// Per-account lockout also blocks distributed brute force from a DIFFERENT IP.
 	otherIP := doReq(http.MethodPost, "/api/v1/auth/password", map[string]string{
 		"username": "alice", "password": "alice secret password",
 	}, "198.51.100.99")
-	if otherIP.Code != http.StatusOK {
-		t.Fatalf("expected legitimate sign-in from different IP to succeed, got %d %s", otherIP.Code, otherIP.Body.String())
+	if otherIP.Code != http.StatusTooManyRequests {
+		t.Fatalf("expected per-account lockout to return 429 from different IP, got %d %s", otherIP.Code, otherIP.Body.String())
 	}
 
 	// Verify per-IP credential rate limit (default 10/min) triggers 429 + Retry-After.
@@ -1202,9 +1216,9 @@ func TestTelegramAlertsAndTestEndpoint(t *testing.T) {
 				SessionMaxLifetime: config.Duration(168 * time.Hour),
 				AdminRequireMFA:    func() *bool { b := false; return &b }(),
 				PasswordMinLength:  12,
-				Argon2MemoryKiB:    19456,
-				Argon2Iterations:   2,
-				Argon2Parallelism:  1,
+				Argon2MemoryKiB:    65536,
+				Argon2Iterations:   3,
+				Argon2Parallelism:  2,
 			},
 			Storage: config.StorageConfig{
 				Provider: config.ProviderDecentDB,
@@ -1367,9 +1381,9 @@ func TestClientIPRightToLeftXFF(t *testing.T) {
 			SessionIdleTimeout: config.Duration(12 * time.Hour),
 			SessionMaxLifetime: config.Duration(168 * time.Hour),
 			PasswordMinLength:  12,
-			Argon2MemoryKiB:    19456,
-			Argon2Iterations:   2,
-			Argon2Parallelism:  1,
+			Argon2MemoryKiB:    65536,
+			Argon2Iterations:   3,
+			Argon2Parallelism:  2,
 		},
 		Storage: config.StorageConfig{
 			Provider: config.ProviderDecentDB,
@@ -1433,9 +1447,9 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 			AdminSensitiveMFAMaxAge: config.Duration(15 * time.Minute),
 			AccountReauthWindow:     config.Duration(10 * time.Minute),
 			PasswordMinLength:       12,
-			Argon2MemoryKiB:         19456,
-			Argon2Iterations:        2,
-			Argon2Parallelism:       1,
+			Argon2MemoryKiB:         65536,
+			Argon2Iterations:        3,
+			Argon2Parallelism:       2,
 		},
 		Storage: config.StorageConfig{
 			Provider: config.ProviderDecentDB,
@@ -1541,6 +1555,18 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	if wConf.Code != http.StatusOK {
 		t.Fatalf("expected totp/confirm 200, got %d %s", wConf.Code, wConf.Body.String())
 	}
+	oldAdminCookie := adminCookie
+	for _, c := range wConf.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+	if adminCookie.Value == oldAdminCookie.Value {
+		t.Fatal("expected session cookie rotation on totp/confirm")
+	}
+	if wOld := doReq(http.MethodGet, "/api/v1/admin/overview", nil, oldAdminCookie); wOld.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old session rejected after totp/confirm rotation, got %d", wOld.Code)
+	}
 
 	// Second session must be revoked after TOTP enrollment.
 	var s2 struct{ Authenticated bool }
@@ -1595,6 +1621,18 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	if wReauth.Code != http.StatusOK {
 		t.Fatalf("expected 200 from /account/reauth, got %d %s", wReauth.Code, wReauth.Body.String())
 	}
+	oldAdminCookie2 := adminCookie
+	for _, c := range wReauth.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			adminCookie = c
+		}
+	}
+	if adminCookie.Value == oldAdminCookie2.Value {
+		t.Fatal("expected session cookie rotation on /account/reauth")
+	}
+	if wOld := doReq(http.MethodGet, "/api/v1/admin/overview", nil, oldAdminCookie2); wOld.Code != http.StatusUnauthorized {
+		t.Fatalf("expected old session rejected after reauth rotation, got %d", wOld.Code)
+	}
 	if wBak2 := doReq(http.MethodPost, "/api/v1/admin/backup", nil, adminCookie); wBak2.Code != http.StatusOK {
 		t.Fatalf("expected 200 from /admin/backup after reauth, got %d %s", wBak2.Code, wBak2.Body.String())
 	}
@@ -1639,6 +1677,15 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	}, uv0Cookie)
 	if wUp.Code != http.StatusOK {
 		t.Fatalf("expected 200 upgrading UV=0 passkey session with TOTP, got %d %s", wUp.Code, wUp.Body.String())
+	}
+	oldUV0 := uv0Cookie
+	for _, c := range wUp.Result().Cookies() {
+		if strings.Contains(c.Name, "lockpin_session") {
+			uv0Cookie = c
+		}
+	}
+	if uv0Cookie.Value == oldUV0.Value {
+		t.Fatal("expected session cookie rotation on UV=0 upgrade")
 	}
 	if wAdmOK := doReq(http.MethodGet, "/api/v1/admin/overview", nil, uv0Cookie); wAdmOK.Code != http.StatusOK {
 		t.Fatalf("expected 200 admin overview after UV=0 passkey upgrade, got %d %s", wAdmOK.Code, wAdmOK.Body.String())
@@ -1777,6 +1824,12 @@ type testOIDCAdapter struct {
 func (a testOIDCAdapter) RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error) {
 	return a.keys.RotateKey(ctx, alg, verifyGrace, actorID, clientIP)
 }
+func (a testOIDCAdapter) ActiveSigningAlgorithms() []string {
+	return a.keys.ActiveAlgorithms()
+}
+func (a testOIDCAdapter) ReloadSigningKeys(ctx context.Context) error {
+	return a.keys.Reload(ctx, time.Now().UTC())
+}
 
 func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 	ctx := context.Background()
@@ -1812,9 +1865,9 @@ func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 			SessionIdleTimeout: config.Duration(12 * time.Hour),
 			SessionMaxLifetime: config.Duration(168 * time.Hour),
 			PasswordMinLength:  12,
-			Argon2MemoryKiB:    19456,
-			Argon2Iterations:   2,
-			Argon2Parallelism:  1,
+			Argon2MemoryKiB:    65536,
+			Argon2Iterations:   3,
+			Argon2Parallelism:  2,
 		},
 		Storage: config.StorageConfig{
 			Provider: config.ProviderDecentDB,
@@ -1832,6 +1885,7 @@ func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 	totpSvc := methods.NewTOTPService(s, env, "LockPin")
 	loginSvc := login.NewService(s, dir, acc, pw, totpSvc, nil, cfg)
 	km := oidc.NewKeyManager(s, env, cfg.Issuer)
+	km.SetLegacyRS256(true)
 	if err := km.Reload(ctx, now); err != nil {
 		t.Fatal(err)
 	}
@@ -1922,5 +1976,267 @@ func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
 	h.ServeHTTP(replayW, resReq)
 	if replayW.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on replayed /oidc/authorize/resume, got %d %s", replayW.Code, replayW.Body.String())
+	}
+}
+
+func TestSecurityInvariants_JWKS_CSRF_Lockout_Disabled(t *testing.T) {
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "sec_inv.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	mk := make([]byte, crypto.MasterKeySize)
+	_, _ = rand.Read(mk)
+	env, _ := crypto.NewEnvelope(mk)
+	kp, _ := crypto.GenerateSigningKey(crypto.AlgEdDSA)
+	ct, err := env.EncryptJWK(kp.KID, string(kp.Alg), kp.PrivateKeyPEM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := s.Bootstrap(ctx, []storage.SigningKey{{
+		KID: kp.KID, Alg: string(kp.Alg), Status: storage.KeyStatusActive,
+		PublicJWKJSON: kp.PublicJWKJSON, PrivateKeyCiphertext: ct, CreatedAt: now,
+	}}, storage.Invitation{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Issuer:         "https://auth.lab.example.com",
+		TrustedProxies: []string{"10.0.0.0/8"},
+		Security: config.SecurityConfig{
+			MasterKey:          strings.Repeat("ab", 32),
+			SessionIdleTimeout: config.Duration(12 * time.Hour),
+			SessionMaxLifetime: config.Duration(168 * time.Hour),
+			PasswordMinLength:  12,
+			Argon2MemoryKiB:    65536,
+			Argon2Iterations:   3,
+			Argon2Parallelism:  2,
+		},
+		Storage: config.StorageConfig{
+			Provider: config.ProviderDecentDB,
+			DecentDB: config.DecentDBConfig{Path: "/tmp/test.ddb"},
+		},
+		Logging: config.LoggingConfig{Level: "info", Format: "json"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	fastArgon := crypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1}
+	dir := directory.NewService(s, directory.Options{ArgonParams: fastArgon, MinPasswordLen: 12, Issuer: cfg.Issuer})
+	acc := access.NewService(s, cfg.Issuer, fastArgon)
+	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
+	loginSvc := login.NewService(s, dir, acc, pw, nil, nil, cfg)
+	km := oidc.NewKeyManager(s, env, cfg.Issuer)
+	_ = km.Reload(ctx, now)
+	prov := oidc.NewProvider(cfg, s, acc, loginSvc, km, oidc.SessionResolver{
+		SessionCookieName: SessionCookieName(true), TxCookieName: TxCookieName(true),
+		ClientIPFunc: func(r *http.Request) string { return ClientIP(r, cfg) },
+	})
+	h := NewServer(ServerDeps{
+		Config: cfg, Store: s, Directory: dir, Access: acc, Login: loginSvc,
+		Passwords: pw, OIDC: testOIDCAdapter{Provider: prov, keys: km},
+	}).Handler()
+
+	// 1. /.well-known/jwks.json serves public JWKS.
+	jwksW := httptest.NewRecorder()
+	h.ServeHTTP(jwksW, httptest.NewRequest(http.MethodGet, "/.well-known/jwks.json", nil))
+	if jwksW.Code != http.StatusOK || !strings.Contains(jwksW.Body.String(), `"keys"`) {
+		t.Fatalf("expected 200 JWKS on /.well-known/jwks.json, got %d %s", jwksW.Code, jwksW.Body.String())
+	}
+
+	// 2. CSRF cookie must use SameSite=Strict.
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+	if csrfCookie.SameSite != http.SameSiteStrictMode {
+		t.Fatalf("expected SameSite=Strict on CSRF cookie, got %v", csrfCookie.SameSite)
+	}
+
+	// 3. Disabled user login records lockout identically to unknown user (prevents enumeration via 429).
+	disabledUser, err := dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "disabled_user", DisplayName: "Disabled",
+		Email: "disabled@example.com", Password: "secret password 123",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.DisablePrincipal(ctx, disabledUser.ID, disabledUser.ID, "127.0.0.1", time.Now().UTC()); err != nil {
+		t.Fatal(err)
+	}
+	postLogin := func(user, pass, ip string) *httptest.ResponseRecorder {
+		body, _ := json.Marshal(map[string]string{"username": user, "password": pass})
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/password", bytes.NewReader(body))
+		req.RemoteAddr = "10.0.0.1:1234"
+		req.Header.Set("X-Forwarded-For", ip)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-LockPin-CSRF", csrfTok)
+		req.AddCookie(csrfCookie)
+		w := httptest.NewRecorder()
+		h.ServeHTTP(w, req)
+		return w
+	}
+	var got429 bool
+	for i := 0; i < 6; i++ {
+		w := postLogin("disabled_user", "wrong password", "198.51.100.10")
+		if w.Code == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected disabled user login failures to trigger 429 lockout uniformly")
+	}
+
+	// 4. Distributed multi-IP brute force against the same account triggers per-account lockout.
+	_, err = dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "target_user", DisplayName: "Target",
+		Email: "target@example.com", Password: "correct horse battery staple",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	got429 = false
+	for i := 1; i <= 6; i++ {
+		w := postLogin("target_user", "wrong password", "203.0.113."+strconv.Itoa(i))
+		if w.Code == http.StatusTooManyRequests {
+			got429 = true
+			break
+		}
+	}
+	if !got429 {
+		t.Fatal("expected distributed multi-IP failures to trigger per-account 429 lockout")
+	}
+}
+
+func TestAdminAuditExportAndPurge(t *testing.T) {
+	ctx := context.Background()
+	s, err := decentdb.OpenRaw(ctx, filepath.Join(t.TempDir(), "audit_ep.ddb"))
+	if errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = s.Close() })
+
+	mk := make([]byte, crypto.MasterKeySize)
+	_, _ = rand.Read(mk)
+	env, _ := crypto.NewEnvelope(mk)
+	kp, _ := crypto.GenerateSigningKey(crypto.AlgEdDSA)
+	ct, _ := env.EncryptJWK(kp.KID, string(kp.Alg), kp.PrivateKeyPEM)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	if err := s.Bootstrap(ctx, []storage.SigningKey{{
+		KID: kp.KID, Alg: string(kp.Alg), Status: storage.KeyStatusActive,
+		PublicJWKJSON: kp.PublicJWKJSON, PrivateKeyCiphertext: ct, CreatedAt: now,
+	}}, storage.Invitation{}); err != nil {
+		t.Fatal(err)
+	}
+	cfg := &config.Config{
+		Issuer: "https://auth.lab.example.com",
+		Security: config.SecurityConfig{
+			MasterKey:               strings.Repeat("ab", 32),
+			SessionIdleTimeout:      config.Duration(12 * time.Hour),
+			SessionMaxLifetime:      config.Duration(168 * time.Hour),
+			AdminMFAMaxAge:          config.Duration(time.Hour),
+			AdminSensitiveMFAMaxAge: config.Duration(15 * time.Minute),
+			PasswordMinLength:       12,
+			Argon2MemoryKiB:         65536,
+			Argon2Iterations:        3,
+			Argon2Parallelism:       2,
+		},
+		Storage: config.StorageConfig{
+			Provider: config.ProviderDecentDB,
+			DecentDB: config.DecentDBConfig{Path: "/tmp/test.ddb"},
+		},
+		Logging: config.LoggingConfig{Level: "info", Format: "json"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	fastArgon := crypto.Argon2Params{MemoryKiB: 19456, Iterations: 2, Parallelism: 1}
+	dir := directory.NewService(s, directory.Options{ArgonParams: fastArgon, MinPasswordLen: 12, Issuer: cfg.Issuer})
+	acc := access.NewService(s, cfg.Issuer, fastArgon)
+	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
+	loginSvc := login.NewService(s, dir, acc, pw, nil, nil, cfg)
+	h := NewServer(ServerDeps{
+		Config: cfg, Store: s, Directory: dir, Access: acc, Login: loginSvc, Passwords: pw, Envelope: env,
+	}).Handler()
+
+	admin, err := dir.CreatePrincipal(ctx, directory.CreatePrincipalInput{
+		Kind: storage.PrincipalKindHuman, Username: "admin", DisplayName: "Admin",
+		Email: "admin@example.com", Password: "admin secret password", IsSystemAdmin: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rawSess, _, err := loginSvc.CreateSession(ctx, admin.ID, "local", []string{"pwd", "otp"}, &now, &now, nil, "127.0.0.1", "test", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessCookie := &http.Cookie{Name: SessionCookieName(true), Value: rawSess}
+	csrfTok, csrfCookie := fetchCSRF(t, h)
+
+	// Export returns all events with attachment and no-store headers.
+	expReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/audit/export", nil)
+	expReq.AddCookie(sessCookie)
+	expW := httptest.NewRecorder()
+	h.ServeHTTP(expW, expReq)
+	if expW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on export, got %d %s", expW.Code, expW.Body.String())
+	}
+	if disp := expW.Header().Get("Content-Disposition"); !strings.HasPrefix(disp, `attachment; filename="lockpin-audit-`) {
+		t.Fatalf("unexpected Content-Disposition: %q", disp)
+	}
+	if expW.Header().Get("Cache-Control") != "no-store" || expW.Header().Get("Pragma") != "no-cache" {
+		t.Fatalf("expected no-store/no-cache headers on export, got cc=%q pragma=%q", expW.Header().Get("Cache-Control"), expW.Header().Get("Pragma"))
+	}
+	var expResp struct {
+		Count  int               `json:"count"`
+		Events []json.RawMessage `json:"events"`
+	}
+	if err := json.Unmarshal(expW.Body.Bytes(), &expResp); err != nil {
+		t.Fatalf("invalid export JSON: %v", err)
+	}
+	if expResp.Count == 0 || expResp.Count != len(expResp.Events) {
+		t.Fatalf("unexpected export payload: count=%d len=%d", expResp.Count, len(expResp.Events))
+	}
+
+	// Purge requires CSRF.
+	noCSRFReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/audit", nil)
+	noCSRFReq.AddCookie(sessCookie)
+	noCSRFW := httptest.NewRecorder()
+	h.ServeHTTP(noCSRFW, noCSRFReq)
+	if noCSRFW.Code != http.StatusForbidden {
+		t.Fatalf("expected 403 without CSRF on purge, got %d", noCSRFW.Code)
+	}
+
+	// Purge deletes all rows and returns count.
+	purgeReq := httptest.NewRequest(http.MethodDelete, "/api/v1/admin/audit", nil)
+	purgeReq.AddCookie(sessCookie)
+	purgeReq.AddCookie(csrfCookie)
+	purgeReq.Header.Set("X-LockPin-CSRF", csrfTok)
+	purgeW := httptest.NewRecorder()
+	h.ServeHTTP(purgeW, purgeReq)
+	if purgeW.Code != http.StatusOK {
+		t.Fatalf("expected 200 on purge, got %d %s", purgeW.Code, purgeW.Body.String())
+	}
+	var purgeResp struct {
+		Deleted int `json:"deleted"`
+	}
+	_ = json.Unmarshal(purgeW.Body.Bytes(), &purgeResp)
+	if purgeResp.Deleted != expResp.Count {
+		t.Fatalf("expected deleted=%d, got %d", expResp.Count, purgeResp.Deleted)
+	}
+
+	// Listing after purge returns [].
+	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/audit", nil)
+	listReq.AddCookie(sessCookie)
+	listW := httptest.NewRecorder()
+	h.ServeHTTP(listW, listReq)
+	if listW.Code != http.StatusOK || strings.TrimSpace(listW.Body.String()) != "[]" {
+		t.Fatalf("expected empty list after purge, got %d %s", listW.Code, listW.Body.String())
 	}
 }

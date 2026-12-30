@@ -9,6 +9,114 @@ date or duration estimates.
 
 ## [Unreleased]
 
+## [1.2.0] - 2026-12-30
+
+### Added
+
+- `ES256` (ECDSA P-256) JWT signing key support alongside `EdDSA` and `RS256`
+  (schema v3, `lockpin bootstrap`, Admin UI key rotation and client settings).
+- `GET /.well-known/jwks.json` alias serving the public JWKS alongside `/oidc/jwks`.
+- Audit Log **Export** (`GET /api/v1/admin/audit/export`) and **Purge**
+  (`DELETE /api/v1/admin/audit`, protected by CSRF and sensitive admin MFA)
+  buttons with a confirmation dialog in the Admin UI.
+- Opt-in DecentDB Transparent Data Encryption (TDE) via `storage.decentdb.encrypt`
+  / `LOCKPIN_DECENTDB_ENCRYPT=true`, using a domain-separated HKDF-SHA256 subkey
+  (`lockpin-decentdb-tde-v1`) derived from `LOCKPIN_MASTER_KEY_FILE` (encrypting
+  `.ddb`, WAL, and backups with XChaCha20-Poly1305).
+- Two-stage Emergency Lockdown ("Deadbolt Mode" / `auth_lockdown_mode`:
+  `normal`, `freeze`, `evacuate`) persisted in schema v4 (`system_lockdown`
+  and `oidc_grants.revocation_reason`) across both DecentDB and PostgreSQL:
+  - High-priority lockdown middleware blocking `/login`, `/authorize`, `/token`,
+    `/userinfo`, `/auth/forward`, and `/api/v1/auth/*` with neutral `503`
+    responses (`Retry-After: 300`, `Cache-Control: no-store`,
+    `Pragma: no-cache`, zero incident detail leakage) while preserving
+    `/healthz`, OIDC discovery, logout, and `no-store, max-age=0` JWKS.
+  - Level 2 (`evacuate`) atomically revokes all browser sessions and refresh
+    token families, purges unconsumed auth codes and pending transactions,
+    rotates signing keys, and removes pre-evacuation keys from JWKS.
+  - Out-of-band CLI escape hatch (`lockpin lockdown status|lift|freeze|evacuate`
+    and `lockpin admin lockdown` alias) working over a `0600` local Unix control
+    socket or directly against the DB, plus `lockpin serve --lift-lockdown-on-boot`
+    / `LOCKPIN_EMERGENCY_LIFT_ON_BOOT=true` (surfaced as `Degraded` on `/about`
+    until unset).
+  - Admin UI "Emergency Lockdown (Deadbolt Mode)" card and confirmation modal
+    with pre-flight CLI recovery command and 5-minute step-up enforcement.
+- Two-tier "About & Security Posture" transparency system enforcing a strict
+  Zero-Reconnaissance Policy via separate DTOs: Tier 1 unauthenticated footer
+  and modal (`GET /api/about/public`) on `/login`, `/consent`, `/enroll`, and
+  `/recover`, and Tier 2 authenticated `/about` ("Security & Trust") view
+  (`GET /api/about/posture`, `Cache-Control: no-store`, `Pragma: no-cache`)
+  displaying caller-scoped session posture, live computed runtime security
+  attestations, and the standards alignment matrix.
+- Opt-in `security.enable_legacy_rs256` (`ENABLE_LEGACY_RS256` /
+  `LOCKPIN_ENABLE_LEGACY_RS256`, defaulting to `false`): `EdDSA` and `ES256`
+  are now the sole active signing key families unless legacy `RS256` is
+  explicitly enabled.
+- Truthful WebAuthn passkey assurance detection using `AuthenticatorData`
+  `BE`/`BS` flags (`Hardware-Bound Passkey (WebAuthn)` when `BE=0`,
+  `Synced / Multi-Device Passkey (WebAuthn)` when `BE=1`, generic
+  `Passkey (WebAuthn)` when flag metadata is unavailable).
+- Dynamic Standards & Specifications Alignment badges (`ALIGNED` vs.
+  `PARTIAL (DEV)`) on `/about` derived from live runtime posture checks, with
+  non-truncating column layout.
+- Version-redacted `THIRD_PARTY_NOTICES` and `/notices` output (module names,
+  copyright, and license identifiers without exact dependency versions or commit
+  hashes) to prevent CVE fingerprinting.
+- Enforced 15-minute step-up freshness on mutating `/api/v1/admin/*` endpoints
+  even when `admin_require_mfa` is disabled (accepting `SESSION_TTL` as an alias
+  for `LOCKPIN_SESSION_MAX_LIFETIME`).
+- Expanded `lockpin doctor` (with optional `--strict` flag) to check all
+  runtime conditions that can surface as `Degraded` on `/about` ("Security &
+  Trust"): HTTPS/HSTS/`__Host-` cookies/WebAuthn HTTPS origin binding, explicit
+  `trusted_proxies` allowlist (empty or wildcard CIDR), Argon2id baseline, and
+  S256 PKCE across enabled OIDC clients.
+- Isolated Hugo + Hextra user and operator documentation site under `docs/`
+  (getting started, configuration reference, storage/security guides, systemd
+  and Docker deployment, Caddy/Nginx/Traefik reverse-proxy & Forward Auth
+  examples, CLI reference, architecture diagrams, and troubleshooting),
+  `Makefile` `docs-serve` / `docs-build` targets, and automated GitHub Pages
+  deployment workflow (`.github/workflows/docs-pages.yaml`).
+
+### Changed
+
+- Updated Go dependencies (`github.com/jackc/pgx/v5` to `v5.14.1`,
+  `golang.org/x/crypto` to `v0.62.0`, and compatible indirect refreshes) and
+  frontend icons (`@tabler/icons-react` to `3.64.0`); refreshed `README.md`,
+  `lockpin.example.yaml`, `design/SPEC.md`, and `design/PROD.md`.
+- Default new OIDC applications and the `custom`/`grafana` presets to `EdDSA`
+  (keeping `RS256` available for legacy RP compatibility).
+- Raise the configurable Argon2id validation floor to 64 MiB memory, 3 iterations,
+  and 2 parallelism lanes (`65536 / 3 / 2`).
+- Require non-empty `state` on `/oidc/authorize` requests.
+- Change the CSRF cookie (`__Host-lockpin_csrf`) from `SameSite=Lax` to
+  `SameSite=Strict`.
+
+### Security
+
+- Schema v3 adds `oidc_auth_codes.granted_family_id` and
+  `oidc_refresh_token_history`: replaying a consumed authorization code now
+  revokes its issued grant family and emits a critical `oidc.code_replay_detected`
+  alert, and replaying any previously rotated refresh token (not just the most
+  recent generation) revokes the entire token family.
+- Reject unsolicited `code_verifier` parameters at `/oidc/token` when no
+  `code_challenge` was bound to the authorization code.
+- Enforce `alg` header binding against the signing key's stored algorithm in
+  `VerifyJWT`, and protect core JWT claims (`iss`, `sub`, `aud`, `exp`, `iat`,
+  `jti`, `token_use`, `nonce`, `scope`) from custom claim mapping overwrites.
+- Apply `Cache-Control: no-store` and `Pragma: no-cache` on all `/oidc/authorize`,
+  `/oidc/authorize/resume`, `/oidc/token`, and `/oidc/userinfo` responses.
+- Rotate browser session IDs/tokens on WebAuthn step-up, `/api/v1/account/reauth`,
+  `/api/v1/account/reauth/webauthn/finish`, password change, and TOTP enrollment
+  confirmation.
+- Strip inbound `Remote-User`, `Remote-Email`, `Remote-Name`, and `Remote-Groups`
+  headers on `/auth/forward` ingress alongside `X-LockPin-*`.
+- Enforce uniform lockout accounting for disabled accounts and disabled synthetic
+  principals, add per-account (IP-independent) lockout keys alongside
+  per-`(account, IP)` keys, move `/api/v1/auth/webauthn/finish` to the credential
+  rate limiter, add per-client rate limiting on `POST /oidc/token`, use
+  constant-time comparison for pending TOTP enrollment secrets, and emit critical
+  `authenticator_cloned` audit/alerts on WebAuthn clone warnings during re-auth.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

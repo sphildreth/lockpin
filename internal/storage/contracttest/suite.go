@@ -810,6 +810,200 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 			t.Fatalf("expected burned code to return ErrCodeAlreadyUsed, got %v", err)
 		}
 	})
+
+	t.Run("AuthCodeReplayRevokesGrantFamily", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "replayuser", now)
+		app, client := mustCreateOIDCApp(t, s, "replayapp", "replay-client", now)
+
+		verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		sum := sha256.Sum256([]byte(verifier))
+		challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, refHash, _ := crypto.GenerateToken(32)
+		grantID := crypto.NewUUIDv7()
+		familyID := crypto.NewUUIDv7()
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid", "offline_access"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				CodeChallenge: challenge, CodeChallengeMethod: "S256",
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: verifier, Now: now,
+			InitialRefreshHash: refHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: grantID, FamilyID: familyID,
+		}); err != nil {
+			t.Fatalf("initial redeem failed: %v", err)
+		}
+		// Replay the already-consumed auth code -> must revoke the issued grant family.
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: verifier, Now: now,
+			ClientIP: "127.0.0.1",
+		}); !errors.Is(err, storage.ErrCodeAlreadyUsed) {
+			t.Fatalf("expected ErrCodeAlreadyUsed on replay, got %v", err)
+		}
+		g, err := s.GetGrantByID(ctx, grantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g.RevokedAt == nil {
+			t.Fatal("expected grant issued from replayed auth code to be revoked")
+		}
+	})
+
+	t.Run("UnsolicitedCodeVerifierRejected", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "unsolpkce", now)
+		app, client := mustCreateOIDCApp(t, s, "unsolapp", "unsol-client", now)
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: false, CodeVerifier: "unexpected-verifier-that-is-at-least-43-characters",
+			Now: now, ClientIP: "127.0.0.1",
+		})
+		if !errors.Is(err, storage.ErrPKCEFailed) {
+			t.Fatalf("expected ErrPKCEFailed for unsolicited code_verifier, got %v", err)
+		}
+	})
+
+	t.Run("MultiHopRefreshReplayRevokesFamily", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "multihop", now)
+		app, client := mustCreateOIDCApp(t, s, "multihopapp", "multihop-client", now)
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, t1Hash, _ := crypto.GenerateToken(32)
+		_, t2Hash, _ := crypto.GenerateToken(32)
+		_, t3Hash, _ := crypto.GenerateToken(32)
+		_, t4Hash, _ := crypto.GenerateToken(32)
+		grantID := crypto.NewUUIDv7()
+		familyID := crypto.NewUUIDv7()
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid", "offline_access"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: false, Now: now, InitialRefreshHash: t1Hash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: grantID, FamilyID: familyID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// T1 -> T2 -> T3
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t1Hash, NewTokenSHA256: t2Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t2Hash, NewTokenSHA256: t3Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Replay T1 (two hops old) -> must detect reuse and revoke entire family including T3.
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t1Hash, NewTokenSHA256: t4Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); !errors.Is(err, storage.ErrRefreshReuseDetected) {
+			t.Fatalf("expected ErrRefreshReuseDetected on multi-hop replay of T1, got %v", err)
+		}
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t3Hash, NewTokenSHA256: t4Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); !errors.Is(err, storage.ErrRefreshRevoked) {
+			t.Fatalf("expected ErrRefreshRevoked for T3 after T1 replay, got %v", err)
+		}
+	})
+
+	t.Run("ExportAndPurgeAuditEvents", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		for i := 0; i < 3; i++ {
+			if err := s.WriteAuditEvent(ctx, storage.AuditEvent{
+				ID:           crypto.NewUUIDv7(),
+				OccurredAt:   now.Add(time.Duration(i) * time.Second),
+				EventType:    fmt.Sprintf("test.event.%d", i),
+				IPAddr:       "127.0.0.1",
+				Outcome:      storage.AuditOutcomeSuccess,
+				MetadataJSON: "{}",
+			}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		exported, err := s.ExportAuditEvents(ctx)
+		if err != nil {
+			t.Fatalf("ExportAuditEvents failed: %v", err)
+		}
+		if len(exported) < 3 {
+			t.Fatalf("expected at least 3 exported audit events, got %d", len(exported))
+		}
+		if exported[0].OccurredAt.Before(exported[1].OccurredAt) {
+			t.Fatalf("expected exported audit events ordered newest first, got %v before %v", exported[0].OccurredAt, exported[1].OccurredAt)
+		}
+		deleted, err := s.PurgeAuditEvents(ctx)
+		if err != nil {
+			t.Fatalf("PurgeAuditEvents failed: %v", err)
+		}
+		if int(deleted) != len(exported) {
+			t.Fatalf("expected deleted count %d to match exported count %d", deleted, len(exported))
+		}
+		after, err := s.ExportAuditEvents(ctx)
+		if err != nil {
+			t.Fatalf("ExportAuditEvents after purge failed: %v", err)
+		}
+		if len(after) != 0 {
+			t.Fatalf("expected 0 audit events after purge, got %d", len(after))
+		}
+		listed, err := s.ListAuditEvents(ctx, storage.AuditFilter{Limit: 10})
+		if err != nil || len(listed) != 0 {
+			t.Fatalf("expected 0 listed audit events after purge, got %d err=%v", len(listed), err)
+		}
+	})
+
+	t.Run("EmergencyLockdown", func(t *testing.T) {
+		testEmergencyLockdown(t, newStore)
+	})
 }
 
 func testSigningKeys(t *testing.T) []storage.SigningKey {
@@ -956,5 +1150,171 @@ func runDeleteAppParity(t *testing.T, newStore func(t *testing.T) storage.Provid
 	}
 	if _, err := s.GetPendingTxByRefHash(ctx, txHash, now); !errors.Is(err, storage.ErrNotFound) {
 		t.Fatalf("expected pending tx cleaned up after DeleteApplication, got %v", err)
+	}
+}
+
+func testEmergencyLockdown(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	// Default state is normal.
+	st, err := s.GetLockdownState(ctx)
+	if err != nil {
+		t.Fatalf("GetLockdownState default: %v", err)
+	}
+	if st.Mode != storage.LockdownNormal {
+		t.Fatalf("expected default mode normal, got %q", st.Mode)
+	}
+
+	p, err := s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+		Principal: storage.Principal{
+			ID: crypto.NewUUIDv7(), Kind: storage.PrincipalKindHuman,
+			Username: "lockdown-user", DisplayName: "Lockdown User",
+			Email: "lockdown@example.com", Status: storage.PrincipalStatusActive,
+		},
+		Identity: storage.PrincipalIdentity{
+			ID: crypto.NewUUIDv7(), Provider: "local", ExternalSubject: crypto.NewUUIDv7(), LinkedAt: now,
+		},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	app, err := s.CreateApplication(ctx, storage.Application{
+		ID: crypto.NewUUIDv7(), Slug: "lockdown-app", DisplayName: "Lockdown App",
+		Mode: storage.AppModeOIDC, Preset: "custom", AssurancePolicy: storage.AssuranceStandard,
+		AllowedPrincipalKinds: []string{"human"}, AllowedAuthSources: []string{"local"}, Enabled: true,
+	}, &storage.OIDCClient{
+		ClientID: "lockdown-client", ClientType: "confidential",
+		RedirectURIs: []string{"https://rp.example.com/cb"},
+		GrantTypes:   []string{"authorization_code", "refresh_token"}, RequirePKCE: true, SigningAlg: "EdDSA",
+	}, p.ID, "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, sessHash, _ := crypto.GenerateToken(32)
+	if err := s.CreateSession(ctx, storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: sessHash,
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+		AuthSource: "local", AMR: []string{"pwd"},
+		LastSeenAt: now, ExpiresAt: now.Add(time.Hour),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, txHash, _ := crypto.GenerateToken(32)
+	if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+		ID: crypto.NewUUIDv7(), TxRefSHA256: txHash, ApplicationID: app.ID,
+		OIDCParamsJSON: "{}", ExpiresAt: now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, codeHash, _ := crypto.GenerateToken(32)
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: codeHash, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			RedirectURI: "https://rp.example.com/cb", Scopes: []string{"openid"},
+			AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	_, rtHash, _ := crypto.GenerateToken(32)
+	if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+		CodeSHA256: codeHash, ClientID: "lockdown-client", RedirectURI: "https://rp.example.com/cb",
+		InitialRefreshHash: rtHash, RefreshExpiresAt: now.Add(24 * time.Hour),
+		Now: now, ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	// Create a second unconsumed auth code to test purge during evacuate.
+	_, codeHash2, _ := crypto.GenerateToken(32)
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: codeHash2, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			RedirectURI: "https://rp.example.com/cb", Scopes: []string{"openid"},
+			AMR: []string{"pwd"}, AuthTime: now, ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Level 1: freeze without revoking sessions preserves active session & grant.
+	res, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownFreeze, Reason: "investigating alert",
+		Actor: "admin_user:" + p.ID, ActorPrincipalID: p.ID, Source: "127.0.0.1", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("SetLockdownState(freeze): %v", err)
+	}
+	if res.FromMode != storage.LockdownNormal || res.State.Mode != storage.LockdownFreeze {
+		t.Fatalf("unexpected freeze transition: %+v", res)
+	}
+	stats, err := s.GetLockdownStats(ctx, now)
+	if err != nil || stats.ActiveSessions != 1 || stats.ActiveRefreshGrants != 1 {
+		t.Fatalf("expected 1 active session and 1 grant after non-revoking freeze, got %+v err=%v", stats, err)
+	}
+
+	// Level 2: evacuate revokes all sessions & grants, purges pending tx & auth codes, retires old keys & installs new key.
+	newKP, err := crypto.GenerateSigningKey(crypto.AlgEdDSA)
+	if err != nil {
+		t.Fatal(err)
+	}
+	evRes, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownEvacuate, Reason: "confirmed compromise",
+		Actor: "cli_local:root@host", Source: "tty", Now: now.Add(time.Second),
+		ReplacementKeys: []storage.SigningKey{{
+			KID: newKP.KID, Alg: string(newKP.Alg), Status: storage.KeyStatusActive,
+			PublicJWKJSON: newKP.PublicJWKJSON, PrivateKeyCiphertext: []byte("enc-new"), CreatedAt: now.Add(time.Second),
+		}},
+	})
+	if err != nil {
+		t.Fatalf("SetLockdownState(evacuate): %v", err)
+	}
+	if evRes.SessionsRevoked < 1 || evRes.GrantsRevoked < 1 || evRes.PendingTxPurged < 1 || evRes.AuthCodesPurged < 1 || evRes.SigningKeysRetired < 1 || evRes.SigningKeysInstalled != 1 {
+		t.Fatalf("unexpected evacuate counts: %+v", evRes)
+	}
+	statsAfter, err := s.GetLockdownStats(ctx, now.Add(time.Second))
+	if err != nil || statsAfter.ActiveSessions != 0 || statsAfter.ActiveRefreshGrants != 0 {
+		t.Fatalf("expected 0 active sessions and 0 grants after evacuate, got %+v err=%v", statsAfter, err)
+	}
+	keys, err := s.ListSigningKeys(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var activeCount int
+	var activeKID string
+	for _, k := range keys {
+		if k.Status == storage.KeyStatusActive {
+			activeCount++
+			activeKID = k.KID
+		}
+	}
+	if activeCount != 1 || activeKID != newKP.KID {
+		t.Fatalf("expected only new key %q active after evacuate, got count=%d kid=%q", newKP.KID, activeCount, activeKID)
+	}
+
+	// Lift back to normal.
+	liftRes, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownNormal, Reason: "incident resolved",
+		Actor: "cli_local:root@host", Source: "cli", Now: now.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("SetLockdownState(normal): %v", err)
+	}
+	if liftRes.FromMode != storage.LockdownEvacuate || liftRes.State.Mode != storage.LockdownNormal {
+		t.Fatalf("unexpected lift transition: %+v", liftRes)
+	}
+	stFinal, err := s.GetLockdownState(ctx)
+	if err != nil || stFinal.Mode != storage.LockdownNormal || stFinal.EngagedAt != nil {
+		t.Fatalf("expected normal state with nil engaged_at, got %+v err=%v", stFinal, err)
+	}
+	audits, err := s.ListAuditEvents(ctx, storage.AuditFilter{EventType: "security.lockdown_changed", Limit: 10})
+	if err != nil || len(audits) != 3 {
+		t.Fatalf("expected 3 security.lockdown_changed audit events, got %d err=%v", len(audits), err)
 	}
 }

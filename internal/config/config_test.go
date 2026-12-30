@@ -168,9 +168,9 @@ func TestValidateRejections(t *testing.T) {
 		{"missing decentdb path", func(c *Config) { c.Storage.DecentDB.Path = "" }, "storage.decentdb.path"},
 		{"missing postgres dsn", func(c *Config) { c.Storage.Provider = ProviderPostgres }, "dsn_file"},
 		{"missing master key", func(c *Config) { c.Security.MasterKeyFile = ""; c.Security.MasterKey = "" }, "master_key_file"},
-		{"argon2 memory floor", func(c *Config) { c.Security.Argon2MemoryKiB = 1024 }, "argon2_memory_kib"},
-		{"argon2 iter floor", func(c *Config) { c.Security.Argon2Iterations = 1 }, "argon2_iterations"},
-		{"argon2 parallel floor", func(c *Config) { c.Security.Argon2Parallelism = 0 }, "argon2_parallelism"},
+		{"argon2 memory floor", func(c *Config) { c.Security.Argon2MemoryKiB = 19456 }, "argon2_memory_kib"},
+		{"argon2 iter floor", func(c *Config) { c.Security.Argon2Iterations = 2 }, "argon2_iterations"},
+		{"argon2 parallel floor", func(c *Config) { c.Security.Argon2Parallelism = 1 }, "argon2_parallelism"},
 		{"password min length", func(c *Config) { c.Security.PasswordMinLength = 8 }, "password_min_length"},
 		{"max < idle timeout", func(c *Config) { c.Security.SessionMaxLifetime = Duration(1 * time.Hour) }, "session_max_lifetime"},
 		{"invalid cidr", func(c *Config) { c.TrustedProxies = []string{"not-a-cidr"} }, "trusted_proxies"},
@@ -390,5 +390,30 @@ storage:
 	t.Setenv("LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE", "45m")
 	if _, err := Load(cfgPath, LoadOptions{}); err == nil || !strings.Contains(err.Error(), "admin_sensitive_mfa_max_age") {
 		t.Fatalf("expected validation error for sensitive > max, got %v", err)
+	}
+}
+
+func TestDecentDBEncryptConfig(t *testing.T) {
+	clearLockPinEnv(t)
+	t.Setenv("LOCKPIN_ISSUER", "https://auth.example.com")
+	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "decentdb")
+	t.Setenv("LOCKPIN_DECENTDB_PATH", "/tmp/lockpin.ddb")
+	t.Setenv("LOCKPIN_MASTER_KEY", strings.Repeat("ab", 32))
+
+	cfg, err := Load("", LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if cfg.Storage.DecentDB.Encrypt {
+		t.Fatal("expected storage.decentdb.encrypt to default to false")
+	}
+
+	t.Setenv("LOCKPIN_DECENTDB_ENCRYPT", "true")
+	cfg, err = Load("", LoadOptions{})
+	if err != nil {
+		t.Fatalf("unexpected error with LOCKPIN_DECENTDB_ENCRYPT=true: %v", err)
+	}
+	if !cfg.Storage.DecentDB.Encrypt {
+		t.Fatal("expected storage.decentdb.encrypt to be true")
 	}
 }

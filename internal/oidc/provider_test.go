@@ -82,6 +82,7 @@ func newTestEnv(t *testing.T) *testEnv {
 	pw := methods.NewPasswordVerifier(s, fastArgon, 12)
 	loginSvc := login.NewService(s, dir, acc, pw, nil, nil, cfg)
 	km := NewKeyManager(s, env, cfg.Issuer)
+	km.SetLegacyRS256(true)
 	if err := km.VerifyStartup(ctx); err != nil {
 		t.Fatalf("VerifyStartup failed: %v", err)
 	}
@@ -248,16 +249,6 @@ func TestOIDCFullLifecycleSecurityAndEntra_T04_T05_T06_T12_T16_T17(t *testing.T)
 		t.Fatalf("userinfo failed: %d %s", w.Code, w.Body.String())
 	}
 
-	// T05: Reusing auth code must fail.
-	tokReq2 := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
-	tokReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
-	tokReq2.SetBasicAuth("my-dotnet", entraRes.ClientSecret)
-	w = httptest.NewRecorder()
-	te.mux.ServeHTTP(w, tokReq2)
-	if w.Code != http.StatusBadRequest {
-		t.Fatalf("expected 400 on auth code reuse, got %d", w.Code)
-	}
-
 	// T06: Refresh rotation & replay revocation.
 	rForm := url.Values{"grant_type": {"refresh_token"}, "refresh_token": {ref1}}
 	rReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(rForm.Encode()))
@@ -289,6 +280,16 @@ func TestOIDCFullLifecycleSecurityAndEntra_T04_T05_T06_T12_T16_T17(t *testing.T)
 	te.mux.ServeHTTP(w, rReq2)
 	if w.Code != http.StatusBadRequest {
 		t.Fatalf("expected 400 on revoked family refresh token, got %d", w.Code)
+	}
+
+	// T05: Reusing auth code must also fail (and revoke any active family).
+	tokReq2 := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	tokReq2.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq2.SetBasicAuth("my-dotnet", entraRes.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, tokReq2)
+	if w.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 on auth code reuse, got %d", w.Code)
 	}
 
 	// RP-Initiated Logout validates post_logout_redirect_uri (T16).
@@ -324,8 +325,8 @@ func TestOIDCProxmoxPresetAndEdDSA_T16_T17(t *testing.T) {
 		ApplicationID: pveRes.Application.ID, GroupID: te.group.ID, AppRoles: []string{"Administrator"},
 	}, te.user.ID, "127.0.0.1")
 
-	// Proxmox preset allows omitting PKCE.
-	authURL := "/oidc/authorize?client_id=pve&response_type=code&redirect_uri=" + url.QueryEscape("https://pve.lab.example.com/")
+	// Proxmox preset allows omitting PKCE, but still requires state.
+	authURL := "/oidc/authorize?client_id=pve&response_type=code&state=pve-s1&redirect_uri=" + url.QueryEscape("https://pve.lab.example.com/")
 	req := httptest.NewRequest(http.MethodGet, authURL, nil)
 	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
 	w := httptest.NewRecorder()
@@ -557,6 +558,7 @@ func TestKeyManagerMultiReplicaRotation(t *testing.T) {
 
 	// Replica B shares the same underlying store and starts with pre-rotation keys.
 	kmB := NewKeyManager(te.store, te.keys.envelope, te.keys.issuer)
+	kmB.SetLegacyRS256(true)
 	if err := kmB.VerifyStartup(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -586,4 +588,126 @@ func TestKeyManagerMultiReplicaRotation(t *testing.T) {
 	if claims["sub"] != te.user.ID {
 		t.Fatalf("unexpected claims: %+v", claims)
 	}
+}
+
+func TestOIDCSecurityInvariants_ES256_State_CacheControl_Claims(t *testing.T) {
+	ctx := context.Background()
+	te := newTestEnv(t)
+
+	// Rotate/add an active ES256 key.
+	esKey, err := te.keys.RotateKey(ctx, string(lockcrypto.AlgES256), time.Hour, te.user.ID, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("RotateKey(ES256) failed: %v", err)
+	}
+	tok, err := te.keys.SignJWT(string(lockcrypto.AlgES256), map[string]any{
+		"iss": te.keys.issuer,
+		"sub": te.user.ID,
+		"exp": time.Now().UTC().Add(time.Minute).Unix(),
+	})
+	if err != nil {
+		t.Fatalf("SignJWT(ES256) failed: %v", err)
+	}
+	claims, err := te.keys.VerifyJWT(tok)
+	if err != nil || claims["sub"] != te.user.ID {
+		t.Fatalf("VerifyJWT(ES256) failed: err=%v claims=%+v", err, claims)
+	}
+
+	// Verify alg mismatch against key record is rejected.
+	te.keys.mu.Lock()
+	te.keys.verify[esKey.KID].alg = string(lockcrypto.AlgRS256)
+	te.keys.mu.Unlock()
+	if _, err := te.keys.VerifyJWT(tok); err == nil {
+		t.Fatal("expected VerifyJWT to reject alg mismatch between header and key")
+	}
+	te.keys.mu.Lock()
+	te.keys.verify[esKey.KID].alg = string(lockcrypto.AlgES256)
+	te.keys.mu.Unlock()
+
+	// Create ES256 app with reserved claim name in ClaimsMapping (must not overwrite core claims).
+	esApp, err := te.access.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "es-app", DisplayName: "ES256 App", Mode: storage.AppModeOIDC,
+		SigningAlg:   "ES256",
+		RedirectURIs: []string{"https://es.lab.example.com/cb"},
+		ClaimsMapping: &access.ClaimsMapping{
+			IncludeGroups: true, IncludeRoles: true,
+			GroupClaimName: "sub", RoleClaimName: "aud",
+		},
+		Enabled: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = te.access.UpsertGrant(ctx, storage.ApplicationGrant{
+		ApplicationID: esApp.Application.ID, GroupID: te.group.ID, AppRoles: []string{"reader"},
+	}, te.user.ID, "127.0.0.1")
+
+	assertNoStore := func(name string, h http.Header) {
+		t.Helper()
+		if got := h.Get("Cache-Control"); got != "no-store" {
+			t.Fatalf("%s: expected Cache-Control: no-store, got %q", name, got)
+		}
+		if got := h.Get("Pragma"); got != "no-cache" {
+			t.Fatalf("%s: expected Pragma: no-cache, got %q", name, got)
+		}
+	}
+
+	// Missing state must redirect with error=invalid_request and carry no-store/no-cache.
+	noStateURL := "/oidc/authorize?client_id=es-app&response_type=code&redirect_uri=" + url.QueryEscape("https://es.lab.example.com/cb")
+	req := httptest.NewRequest(http.MethodGet, noStateURL, nil)
+	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
+	w := httptest.NewRecorder()
+	te.mux.ServeHTTP(w, req)
+	assertNoStore("authorize(missing state)", w.Header())
+	if w.Code != http.StatusFound || !strings.Contains(w.Header().Get("Location"), "error=invalid_request") {
+		t.Fatalf("expected invalid_request redirect for missing state, got %d loc=%q", w.Code, w.Header().Get("Location"))
+	}
+
+	// Authorize with state & PKCE -> exchange token -> verify ES256 and immutable sub/aud.
+	verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+	sum := sha256.Sum256([]byte(verifier))
+	challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+	okURL := noStateURL + "&state=st-1&code_challenge=" + challenge + "&code_challenge_method=S256"
+	req = httptest.NewRequest(http.MethodGet, okURL, nil)
+	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: te.rawSess})
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, req)
+	assertNoStore("authorize(ok)", w.Header())
+	loc, _ := url.Parse(w.Header().Get("Location"))
+	form := url.Values{
+		"grant_type": {"authorization_code"}, "code": {loc.Query().Get("code")},
+		"redirect_uri": {"https://es.lab.example.com/cb"}, "code_verifier": {verifier},
+	}
+	tokReq := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader(form.Encode()))
+	tokReq.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	tokReq.SetBasicAuth("es-app", esApp.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, tokReq)
+	assertNoStore("token(ok)", w.Header())
+	if w.Code != http.StatusOK {
+		t.Fatalf("token failed: %d %s", w.Code, w.Body.String())
+	}
+	var tokResp map[string]any
+	_ = json.Unmarshal(w.Body.Bytes(), &tokResp)
+	idClaims, err := te.keys.VerifyJWT(tokResp["id_token"].(string))
+	if err != nil {
+		t.Fatalf("VerifyJWT(ES256 id_token) failed: %v", err)
+	}
+	if idClaims["sub"] != te.user.ID || idClaims["aud"] != "es-app" {
+		t.Fatalf("reserved claims overwritten: %+v", idClaims)
+	}
+
+	// Token error response must carry no-store/no-cache.
+	badTok := httptest.NewRequest(http.MethodPost, "/oidc/token", strings.NewReader("grant_type=invalid"))
+	badTok.Header.Set("Content-Type", "application/x-www-form-urlencoded")
+	badTok.SetBasicAuth("es-app", esApp.ClientSecret)
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, badTok)
+	assertNoStore("token(err)", w.Header())
+
+	// UserInfo must carry no-store/no-cache.
+	uiReq := httptest.NewRequest(http.MethodGet, "/oidc/userinfo", nil)
+	uiReq.Header.Set("Authorization", "Bearer "+tokResp["access_token"].(string))
+	w = httptest.NewRecorder()
+	te.mux.ServeHTTP(w, uiReq)
+	assertNoStore("userinfo", w.Header())
 }

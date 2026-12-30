@@ -40,3 +40,9 @@ func (a *oidcWebAdapter) HandleEndSession(w http.ResponseWriter, r *http.Request
 func (a *oidcWebAdapter) RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error) {
 	return a.keys.RotateKey(ctx, alg, verifyGrace, actorID, clientIP)
 }
+func (a *oidcWebAdapter) ActiveSigningAlgorithms() []string {
+	return a.keys.ActiveAlgorithms()
+}
+func (a *oidcWebAdapter) ReloadSigningKeys(ctx context.Context) error {
+	return a.keys.Reload(ctx, time.Now().UTC())
+}

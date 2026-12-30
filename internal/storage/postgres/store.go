@@ -26,12 +26,20 @@ var migration001SQL string
 //go:embed migrations/002_hardening.sql
 var migration002SQL string
 
+//go:embed migrations/003_security_invariants.sql
+var migration003SQL string
+
+//go:embed migrations/004_emergency_lockdown.sql
+var migration004SQL string
+
 var migrations = []struct {
 	version int
 	sql     string
 }{
 	{version: 1, sql: migration001SQL},
 	{version: 2, sql: migration002SQL},
+	{version: 3, sql: migration003SQL},
+	{version: 4, sql: migration004SQL},
 }
 
 // Store implements storage.Provider backed by PostgreSQL.
@@ -1016,6 +1024,9 @@ func (s *Store) DeleteApplication(ctx context.Context, id, actorID, clientIP str
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oidc_refresh_token_history WHERE application_id=$1`, id); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM applications WHERE id=$1`, id)
 	if err != nil {
 		return err
@@ -1323,8 +1334,9 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	var c storage.OIDCAuthCode
 	var clientID, scopesJSON, amrJSON, principalStatus string
 	var consumed sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT ac.application_id, oc.client_id, ac.subject_principal_id, ac.actor_principal_id, ac.auth_source, ac.redirect_uri, ac.scopes, ac.nonce, ac.amr, ac.auth_time, ac.code_challenge, ac.code_challenge_method, ac.expires_at, ac.consumed_at, p.status FROM oidc_auth_codes ac JOIN oidc_clients oc ON oc.application_id=ac.application_id JOIN principals p ON p.id=ac.subject_principal_id WHERE ac.code_sha256=$1 FOR UPDATE OF ac`, params.CodeSHA256).Scan(
-		&c.ApplicationID, &clientID, &c.SubjectPrincipalID, &c.ActorPrincipalID, &c.AuthSource, &c.RedirectURI, &scopesJSON, &c.Nonce, &amrJSON, &c.AuthTime, &c.CodeChallenge, &c.CodeChallengeMethod, &c.ExpiresAt, &consumed, &principalStatus)
+	var grantedFamily sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT ac.application_id, oc.client_id, ac.subject_principal_id, ac.actor_principal_id, ac.auth_source, ac.redirect_uri, ac.scopes, ac.nonce, ac.amr, ac.auth_time, ac.code_challenge, ac.code_challenge_method, ac.expires_at, ac.consumed_at, ac.granted_family_id, p.status FROM oidc_auth_codes ac JOIN oidc_clients oc ON oc.application_id=ac.application_id JOIN principals p ON p.id=ac.subject_principal_id WHERE ac.code_sha256=$1 FOR UPDATE OF ac`, params.CodeSHA256).Scan(
+		&c.ApplicationID, &clientID, &c.SubjectPrincipalID, &c.ActorPrincipalID, &c.AuthSource, &c.RedirectURI, &scopesJSON, &c.Nonce, &amrJSON, &c.AuthTime, &c.CodeChallenge, &c.CodeChallengeMethod, &c.ExpiresAt, &consumed, &grantedFamily, &principalStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.RedeemedGrant{}, storage.ErrNotFound
 	}
@@ -1332,6 +1344,23 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 		return storage.RedeemedGrant{}, err
 	}
 	if consumed.Valid {
+		if grantedFamily.Valid && grantedFamily.String != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1 WHERE family_id=$2 AND revoked_at IS NULL`, now, grantedFamily.String); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+		}
+		if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_replay_detected",
+			ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+			ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "code_replay",
+			MetadataJSON: mustJSON(map[string]string{"family_id": grantedFamily.String}, "{}"),
+		}); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
 		return storage.RedeemedGrant{}, storage.ErrCodeAlreadyUsed
 	}
 	if !c.ExpiresAt.After(now) {
@@ -1350,6 +1379,20 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return storage.RedeemedGrant{}, storage.ErrCodeAlreadyUsed
+	}
+	if !params.RequirePKCE && c.CodeChallenge == "" && params.CodeVerifier != "" {
+		if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_redeemed",
+			ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+			ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "pkce_unexpected_verifier", MetadataJSON: "{}",
+		}); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		return storage.RedeemedGrant{}, storage.ErrPKCEFailed
 	}
 	if params.RequirePKCE || c.CodeChallenge != "" {
 		if !storage.VerifyPKCES256(c.CodeChallenge, params.CodeVerifier) {
@@ -1383,6 +1426,9 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_grants (id, family_id, current_token_sha256, previous_token_sha256, application_id, subject_principal_id, actor_principal_id, auth_source, scopes, amr, auth_time, expires_at, revoked_at) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,$10,$11,NULL)`,
 			grantID, familyID, params.InitialRefreshHash, c.ApplicationID, c.SubjectPrincipalID, c.ActorPrincipalID, c.AuthSource, mustJSON(scopes, "[]"), mustJSON(amr, "[]"), c.AuthTime.UTC().Truncate(time.Microsecond), params.RefreshExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE oidc_auth_codes SET granted_family_id=$1 WHERE code_sha256=$2`, familyID, params.CodeSHA256); err != nil {
 			return storage.RedeemedGrant{}, err
 		}
 	}
@@ -1422,10 +1468,15 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// First check if presented token matches a previously rotated token (replay/theft detection).
-	var replayID, replayFamily, replayApp, replaySub, replayActor string
-	err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
-		&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
+	// First check if presented token matches any previously rotated token (replay/theft detection).
+	var replayFamily, replayApp, replaySub, replayActor string
+	err = tx.QueryRowContext(ctx, `SELECT family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_refresh_token_history WHERE token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+		&replayFamily, &replayApp, &replaySub, &replayActor)
+	if errors.Is(err, sql.ErrNoRows) {
+		var replayID string
+		err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+			&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
+	}
 	if err == nil {
 		if params.ExpectedApplicationID != "" && replayApp != params.ExpectedApplicationID {
 			return storage.RotatedRefreshToken{}, storage.ErrClientMismatch
@@ -1474,6 +1525,10 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	newExp := params.NewExpiresAt.UTC().Truncate(time.Microsecond)
 	if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET previous_token_sha256=current_token_sha256, current_token_sha256=$1, expires_at=$2 WHERE id=$3`,
 		params.NewTokenSHA256, newExp, g.ID); err != nil {
+		return storage.RotatedRefreshToken{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_refresh_token_history (token_sha256, family_id, application_id, subject_principal_id, actor_principal_id, rotated_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (token_sha256) DO NOTHING`,
+		params.PresentedTokenSHA256, g.FamilyID, g.ApplicationID, g.SubjectPrincipalID, g.ActorPrincipalID, now); err != nil {
 		return storage.RotatedRefreshToken{}, err
 	}
 	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
@@ -1876,6 +1931,45 @@ func (s *Store) ListAuditEvents(ctx context.Context, filter storage.AuditFilter)
 	return out, rows.Err()
 }
 
+func (s *Store) ExportAuditEvents(ctx context.Context) ([]storage.AuditEvent, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT id, occurred_at, event_type, actor_principal_id, subject_principal_id, application_id, ip_addr, outcome, reason_code, metadata_json FROM audit_events ORDER BY occurred_at DESC, id DESC`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []storage.AuditEvent
+	for rows.Next() {
+		var ev storage.AuditEvent
+		var act, sub, app sql.NullString
+		if err := rows.Scan(&ev.ID, &ev.OccurredAt, &ev.EventType, &act, &sub, &app, &ev.IPAddr, &ev.Outcome, &ev.ReasonCode, &ev.MetadataJSON); err != nil {
+			return nil, err
+		}
+		ev.ActorPrincipalID = act.String
+		ev.SubjectPrincipalID = sub.String
+		ev.ApplicationID = app.String
+		ev.OccurredAt = ev.OccurredAt.UTC()
+		out = append(out, ev)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) PurgeAuditEvents(ctx context.Context) (int64, error) {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	res, err := tx.ExecContext(ctx, `DELETE FROM audit_events`)
+	if err != nil {
+		return 0, err
+	}
+	n, _ := res.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return 0, err
+	}
+	return n, nil
+}
+
 func (s *Store) EnqueueOutbox(ctx context.Context, msg storage.OutboxMessage) error {
 	return insertOutboxTx(ctx, s.db, msg)
 }
@@ -2146,6 +2240,183 @@ func nullString(s string) sql.NullString {
 		return sql.NullString{}
 	}
 	return sql.NullString{String: s, Valid: true}
+}
+
+func (s *Store) GetLockdownState(ctx context.Context) (storage.LockdownState, error) {
+	var st storage.LockdownState
+	var engaged sql.NullTime
+	err := s.db.QueryRowContext(ctx, `SELECT mode, reason, actor, source, engaged_at, updated_at FROM system_lockdown WHERE id = 1`).
+		Scan(&st.Mode, &st.Reason, &st.Actor, &st.Source, &engaged, &st.UpdatedAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storage.LockdownState{Mode: storage.LockdownNormal}, nil
+	}
+	if err != nil {
+		return storage.LockdownState{}, err
+	}
+	if st.Mode == "" {
+		st.Mode = storage.LockdownNormal
+	}
+	st.EngagedAt = fromNullTime(engaged)
+	st.UpdatedAt = st.UpdatedAt.UTC()
+	return st, nil
+}
+
+func (s *Store) GetLockdownStats(ctx context.Context, now time.Time) (storage.LockdownStats, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	var stats storage.LockdownStats
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM browser_sessions WHERE revoked_at IS NULL AND expires_at > $1`, now).Scan(&stats.ActiveSessions); err != nil {
+		return storage.LockdownStats{}, err
+	}
+	if err := s.db.QueryRowContext(ctx, `SELECT COUNT(*) FROM oidc_grants WHERE revoked_at IS NULL AND expires_at > $1`, now).Scan(&stats.ActiveRefreshGrants); err != nil {
+		return storage.LockdownStats{}, err
+	}
+	return stats, nil
+}
+
+func (s *Store) SetLockdownState(ctx context.Context, params storage.SetLockdownParams) (storage.SetLockdownResult, error) {
+	switch params.Mode {
+	case storage.LockdownNormal, storage.LockdownFreeze, storage.LockdownEvacuate:
+	default:
+		return storage.SetLockdownResult{}, fmt.Errorf("invalid lockdown mode %q", params.Mode)
+	}
+	now := params.Now.UTC().Truncate(time.Microsecond)
+	if params.Now.IsZero() {
+		now = time.Now().UTC().Truncate(time.Microsecond)
+	}
+
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock(hashtext('lockpin_lockdown'))`); err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+
+	fromMode := storage.LockdownNormal
+	var prevEngaged sql.NullTime
+	if err := tx.QueryRowContext(ctx, `SELECT mode, engaged_at FROM system_lockdown WHERE id = 1`).Scan(&fromMode, &prevEngaged); err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return storage.SetLockdownResult{}, err
+	}
+
+	var engagedAt *time.Time
+	if params.Mode != storage.LockdownNormal {
+		if fromMode == storage.LockdownNormal || params.Mode == storage.LockdownEvacuate || !prevEngaged.Valid {
+			t := now
+			engagedAt = &t
+		} else {
+			engagedAt = fromNullTime(prevEngaged)
+		}
+	}
+
+	if _, err := tx.ExecContext(ctx, `
+		INSERT INTO system_lockdown (id, mode, reason, actor, source, engaged_at, updated_at)
+		VALUES (1, $1, $2, $3, $4, $5, $6)
+		ON CONFLICT (id) DO UPDATE SET
+			mode = EXCLUDED.mode,
+			reason = EXCLUDED.reason,
+			actor = EXCLUDED.actor,
+			source = EXCLUDED.source,
+			engaged_at = EXCLUDED.engaged_at,
+			updated_at = EXCLUDED.updated_at`,
+		params.Mode, params.Reason, params.Actor, params.Source, nullTime(engagedAt), now); err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+
+	res := storage.SetLockdownResult{
+		FromMode: fromMode,
+		State: storage.LockdownState{
+			Mode:      params.Mode,
+			Reason:    params.Reason,
+			Actor:     params.Actor,
+			Source:    params.Source,
+			EngagedAt: engagedAt,
+			UpdatedAt: now,
+		},
+	}
+
+	if params.Mode == storage.LockdownEvacuate || (params.Mode == storage.LockdownFreeze && params.RevokeSessions) {
+		revReason := "emergency_freeze"
+		if params.Mode == storage.LockdownEvacuate {
+			revReason = "emergency_evacuation"
+		}
+		sr, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at = $1 WHERE revoked_at IS NULL`, now)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.SessionsRevoked, _ = sr.RowsAffected()
+
+		gr, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at = $1, revocation_reason = $2 WHERE revoked_at IS NULL`, now, revReason)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.GrantsRevoked, _ = gr.RowsAffected()
+	}
+
+	if params.Mode == storage.LockdownEvacuate {
+		pr, err := tx.ExecContext(ctx, `DELETE FROM pending_auth_transactions WHERE consumed_at IS NULL`)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.PendingTxPurged, _ = pr.RowsAffected()
+
+		cr, err := tx.ExecContext(ctx, `DELETE FROM oidc_auth_codes WHERE consumed_at IS NULL`)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.AuthCodesPurged, _ = cr.RowsAffected()
+
+		kr, err := tx.ExecContext(ctx, `UPDATE signing_keys SET status = 'retired', rotated_at = $1, expires_at = $1 WHERE status != 'retired'`, now)
+		if err != nil {
+			return storage.SetLockdownResult{}, err
+		}
+		res.SigningKeysRetired, _ = kr.RowsAffected()
+
+		for _, k := range params.ReplacementKeys {
+			createdAt := k.CreatedAt.UTC().Truncate(time.Microsecond)
+			if k.CreatedAt.IsZero() {
+				createdAt = now
+			}
+			if _, err := tx.ExecContext(ctx, `INSERT INTO signing_keys (kid, alg, status, public_jwk_json, private_key_ciphertext, created_at, rotated_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,NULL,NULL)`,
+				k.KID, k.Alg, storage.KeyStatusActive, k.PublicJWKJSON, k.PrivateKeyCiphertext, createdAt); err != nil {
+				return storage.SetLockdownResult{}, err
+			}
+			res.SigningKeysInstalled++
+		}
+	}
+
+	meta := mustJSON(map[string]any{
+		"severity":               "CRITICAL",
+		"from_mode":              res.FromMode,
+		"to_mode":                params.Mode,
+		"actor":                  params.Actor,
+		"source":                 params.Source,
+		"reason":                 params.Reason,
+		"sessions_revoked":       res.SessionsRevoked,
+		"grants_revoked":         res.GrantsRevoked,
+		"pending_tx_purged":      res.PendingTxPurged,
+		"auth_codes_purged":      res.AuthCodesPurged,
+		"signing_keys_retired":   res.SigningKeysRetired,
+		"signing_keys_installed": res.SigningKeysInstalled,
+	}, "{}")
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID:               crypto.NewUUIDv7(),
+		OccurredAt:       now,
+		EventType:        "security.lockdown_changed",
+		ActorPrincipalID: params.ActorPrincipalID,
+		IPAddr:           params.Source,
+		Outcome:          storage.AuditOutcomeSuccess,
+		ReasonCode:       params.Mode,
+		MetadataJSON:     meta,
+	}); err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+
+	if err := tx.Commit(); err != nil {
+		return storage.SetLockdownResult{}, err
+	}
+	return res, nil
 }
 
 func nullTime(t *time.Time) sql.NullTime {

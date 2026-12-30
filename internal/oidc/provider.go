@@ -80,6 +80,10 @@ func NewProvider(
 // HandleDiscovery serves GET /.well-known/openid-configuration.
 func (p *Provider) HandleDiscovery(w http.ResponseWriter, _ *http.Request) {
 	iss := p.cfg.Issuer
+	algs := p.keys.ActiveAlgorithms()
+	if len(algs) == 0 {
+		algs = []string{"EdDSA", "ES256"}
+	}
 	doc := zoidc.DiscoveryConfiguration{
 		Issuer:                            iss,
 		AuthorizationEndpoint:             iss + "/oidc/authorize",
@@ -89,7 +93,7 @@ func (p *Provider) HandleDiscovery(w http.ResponseWriter, _ *http.Request) {
 		EndSessionEndpoint:                iss + "/oidc/end_session",
 		ResponseTypesSupported:            []string{"code"},
 		SubjectTypesSupported:             []string{"public"},
-		IDTokenSigningAlgValuesSupported:  []string{"RS256", "EdDSA"},
+		IDTokenSigningAlgValuesSupported:  algs,
 		ScopesSupported:                   []string{"openid", "profile", "email", "offline_access", "groups", "roles"},
 		TokenEndpointAuthMethodsSupported: []zoidc.AuthMethod{zoidc.AuthMethodBasic, zoidc.AuthMethodPost, zoidc.AuthMethodNone},
 		ClaimsSupported:                   []string{"sub", "iss", "aud", "exp", "iat", "auth_time", "amr", "preferred_username", "name", "email", "email_verified", "groups", "roles", "oid", "tid", "scp", "act"},
@@ -114,6 +118,7 @@ func (p *Provider) HandleJWKS(w http.ResponseWriter, r *http.Request) {
 // Strictly validates client_id, exact redirect_uri, response_type, and PKCE
 // BEFORE starting any browser login UI flow (T12, T16).
 func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	ctx := r.Context()
 	q := r.URL.Query()
 	clientID := strings.TrimSpace(q.Get("client_id"))
@@ -137,6 +142,10 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 	}
 	if !exactMatch(client.RedirectURIs, redirectURI) {
 		writeOIDCError(w, http.StatusBadRequest, "invalid_request", "redirect_uri is not registered for this client")
+		return
+	}
+	if strings.TrimSpace(state) == "" {
+		redirectError(w, r, redirectURI, "", "invalid_request", "state parameter is required")
 		return
 	}
 	if responseType != "code" {
@@ -255,6 +264,7 @@ func (p *Provider) HandleAuthorize(w http.ResponseWriter, r *http.Request) {
 
 // HandleAuthorizeResume completes an OIDC authorization flow after interactive login/MFA.
 func (p *Provider) HandleAuthorizeResume(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	ctx := r.Context()
 	now := time.Now().UTC()
 	rawTx := readCookie(r, p.sessions.TxCookieName)
@@ -372,6 +382,7 @@ func (p *Provider) issueCodeRedirect(
 // HandleToken serves POST /oidc/token supporting authorization_code, refresh_token,
 // and client_credentials grants.
 func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	if r.Method != http.MethodPost {
 		writeOIDCError(w, http.StatusMethodNotAllowed, "invalid_request", "POST required")
 		return
@@ -460,6 +471,17 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 		FamilyID:           lockcrypto.NewUUIDv7(),
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrCodeAlreadyUsed) && p.alerts != nil {
+			p.alerts.Notify(ctx, events.AlertPayload{
+				Severity:   "critical",
+				EventType:  "oidc.code_replay_detected",
+				ReasonCode: "code_replay",
+				Target:     app.Slug,
+				IPAddr:     clientIP,
+				Detail:     "Authorization code replay detected; associated grant family revoked.",
+				OccurredAt: now,
+			})
+		}
 		if errors.Is(err, storage.ErrPKCEFailed) {
 			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 			return
@@ -550,7 +572,7 @@ func (p *Provider) handleClientCredentialsGrant(w http.ResponseWriter, r *http.R
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to sign access token")
 		return
 	}
-	w.Header().Set("Cache-Control", "no-store")
+	setNoStoreHeaders(w)
 	writeJSON(w, http.StatusOK, zoidc.AccessTokenResponse{
 		AccessToken: at,
 		TokenType:   "Bearer",
@@ -592,35 +614,33 @@ func (p *Provider) issueTokenResponse(
 		Mapping:          mapping,
 	})
 
-	idClaims := map[string]any{
-		"iss":       p.cfg.Issuer,
-		"sub":       principal.ID,
-		"aud":       client.ClientID,
-		"token_use": "id",
-		"iat":       now.Unix(),
-		"exp":       now.Add(atTTL).Unix(),
-		"jti":       lockcrypto.NewUUIDv7(),
-	}
-	if nonce != "" {
-		idClaims["nonce"] = nonce
-	}
+	idClaims := make(map[string]any, len(shaped)+8)
 	for k, v := range shaped {
 		idClaims[k] = v
 	}
-
-	atClaims := map[string]any{
-		"iss":       p.cfg.Issuer,
-		"sub":       principal.ID,
-		"aud":       client.ClientID,
-		"token_use": "access",
-		"iat":       now.Unix(),
-		"exp":       now.Add(atTTL).Unix(),
-		"jti":       lockcrypto.NewUUIDv7(),
-		"scope":     strings.Join(scopes, " "),
+	idClaims["iss"] = p.cfg.Issuer
+	idClaims["sub"] = principal.ID
+	idClaims["aud"] = client.ClientID
+	idClaims["token_use"] = "id"
+	idClaims["iat"] = now.Unix()
+	idClaims["exp"] = now.Add(atTTL).Unix()
+	idClaims["jti"] = lockcrypto.NewUUIDv7()
+	if nonce != "" {
+		idClaims["nonce"] = nonce
 	}
+
+	atClaims := make(map[string]any, len(shaped)+8)
 	for k, v := range shaped {
 		atClaims[k] = v
 	}
+	atClaims["iss"] = p.cfg.Issuer
+	atClaims["sub"] = principal.ID
+	atClaims["aud"] = client.ClientID
+	atClaims["token_use"] = "access"
+	atClaims["iat"] = now.Unix()
+	atClaims["exp"] = now.Add(atTTL).Unix()
+	atClaims["jti"] = lockcrypto.NewUUIDv7()
+	atClaims["scope"] = strings.Join(scopes, " ")
 
 	idToken, err := p.keys.SignJWT(client.SigningAlg, idClaims)
 	if err != nil {
@@ -647,6 +667,7 @@ func (p *Provider) issueTokenResponse(
 
 // HandleUserInfo serves GET/POST /oidc/userinfo.
 func (p *Provider) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	auth := r.Header.Get("Authorization")
 	if !strings.HasPrefix(strings.ToLower(auth), "bearer ") {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
@@ -802,6 +823,11 @@ func redirectError(w http.ResponseWriter, r *http.Request, redirectURI, state, c
 	}
 	u.RawQuery = q.Encode()
 	http.Redirect(w, r, u.String(), http.StatusFound)
+}
+
+func setNoStoreHeaders(w http.ResponseWriter) {
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 }
 
 func writeOIDCError(w http.ResponseWriter, status int, errCode, desc string) {

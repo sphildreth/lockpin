@@ -12,3 +12,5 @@ data/
 ui/node_modules/
 ui/dist/
 coverage.out
+docs/public/
+docs/resources/

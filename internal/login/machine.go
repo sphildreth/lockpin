@@ -404,7 +404,13 @@ func (s *Service) AuthenticatePassword(ctx context.Context, rawTxRef, username, 
 		return AuthResult{}, ErrInvalidCredentials
 	}
 	if p.Kind == storage.PrincipalKindSynthetic && !s.cfg.Security.PersonasEnabled {
-		return AuthResult{}, directory.ErrPersonasDisabled
+		s.burnDummyPassword(password)
+		_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "auth.password_failed",
+			SubjectPrincipalID: p.ID, IPAddr: clientIP, Outcome: storage.AuditOutcomeDenied,
+			ReasonCode: "personas_disabled", MetadataJSON: "{}",
+		})
+		return AuthResult{}, ErrInvalidCredentials
 	}
 	if p.Status != storage.PrincipalStatusActive {
 		s.burnDummyPassword(password)
@@ -617,17 +623,18 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		return AuthResult{}, err
 	}
 	var p storage.Principal
+	var cred storage.WebAuthnCredential
 	var userVerified bool
 	if tx.AuthenticatedPrincipalID != "" {
 		p, err = s.dir.GetPrincipal(ctx, tx.AuthenticatedPrincipalID)
 		if err != nil {
 			return AuthResult{}, err
 		}
-		if _, userVerified, err = s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r); err != nil {
+		if cred, userVerified, err = s.webauthn.FinishLogin(ctx, p, tx.WebAuthnSessionJSON, r); err != nil {
 			return AuthResult{}, err
 		}
 	} else {
-		p, _, userVerified, err = s.webauthn.FinishDiscoverableLogin(ctx, tx.WebAuthnSessionJSON, r)
+		p, cred, userVerified, err = s.webauthn.FinishDiscoverableLogin(ctx, tx.WebAuthnSessionJSON, r)
 		if err != nil {
 			return AuthResult{}, err
 		}
@@ -639,7 +646,19 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		return AuthResult{}, storage.ErrPrincipalDisabled
 	}
 
-	amr := appendUnique(tx.CompletedAMR, "hwk")
+	amr := make([]string, 0, len(tx.CompletedAMR)+3)
+	for _, a := range tx.CompletedAMR {
+		if a != "be0" && a != "be1" {
+			amr = append(amr, a)
+		}
+	}
+	if cred.BackupEligible {
+		amr = appendUnique(amr, "swk")
+		amr = appendUnique(amr, "be1")
+	} else {
+		amr = appendUnique(amr, "hwk")
+		amr = appendUnique(amr, "be0")
+	}
 	if userVerified {
 		amr = appendUnique(amr, "user")
 	}
@@ -650,14 +669,22 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 		lastMFA = &now
 	}
 	if activeSess != nil && activeSess.SubjectPrincipalID == p.ID {
-		// Step-up on an existing session updates webauthn freshness in place.
-		activeSess.AMR = mergeAMR(activeSess.AMR, amr)
-		if satisfiedMFA || contains(activeSess.AMR, "pwd") {
-			activeSess.LastMFAAt = &now
+		// Step-up on an existing session rotates the session token to prevent session fixation.
+		updatedSess := *activeSess
+		cleaned := make([]string, 0, len(updatedSess.AMR))
+		for _, a := range updatedSess.AMR {
+			if a != "be0" && a != "be1" {
+				cleaned = append(cleaned, a)
+			}
 		}
-		activeSess.LastWebAuthnAt = &now
-		activeSess.LastSeenAt = now
-		if err := s.store.UpdateSessionActivity(ctx, *activeSess); err != nil {
+		updatedSess.AMR = mergeAMR(cleaned, amr)
+		if satisfiedMFA || contains(updatedSess.AMR, "pwd") {
+			updatedSess.LastMFAAt = &now
+		}
+		updatedSess.LastWebAuthnAt = &now
+		updatedSess.LastSeenAt = now
+		newRaw, newSess, err := s.RotateSession(ctx, updatedSess, clientIP, userAgent, now)
+		if err != nil {
 			return AuthResult{}, err
 		}
 		// Keep OIDC transactions pending until HandleAuthorizeResume consumes them.
@@ -666,7 +693,7 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 				return AuthResult{}, err
 			}
 		}
-		redirectTo, err := s.buildCompletionRedirect(ctx, tx, payload, p, activeSess.AMR, activeSess.LastPasswordAt, activeSess.LastMFAAt, activeSess.LastWebAuthnAt, now)
+		redirectTo, err := s.buildCompletionRedirect(ctx, tx, payload, p, newSess.AMR, newSess.LastPasswordAt, newSess.LastMFAAt, newSess.LastWebAuthnAt, now)
 		if err != nil {
 			return AuthResult{}, err
 		}
@@ -685,8 +712,9 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 				Username:       p.Username,
 				RedirectTo:     redirectTo,
 			},
-			Session:   *activeSess,
-			Principal: p,
+			SessionTokenRaw: newRaw,
+			Session:         newSess,
+			Principal:       p,
 		}, nil
 	}
 	if contains(amr, "pwd") {
@@ -815,6 +843,34 @@ func (s *Service) CreateSession(ctx context.Context, principalID, authSource str
 		return "", storage.BrowserSession{}, err
 	}
 	return raw, sess, nil
+}
+
+// RotateSession mints a new session ID and bearer token carrying forward the
+// session's identity and assurance state, and revokes the previous session.
+func (s *Service) RotateSession(ctx context.Context, old storage.BrowserSession, clientIP, userAgent string, now time.Time) (string, storage.BrowserSession, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	raw, newSess, err := s.CreateSession(
+		ctx,
+		old.SubjectPrincipalID,
+		old.AuthSource,
+		append([]string(nil), old.AMR...),
+		old.LastPasswordAt,
+		old.LastMFAAt,
+		old.LastWebAuthnAt,
+		clientIP,
+		userAgent,
+		now,
+	)
+	if err != nil {
+		return "", storage.BrowserSession{}, err
+	}
+	if old.ActorPrincipalID != "" && old.ActorPrincipalID != old.SubjectPrincipalID {
+		newSess.ActorPrincipalID = old.ActorPrincipalID
+	}
+	if old.ID != "" {
+		_ = s.store.RevokeSession(ctx, old.ID, now)
+	}
+	return raw, newSess, nil
 }
 
 // ValidateSession resolves a raw IdP browser session cookie token and enforces idle & disabled checks.

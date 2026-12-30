@@ -14,6 +14,7 @@ import {
 import { useNavigate } from 'react-router-dom';
 import { ApiError, apiRequest } from '../api';
 import { LockPinLogo } from '../components/LockPinLogo';
+import { PublicTrustFooter } from '../components/PublicTrustFooter';
 
 interface AuthState {
   step: string;
@@ -106,6 +107,7 @@ export function RecoverPage() {
             <Button variant="subtle" onClick={() => navigate('/login')}>
               Back to sign in
             </Button>
+            <PublicTrustFooter />
           </Stack>
         </Card>
       </Container>

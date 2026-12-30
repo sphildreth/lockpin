@@ -5,6 +5,7 @@ package crypto
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -216,7 +217,7 @@ func TestGenerateSigningKeysAndEnvelopeRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, alg := range []SigningAlgorithm{AlgRS256, AlgEdDSA} {
+	for _, alg := range []SigningAlgorithm{AlgRS256, AlgEdDSA, AlgES256} {
 		kp, err := GenerateSigningKey(alg)
 		if err != nil {
 			t.Fatalf("GenerateSigningKey(%s): %v", alg, err)
@@ -233,6 +234,18 @@ func TestGenerateSigningKeysAndEnvelopeRoundtrip(t *testing.T) {
 		}
 		if _, hasPriv := jwk["d"]; hasPriv {
 			t.Fatalf("public JWK must not contain private exponent 'd'")
+		}
+		if alg == AlgES256 {
+			if jwk["kty"] != "EC" || jwk["crv"] != "P-256" {
+				t.Fatalf("unexpected ES256 JWK curve/type: %v", jwk)
+			}
+			for _, coord := range []string{"x", "y"} {
+				s, _ := jwk[coord].(string)
+				b, err := base64.RawURLEncoding.DecodeString(s)
+				if err != nil || len(b) != 32 {
+					t.Fatalf("ES256 coordinate %q must decode to 32 bytes, got %d err=%v", coord, len(b), err)
+				}
+			}
 		}
 
 		ct, err := env.EncryptJWK(kp.KID, string(kp.Alg), kp.PrivateKeyPEM)
@@ -297,5 +310,35 @@ func TestEnvelopeOutboxPayloadEncryption(t *testing.T) {
 	// Wrong msgID AAD must fail closed.
 	if _, err := env.DecryptOutboxPayload("msg-2", enc); !errors.Is(err, ErrDecryptionFailed) {
 		t.Fatalf("expected ErrDecryptionFailed on swapped msgID, got %v", err)
+	}
+}
+
+func TestDecentDBKeyHex(t *testing.T) {
+	k1 := randomMasterKey(t)
+	k2 := randomMasterKey(t)
+	env1a, err := NewEnvelope(k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env1b, err := NewEnvelope(k1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env2, err := NewEnvelope(k2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h1a := env1a.DecentDBKeyHex()
+	if len(h1a) != 64 {
+		t.Fatalf("expected 64 hex chars, got %d", len(h1a))
+	}
+	if _, err := hex.DecodeString(h1a); err != nil {
+		t.Fatalf("invalid hex key: %v", err)
+	}
+	if h1a != env1b.DecentDBKeyHex() {
+		t.Fatal("expected deterministic DecentDBKeyHex for same master key")
+	}
+	if h1a == env2.DecentDBKeyHex() {
+		t.Fatal("expected distinct DecentDBKeyHex for different master keys")
 	}
 }

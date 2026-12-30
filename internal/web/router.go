@@ -38,6 +38,7 @@ type Server struct {
 	alerts    *events.AlertEnqueuer
 	telegram  *events.TelegramDispatcher
 	logger    *slog.Logger
+	lockdown  *LockdownManager
 	csrfKey   []byte
 	distFS    fs.FS
 	startedAt time.Time
@@ -55,6 +56,8 @@ type OIDCAdapter interface {
 	HandleUserInfo(w http.ResponseWriter, r *http.Request)
 	HandleEndSession(w http.ResponseWriter, r *http.Request)
 	RotateSigningKey(ctx context.Context, alg string, verifyGrace time.Duration, actorID, clientIP string) (storage.SigningKey, error)
+	ActiveSigningAlgorithms() []string
+	ReloadSigningKeys(ctx context.Context) error
 }
 
 // ServerDeps holds explicit dependencies injected from cmd/lockpin.
@@ -90,7 +93,7 @@ func NewServer(deps ServerDeps) *Server {
 	if logger == nil {
 		logger = slog.Default()
 	}
-	return &Server{
+	srv := &Server{
 		cfg:       deps.Config,
 		store:     deps.Store,
 		dir:       deps.Directory,
@@ -108,16 +111,23 @@ func NewServer(deps ServerDeps) *Server {
 		startedAt: time.Now().UTC(),
 		lockouts:  newAccountLockoutTracker(deps.Config.Security.RateLimit, deps.Store),
 	}
+	srv.lockdown = NewLockdownManager(deps.Config, deps.Store, deps.Envelope, deps.OIDC, deps.Alerts, logger)
+	return srv
 }
+
+// Lockdown returns the server's LockdownManager for boot failsafe, polling, and local IPC.
+func (s *Server) Lockdown() *LockdownManager { return s.lockdown }
 
 // Handler builds the full chi HTTP handler enforcing route boundaries per SPEC.md Section 7.1.
 func (s *Server) Handler() http.Handler {
 	r := chi.NewRouter()
 	r.Use(SecurityHeaders(s.cfg))
+	r.Use(s.LockdownMiddleware)
 
 	rlCfg := s.cfg.Security.RateLimit.WithDefaults()
 	generalRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 	credRL := newRateLimiter(rlCfg.CredentialRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
+	tokenClientRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 
 	// Health & readiness probes
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -141,11 +151,12 @@ func (s *Server) Handler() http.Handler {
 	// OIDC Discovery & protocol endpoints (native 404 JSON on unknown /oidc/*)
 	if s.oidc != nil {
 		r.Get("/.well-known/openid-configuration", s.oidc.HandleDiscovery)
+		r.Get("/.well-known/jwks.json", s.oidc.HandleJWKS)
 		r.Route("/oidc", func(or chi.Router) {
 			or.Get("/jwks", s.oidc.HandleJWKS)
 			or.Get("/authorize", s.oidc.HandleAuthorize)
 			or.Get("/authorize/resume", s.oidc.HandleAuthorizeResume)
-			or.With(generalRL.middleware(s, "oidc_token")).Post("/token", s.oidc.HandleToken)
+			or.With(generalRL.middleware(s, "oidc_token"), s.oidcTokenClientRateLimit(tokenClientRL)).Post("/token", s.oidc.HandleToken)
 			or.Get("/userinfo", s.oidc.HandleUserInfo)
 			or.Post("/userinfo", s.oidc.HandleUserInfo)
 			or.Get("/end_session", s.oidc.HandleEndSession)
@@ -166,6 +177,15 @@ func (s *Server) Handler() http.Handler {
 	// Reverse-proxy Forward Auth endpoint (T18)
 	r.Get("/auth/forward", ForwardAuthHandler(s.cfg, s.store, s.access, s.login))
 
+	// Two-tier About & Security Posture APIs (Zero-Reconnaissance DTOs)
+	r.Route("/api/about", func(ab chi.Router) {
+		ab.With(generalRL.middleware(s, "about_public")).Get("/public", s.handleAboutPublic)
+		ab.With(noStoreNoCache, s.requireSession).Get("/posture", s.handleAboutPosture)
+		ab.NotFound(func(w http.ResponseWriter, _ *http.Request) {
+			writeAPIError(w, http.StatusNotFound, "unknown api endpoint")
+		})
+	})
+
 	// REST Management & Auth API (native 404 JSON on unknown /api/v1/*)
 	r.Route("/api/v1", func(api chi.Router) {
 		api.Use(s.RequireCSRF)
@@ -173,13 +193,18 @@ func (s *Server) Handler() http.Handler {
 		api.Get("/session", s.handleGetSession)
 		api.Post("/logout", s.handleLogout)
 
+		api.Route("/about", func(ab chi.Router) {
+			ab.With(generalRL.middleware(s, "about_public")).Get("/public", s.handleAboutPublic)
+			ab.With(noStoreNoCache, s.requireSession).Get("/posture", s.handleAboutPosture)
+		})
+
 		api.Route("/auth", func(ar chi.Router) {
 			ar.With(generalRL.middleware(s, "auth_tx")).Get("/tx", s.handleAuthTx)
 			ar.With(credRL.middleware(s, "auth_password")).Post("/password", s.handleAuthPassword)
 			ar.With(credRL.middleware(s, "auth_totp")).Post("/totp", s.handleAuthTOTP)
 			ar.With(credRL.middleware(s, "auth_recovery")).Post("/recovery", s.handleAuthRecovery)
 			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/begin", s.handleAuthWebAuthnBegin)
-			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
+			ar.With(credRL.middleware(s, "auth_webauthn")).Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
 			ar.With(credRL.middleware(s, "auth_enroll")).Post("/enroll", s.handleAuthEnroll)
 		})
 
@@ -214,6 +239,15 @@ func (s *Server) Handler() http.Handler {
 			adm.Get("/applications/{id}/grants", s.handleAdminListGrants)
 			adm.Get("/keys", s.handleAdminListKeys)
 			adm.Get("/audit", s.handleAdminListAudit)
+			adm.Get("/audit/export", s.handleAdminExportAudit)
+			adm.Get("/lockdown", s.handleAdminLockdownStatus)
+
+			adm.Group(func(ld chi.Router) {
+				ld.Use(s.requireLockdownStepUp)
+				ld.Post("/lockdown/freeze", s.handleAdminLockdownFreeze)
+				ld.Post("/lockdown/evacuate", s.handleAdminLockdownEvacuate)
+				ld.Post("/lockdown/lift", s.handleAdminLockdownLift)
+			})
 
 			adm.Group(func(mut chi.Router) {
 				mut.Use(s.requireSensitiveAdminMFA)
@@ -237,6 +271,7 @@ func (s *Server) Handler() http.Handler {
 				mut.Post("/applications/{id}/grants", s.handleAdminUpsertGrant)
 				mut.Delete("/applications/{id}/grants/{grantId}", s.handleAdminDeleteGrant)
 				mut.Post("/keys/rotate", s.handleAdminRotateKey)
+				mut.Delete("/audit", s.handleAdminPurgeAudit)
 			})
 		})
 
@@ -263,7 +298,7 @@ func (s *Server) Handler() http.Handler {
 	}
 
 	// Strict declared SPA routes ONLY.
-	for _, route := range []string{"/", "/login", "/enroll", "/consent", "/recover", "/account", "/admin"} {
+	for _, route := range []string{"/", "/login", "/enroll", "/consent", "/recover", "/about", "/account", "/admin"} {
 		r.Get(route, s.serveSPAIndex)
 	}
 	r.Get("/account/*", s.serveSPAIndex)
@@ -315,6 +350,7 @@ func (s *Server) serveSPAIndex(w http.ResponseWriter, _ *http.Request) {
 	}
 	w.Header().Set("Content-Type", "text/html; charset=utf-8")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
 	w.WriteHeader(http.StatusOK)
 	_, _ = w.Write(data)
 }
@@ -339,6 +375,54 @@ func contentTypeFor(name string) string {
 		return "application/json"
 	default:
 		return "application/octet-stream"
+	}
+}
+
+func (s *Server) oidcTokenClientRateLimit(rl *simpleRateLimiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			clientID := ""
+			if u, _, ok := r.BasicAuth(); ok {
+				clientID = strings.TrimSpace(u)
+			} else {
+				r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+				if err := r.ParseForm(); err == nil {
+					clientID = strings.TrimSpace(r.Form.Get("client_id"))
+				}
+			}
+			if clientID != "" {
+				now := time.Now().UTC()
+				key := "client:" + clientID
+				allowed, retryAfter, firstBlock := rl.allow(key, now)
+				if !allowed {
+					if firstBlock {
+						_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
+							ID:           crypto.NewUUIDv7(),
+							OccurredAt:   now,
+							EventType:    "auth.rate_limited",
+							IPAddr:       ClientIP(r, s.cfg),
+							Outcome:      storage.AuditOutcomeDenied,
+							ReasonCode:   "client_rate_limit",
+							MetadataJSON: mustMarshal(map[string]string{"bucket": "oidc_token_client", "client_id": clientID}),
+						})
+						s.alerts.Notify(r.Context(), events.AlertPayload{
+							Severity:   "warning",
+							EventType:  "auth.rate_limited",
+							ReasonCode: "client_rate_limit",
+							Target:     clientID,
+							IPAddr:     ClientIP(r, s.cfg),
+							Detail:     "Per-client rate limit exceeded on /oidc/token",
+							OccurredAt: now,
+						})
+					}
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Pragma", "no-cache")
+					writeRateLimited(w, retryAfter, "rate limit exceeded; try again shortly")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 

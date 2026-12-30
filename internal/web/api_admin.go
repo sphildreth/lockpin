@@ -5,6 +5,7 @@ package web
 import (
 	"encoding/json"
 	"errors"
+	"fmt"
 	"io"
 	"net/http"
 	"os"
@@ -699,6 +700,29 @@ func (s *Server) handleAdminRotateKey(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, http.StatusOK, map[string]string{"kid": rec.KID, "alg": rec.Alg, "status": rec.Status})
 }
 
+type auditEventDTO struct {
+	ID                 string    `json:"id"`
+	OccurredAt         time.Time `json:"occurred_at"`
+	EventType          string    `json:"event_type"`
+	ActorPrincipalID   string    `json:"actor_principal_id,omitempty"`
+	SubjectPrincipalID string    `json:"subject_principal_id,omitempty"`
+	ApplicationID      string    `json:"application_id,omitempty"`
+	IPAddr             string    `json:"ip_addr"`
+	Outcome            string    `json:"outcome"`
+	ReasonCode         string    `json:"reason_code,omitempty"`
+	MetadataJSON       string    `json:"metadata_json"`
+}
+
+func sanitizeAuditEventDTO(ev storage.AuditEvent) auditEventDTO {
+	clean := events.SanitizeAuditEvent(ev)
+	return auditEventDTO{
+		ID: clean.ID, OccurredAt: clean.OccurredAt, EventType: clean.EventType,
+		ActorPrincipalID: clean.ActorPrincipalID, SubjectPrincipalID: clean.SubjectPrincipalID,
+		ApplicationID: clean.ApplicationID, IPAddr: clean.IPAddr,
+		Outcome: clean.Outcome, ReasonCode: clean.ReasonCode, MetadataJSON: clean.MetadataJSON,
+	}
+}
+
 func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 	q := r.URL.Query()
 	limit, _ := strconv.Atoi(q.Get("limit"))
@@ -726,29 +750,56 @@ func (s *Server) handleAdminListAudit(w http.ResponseWriter, r *http.Request) {
 		writeAPIError(w, http.StatusInternalServerError, "failed to load audit events")
 		return
 	}
-	type dto struct {
-		ID                 string    `json:"id"`
-		OccurredAt         time.Time `json:"occurred_at"`
-		EventType          string    `json:"event_type"`
-		ActorPrincipalID   string    `json:"actor_principal_id,omitempty"`
-		SubjectPrincipalID string    `json:"subject_principal_id,omitempty"`
-		ApplicationID      string    `json:"application_id,omitempty"`
-		IPAddr             string    `json:"ip_addr"`
-		Outcome            string    `json:"outcome"`
-		ReasonCode         string    `json:"reason_code,omitempty"`
-		MetadataJSON       string    `json:"metadata_json"`
-	}
-	out := make([]dto, 0, len(rows))
+	out := make([]auditEventDTO, 0, len(rows))
 	for _, ev := range rows {
-		clean := events.SanitizeAuditEvent(ev)
-		out = append(out, dto{
-			ID: clean.ID, OccurredAt: clean.OccurredAt, EventType: clean.EventType,
-			ActorPrincipalID: clean.ActorPrincipalID, SubjectPrincipalID: clean.SubjectPrincipalID,
-			ApplicationID: clean.ApplicationID, IPAddr: clean.IPAddr,
-			Outcome: clean.Outcome, ReasonCode: clean.ReasonCode, MetadataJSON: clean.MetadataJSON,
-		})
+		out = append(out, sanitizeAuditEventDTO(ev))
 	}
 	writeJSON(w, http.StatusOK, out)
+}
+
+func (s *Server) handleAdminExportAudit(w http.ResponseWriter, r *http.Request) {
+	rows, err := s.store.ExportAuditEvents(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to export audit events")
+		return
+	}
+	out := make([]auditEventDTO, 0, len(rows))
+	for _, ev := range rows {
+		out = append(out, sanitizeAuditEventDTO(ev))
+	}
+	now := time.Now().UTC()
+	filename := "lockpin-audit-" + now.Format("20060102-150405Z") + ".json"
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.Header().Set("Content-Disposition", `attachment; filename="`+filename+`"`)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Pragma", "no-cache")
+	w.WriteHeader(http.StatusOK)
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"exported_at": now,
+		"count":       len(out),
+		"events":      out,
+	})
+}
+
+func (s *Server) handleAdminPurgeAudit(w http.ResponseWriter, r *http.Request) {
+	_, actor, _ := s.currentSession(r)
+	deleted, err := s.store.PurgeAuditEvents(r.Context())
+	if err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to purge audit events")
+		return
+	}
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+	s.logger.Warn("admin purged audit log", "actor", actor.Username, "deleted", deleted, "ip", ip)
+	s.alerts.Notify(r.Context(), events.AlertPayload{
+		Severity:   "warning",
+		EventType:  "admin.audit_purged",
+		Target:     actor.Username,
+		IPAddr:     ip,
+		Detail:     fmt.Sprintf("Audit log purged by %s (%d entries deleted).", actor.Username, deleted),
+		OccurredAt: now,
+	})
+	writeJSON(w, http.StatusOK, map[string]int64{"deleted": deleted})
 }
 
 func (s *Server) handleAdminGetPrincipalDetail(w http.ResponseWriter, r *http.Request) {
@@ -1308,12 +1359,16 @@ func (s *Server) handleAdminOverview(w http.ResponseWriter, r *http.Request) {
 			Detail:   "LockPin is deny-by-default; users cannot sign into OIDC or Forward Auth apps until granted access.",
 		})
 	}
-	if !hasRS256 || !hasEdDSA {
+	if !hasEdDSA || (s.cfg.Security.EnableLegacyRS256 && !hasRS256) {
+		detail := "Expected at least one active EdDSA signing key."
+		if s.cfg.Security.EnableLegacyRS256 {
+			detail = "Expected at least one active EdDSA and one active RS256 signing key."
+		}
 		concerns = append(concerns, concernDTO{
 			Severity: "warning",
 			Code:     "signing_key_issue",
 			Title:    "Missing active OIDC signing key",
-			Detail:   "Expected at least one active RS256 and one active EdDSA signing key.",
+			Detail:   detail,
 		})
 	}
 	if recentErrors24h > 0 || recentDenied24h > 0 {

@@ -129,7 +129,7 @@ lines = [
     "-" * 60,
 ]
 for path, ver, lic in go_mods:
-    lines.append(f"- {path} {ver} ({lic})")
+    lines.append(f"- {path} ({lic})")
 
 lines += [
     "",
@@ -138,7 +138,7 @@ lines += [
 ]
 for name, ver, lic, is_dev in npm_pkgs:
     tag = " [build-time dev]" if is_dev else ""
-    lines.append(f"- {name} {ver} ({lic}){tag}")
+    lines.append(f"- {name} ({lic}){tag}")
 
 lines.append("")
 with open(out_path, "w", encoding="utf-8") as f:

@@ -10,6 +10,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -48,10 +49,10 @@ const (
 	DefaultAccountLockoutBaseDuration  = time.Minute
 	DefaultAccountLockoutMaxDuration   = 15 * time.Minute
 
-	// RFC 9106 second recommendation floors.
-	MinArgon2MemoryKiB   = 19456
-	MinArgon2Iterations  = 2
-	MinArgon2Parallelism = 1
+	// Minimum Argon2id parameters (64 MiB, t=3, p=2).
+	MinArgon2MemoryKiB   = 65536
+	MinArgon2Iterations  = 3
+	MinArgon2Parallelism = 2
 	MinPasswordMinLength = 12
 )
 
@@ -85,6 +86,7 @@ func (d Duration) Std() time.Duration {
 // LoadOptions carries explicit runtime flags that are never accepted from YAML.
 type LoadOptions struct {
 	DevInsecureLocalhost bool
+	EmergencyLiftOnBoot  bool
 }
 
 // DefaultTelegramEvents returns the default allowlist of alertable security events.
@@ -98,6 +100,7 @@ func DefaultTelegramEvents() []string {
 		"credential.changed",
 		"admin.sessions.revoke_all",
 		"signing_key.rotated",
+		"security.lockdown_changed",
 	}
 }
 
@@ -105,6 +108,7 @@ func DefaultTelegramEvents() []string {
 type Config struct {
 	Issuer         string              `yaml:"issuer"`
 	ListenAddr     string              `yaml:"listen_addr"`
+	ControlSocket  string              `yaml:"control_socket"`
 	TrustedProxies []string            `yaml:"trusted_proxies"`
 	Security       SecurityConfig      `yaml:"security"`
 	Storage        StorageConfig       `yaml:"storage"`
@@ -114,6 +118,7 @@ type Config struct {
 
 	// Derived / runtime-only fields (never deserialized from YAML).
 	DevInsecureLocalhost bool           `yaml:"-"`
+	EmergencyLiftOnBoot  bool           `yaml:"-"`
 	TrustedProxyPrefixes []netip.Prefix `yaml:"-"`
 	issuerURL            *url.URL
 }
@@ -146,6 +151,7 @@ type SecurityConfig struct {
 	AdminMFAMaxAge          Duration        `yaml:"admin_mfa_max_age"`
 	AdminSensitiveMFAMaxAge Duration        `yaml:"admin_sensitive_mfa_max_age"`
 	AccountReauthWindow     Duration        `yaml:"account_reauth_window"`
+	EnableLegacyRS256       bool            `yaml:"enable_legacy_rs256"`
 	PersonasEnabled         bool            `yaml:"personas_enabled"`
 	PasswordMinLength       int             `yaml:"password_min_length"`
 	Argon2MemoryKiB         uint32          `yaml:"argon2_memory_kib"`
@@ -212,7 +218,8 @@ type StorageConfig struct {
 
 // DecentDBConfig configures the embedded DecentDB storage provider.
 type DecentDBConfig struct {
-	Path string `yaml:"path"`
+	Path    string `yaml:"path"`
+	Encrypt bool   `yaml:"encrypt"`
 }
 
 // PostgresConfig configures the PostgreSQL storage provider.
@@ -244,6 +251,7 @@ type SMTPConfig struct {
 func Load(path string, opts LoadOptions) (*Config, error) {
 	cfg := &Config{
 		DevInsecureLocalhost: opts.DevInsecureLocalhost,
+		EmergencyLiftOnBoot:  opts.EmergencyLiftOnBoot,
 	}
 
 	if path != "" {
@@ -273,6 +281,18 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_LISTEN_ADDR"); ok {
 		cfg.ListenAddr = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_CONTROL_SOCKET"); ok {
+		cfg.ControlSocket = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_EMERGENCY_LIFT_ON_BOOT"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_EMERGENCY_LIFT_ON_BOOT: %w", err)
+		}
+		if b {
+			cfg.EmergencyLiftOnBoot = true
+		}
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_TRUSTED_PROXIES"); ok {
 		trimmed := strings.TrimSpace(v)
@@ -309,6 +329,12 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid LOCKPIN_SESSION_MAX_LIFETIME: %w", err)
 		}
 		cfg.Security.SessionMaxLifetime = Duration(d)
+	} else if v, ok := os.LookupEnv("SESSION_TTL"); ok && strings.TrimSpace(v) != "" {
+		d, err := time.ParseDuration(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid SESSION_TTL: %w", err)
+		}
+		cfg.Security.SessionMaxLifetime = Duration(d)
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_ADMIN_REQUIRE_MFA"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
@@ -337,6 +363,19 @@ func applyEnvOverrides(cfg *Config) error {
 			return fmt.Errorf("invalid LOCKPIN_ACCOUNT_REAUTH_WINDOW: %w", err)
 		}
 		cfg.Security.AccountReauthWindow = Duration(d)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_ENABLE_LEGACY_RS256"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_ENABLE_LEGACY_RS256: %w", err)
+		}
+		cfg.Security.EnableLegacyRS256 = b
+	} else if v, ok := os.LookupEnv("ENABLE_LEGACY_RS256"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid ENABLE_LEGACY_RS256: %w", err)
+		}
+		cfg.Security.EnableLegacyRS256 = b
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_PERSONAS_ENABLED"); ok && strings.TrimSpace(v) != "" {
 		b, err := strconv.ParseBool(strings.TrimSpace(v))
@@ -413,6 +452,13 @@ func applyEnvOverrides(cfg *Config) error {
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_DECENTDB_PATH"); ok {
 		cfg.Storage.DecentDB.Path = strings.TrimSpace(v)
+	}
+	if v, ok := os.LookupEnv("LOCKPIN_DECENTDB_ENCRYPT"); ok && strings.TrimSpace(v) != "" {
+		b, err := strconv.ParseBool(strings.TrimSpace(v))
+		if err != nil {
+			return fmt.Errorf("invalid LOCKPIN_DECENTDB_ENCRYPT: %w", err)
+		}
+		cfg.Storage.DecentDB.Encrypt = b
 	}
 	if v, ok := os.LookupEnv("LOCKPIN_POSTGRES_DSN_FILE"); ok {
 		cfg.Storage.Postgres.DSNFile = strings.TrimSpace(v)
@@ -788,6 +834,18 @@ func isLoopbackHostname(host string) bool {
 	return err == nil && addr.IsLoopback()
 }
 
+// EffectiveControlSocket returns the Unix domain socket path for out-of-band
+// local CLI control of Emergency Lockdown.
+func (c *Config) EffectiveControlSocket() string {
+	if strings.TrimSpace(c.ControlSocket) != "" {
+		return strings.TrimSpace(c.ControlSocket)
+	}
+	if c.Storage.Provider == ProviderDecentDB && strings.TrimSpace(c.Storage.DecentDB.Path) != "" {
+		return filepath.Join(filepath.Dir(c.Storage.DecentDB.Path), "lockpin.ctl.sock")
+	}
+	return ""
+}
+
 // IsTrustedProxy reports whether addr falls within any configured trusted_proxies CIDR.
 func (c *Config) IsTrustedProxy(addr netip.Addr) bool {
 	if !addr.IsValid() {
@@ -800,6 +858,20 @@ func (c *Config) IsTrustedProxy(addr netip.Addr) bool {
 		}
 	}
 	return false
+}
+
+// HasExplicitProxyAllowlist reports whether at least one non-wildcard CIDR
+// is configured in TrustedProxyPrefixes (no 0.0.0.0/0 or ::/0).
+func (c *Config) HasExplicitProxyAllowlist() bool {
+	if len(c.TrustedProxyPrefixes) == 0 {
+		return false
+	}
+	for _, p := range c.TrustedProxyPrefixes {
+		if p.Bits() == 0 {
+			return false
+		}
+	}
+	return true
 }
 
 // IssuerOrigin returns scheme://host for origin checks (WebAuthn, CSRF).
