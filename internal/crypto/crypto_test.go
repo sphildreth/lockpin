@@ -5,6 +5,7 @@ package crypto
 import (
 	"bytes"
 	"crypto/rand"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -216,7 +217,7 @@ func TestGenerateSigningKeysAndEnvelopeRoundtrip(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	for _, alg := range []SigningAlgorithm{AlgRS256, AlgEdDSA} {
+	for _, alg := range []SigningAlgorithm{AlgRS256, AlgEdDSA, AlgES256} {
 		kp, err := GenerateSigningKey(alg)
 		if err != nil {
 			t.Fatalf("GenerateSigningKey(%s): %v", alg, err)
@@ -233,6 +234,18 @@ func TestGenerateSigningKeysAndEnvelopeRoundtrip(t *testing.T) {
 		}
 		if _, hasPriv := jwk["d"]; hasPriv {
 			t.Fatalf("public JWK must not contain private exponent 'd'")
+		}
+		if alg == AlgES256 {
+			if jwk["kty"] != "EC" || jwk["crv"] != "P-256" {
+				t.Fatalf("unexpected ES256 JWK curve/type: %v", jwk)
+			}
+			for _, coord := range []string{"x", "y"} {
+				s, _ := jwk[coord].(string)
+				b, err := base64.RawURLEncoding.DecodeString(s)
+				if err != nil || len(b) != 32 {
+					t.Fatalf("ES256 coordinate %q must decode to 32 bytes, got %d err=%v", coord, len(b), err)
+				}
+			}
 		}
 
 		ct, err := env.EncryptJWK(kp.KID, string(kp.Alg), kp.PrivateKeyPEM)

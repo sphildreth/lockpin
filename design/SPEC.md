@@ -207,7 +207,7 @@ Timestamps are stored in UTC with millisecond or microsecond precision preserved
    * `post_logout_redirect_uris` (`TEXT` JSON array)
    * `grant_types` (`TEXT` JSON array — `authorization_code`, `refresh_token`, `client_credentials`)
    * `require_pkce` (`BOOL` — default `true`)
-   * `signing_alg` (`TEXT` — `'RS256'` or `'EdDSA'`, default `'RS256'` for widest homelab compatibility)
+   * `signing_alg` (`TEXT` — `'EdDSA'`, `'ES256'`, or `'RS256'`, default `'EdDSA'`; `'RS256'` retained for legacy homelab compatibility)
    * `access_token_ttl_seconds` (`INT` — default `900`), `refresh_token_ttl_seconds` (`INT` — default `2592000`)
    * `claims_mapping` (`TEXT` JSON — maps LockPin groups to application `roles`, `groups`, or Entra `oid`/`tid`/`scp` claims)
 10. **`application_grants`** *(Deny-by-default group/principal bindings)*
@@ -227,10 +227,11 @@ Timestamps are stored in UTC with millisecond or microsecond precision preserved
     * `authenticated_principal_id` (UUID NULL), `completed_amr` (`TEXT` JSON)
     * `expires_at` (TIMESTAMP — max 10 minutes), `consumed_at` (TIMESTAMP NULL)
 13. **`oidc_auth_codes` & `oidc_grants`**
-    * `oidc_auth_codes`: `code_sha256` (`BYTEA` PK), `application_id` (FK), `subject_principal_id` (FK), `actor_principal_id` (FK), `auth_source` (`TEXT`), `redirect_uri` (`TEXT`), `scopes` (`TEXT`), `nonce` (`TEXT`), `amr` (`TEXT`), `auth_time` (TIMESTAMP), `code_challenge` (`TEXT`), `code_challenge_method` (`TEXT`), `expires_at` (TIMESTAMP — 60s), `consumed_at` (TIMESTAMP NULL).
-    * `oidc_grants` *(Refresh token families)*: `id` (UUIDv7 PK), `family_id` (UUIDv7), `current_token_sha256` (`BYTEA UNIQUE`), `previous_token_sha256` (`BYTEA NULL` — detects replay/theft), `application_id` (FK), `subject_principal_id` (FK), `actor_principal_id` (FK), `auth_source` (`TEXT`), `scopes` (`TEXT`), `amr` (`TEXT`), `auth_time` (TIMESTAMP), `expires_at`, `revoked_at`.
+    * `oidc_auth_codes`: `code_sha256` (`BYTEA` PK), `application_id` (FK), `subject_principal_id` (FK), `actor_principal_id` (FK), `auth_source` (`TEXT`), `redirect_uri` (`TEXT`), `scopes` (`TEXT`), `nonce` (`TEXT`), `amr` (`TEXT`), `auth_time` (TIMESTAMP), `code_challenge` (`TEXT`), `code_challenge_method` (`TEXT`), `expires_at` (TIMESTAMP — 60s), `consumed_at` (TIMESTAMP NULL), `granted_family_id` (`TEXT NULL` — revokes issued grant family on code replay).
+    * `oidc_grants` *(Refresh token families)*: `id` (UUIDv7 PK), `family_id` (UUIDv7), `current_token_sha256` (`BYTEA UNIQUE`), `previous_token_sha256` (`BYTEA NULL` — legacy replay detection fallback), `application_id` (FK), `subject_principal_id` (FK), `actor_principal_id` (FK), `auth_source` (`TEXT`), `scopes` (`TEXT`), `amr` (`TEXT`), `auth_time` (TIMESTAMP), `expires_at`, `revoked_at`.
+    * `oidc_refresh_token_history`: `token_sha256` (PK), `family_id`, `application_id`, `subject_principal_id`, `actor_principal_id`, `rotated_at` — retains rotated refresh token hashes for multi-generation replay detection and family revocation.
 14. **`signing_keys`**
-    * `kid` (`TEXT` PK), `alg` (`'RS256'` | `'EdDSA'`), `status` (`'active'` | `'verify_only'` | `'retired'`), `public_jwk_json` (`TEXT`), `private_key_ciphertext` (`BYTEA` — AES-256-GCM encrypted with `kid`+`alg` as AAD), `created_at`, `rotated_at`, `expires_at`.
+    * `kid` (`TEXT` PK), `alg` (`'RS256'` | `'EdDSA'` | `'ES256'`), `status` (`'active'` | `'verify_only'` | `'retired'`), `public_jwk_json` (`TEXT`), `private_key_ciphertext` (`BYTEA` — AES-256-GCM encrypted with `kid`+`alg` as AAD), `created_at`, `rotated_at`, `expires_at`.
 15. **`invitations`**
     * `id` (UUIDv7 PK), `token_sha256` (`BYTEA UNIQUE`), `principal_id` (FK NULL), `preset_groups_json` (`TEXT`), `created_by` (FK NULL), `expires_at`, `consumed_at`.
 16. **`audit_events` & `outbox_messages`** *(Written inside the mutating domain transaction)*
@@ -299,10 +300,10 @@ type CodeRedeemer interface {
    * Encrypt private JWKs, TOTP secrets, and outbox email payloads with **AES-256-GCM** using a fresh 96-bit cryptographic random nonce prepended to the ciphertext (`version_byte || nonce_12b || ciphertext || tag_16b`) and bind the record's primary key (`kid`, `principal_id`, or `outbox_messages.id`) as Additional Authenticated Data (AAD) so ciphertexts cannot be swapped across rows. Delivered outbox rows have `payload_json` scrubbed to `'{}'` immediately.
    * Master-key file permissions (`0600` or `0400`) are enforced at startup across `serve`, `bootstrap`, `verify-backup`, and `doctor` (fail-closed).
 2. **Password & Client Secret Hashing:**
-   * **Argon2id** (`golang.org/x/crypto/argon2`) encoded in standard PHC string format (`$argon2id$v=19$m=65536,t=3,p=2$...` — 64 MiB memory, 3 iterations, 2 parallelism lanes, 16-byte salt, 32-byte tag), tunable via config for memory-constrained VMs (floor: RFC 9106 second recommendation `m=19456, t=2, p=1`).
+   * **Argon2id** (`golang.org/x/crypto/argon2`) encoded in standard PHC string format (`$argon2id$v=19$m=65536,t=3,p=2$...` — 64 MiB memory, 3 iterations, 2 parallelism lanes, 16-byte salt, 32-byte tag), tunable upwards via config (hard floor: `m=65536, t=3, p=2`).
 3. **Signing Key Rotation:**
-   * LockPin maintains at least one `active` `RS256` key and one `active` `EdDSA` (`Ed25519`) key.
-   * Admin key rotation promotes a newly generated key to `active` and moves the prior key to `verify_only` (still published in `/oidc/jwks` until `expires_at` exceeds max token lifetime) before retiring it.
+   * LockPin maintains active `RS256` and `EdDSA` (`Ed25519`) keys and supports `ES256` (`ECDSA P-256`, generated on `lockpin bootstrap` and rotatable via Admin UI/API).
+   * Admin key rotation promotes a newly generated key to `active` and moves the prior key to `verify_only` (still published in `/.well-known/jwks.json` and `/oidc/jwks` until `expires_at` exceeds max token lifetime) before retiring it.
 
 ---
 
@@ -365,7 +366,7 @@ Presets pre-populate claims mapping, token algorithms, PKCE rules, and copy-past
 1. **`proxmox` (Proxmox VE 8/9 & Proxmox Backup Server):** `RS256`, confidential client, `PKCE` optional (Proxmox Perl OIDC client compatibility), maps `preferred_username` and `groups`. Displays exact `Issuer URL`, `Username Claim = preferred_username`, and `Autocreate Users` setup table.
 2. **`vaultwarden`:** `RS256`, confidential client, `S256` PKCE, `email` + `profile` scopes, warns operator in UI to retain `SSO_ONLY=false` for break-glass vault decryption.
 3. **`jellyfin` (`jellyfin-plugin-sso`):** `RS256`, confidential client, `groups` claim for admin/user role mapping, recommends pairing with Quick Connect for TV devices.
-4. **`pgadmin` / `grafana`:** `RS256` or `EdDSA`, confidential client, `S256` PKCE, maps `groups` / `roles` to Admin/Editor/Viewer roles.
+4. **`pgadmin` / `grafana`:** `EdDSA` (`grafana`) or `RS256` (`pgadmin`), confidential client, `S256` PKCE, maps `groups` / `roles` to Admin/Editor/Viewer roles.
 5. **`entra_compat` (ASP.NET Core / `Microsoft.Identity.Web` Compatibility):** Emits `oid` (mapped from `sub`), `tid` (deterministic installation UUID), `preferred_username` (UPN format), `roles` (application-scoped role strings from `application_grants.app_roles`), and `scp` so enterprise apps can switch between LockPin in Dev/UAT and Microsoft Entra ID in Production via configuration alone.
 
 ---

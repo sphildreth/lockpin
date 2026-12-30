@@ -259,7 +259,7 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	}
 	defer store.Close()
 
-	// Generate initial RS256 and EdDSA signing keys encrypted with row-bound AAD.
+	// Generate initial EdDSA, ES256, and RS256 signing keys encrypted with row-bound AAD.
 	rsaKP, err := crypto.GenerateSigningKey(crypto.AlgRS256)
 	if err != nil {
 		return err
@@ -268,11 +268,19 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	if err != nil {
 		return err
 	}
+	esKP, err := crypto.GenerateSigningKey(crypto.AlgES256)
+	if err != nil {
+		return err
+	}
 	rsaCT, err := env.EncryptJWK(rsaKP.KID, string(rsaKP.Alg), rsaKP.PrivateKeyPEM)
 	if err != nil {
 		return err
 	}
 	edCT, err := env.EncryptJWK(edKP.KID, string(edKP.Alg), edKP.PrivateKeyPEM)
+	if err != nil {
+		return err
+	}
+	esCT, err := env.EncryptJWK(esKP.KID, string(esKP.Alg), esKP.PrivateKeyPEM)
 	if err != nil {
 		return err
 	}
@@ -291,6 +299,10 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 			KID: edKP.KID, Alg: string(edKP.Alg), Status: storage.KeyStatusActive,
 			PublicJWKJSON: edKP.PublicJWKJSON, PrivateKeyCiphertext: edCT, CreatedAt: now,
 		},
+		{
+			KID: esKP.KID, Alg: string(esKP.Alg), Status: storage.KeyStatusActive,
+			PublicJWKJSON: esKP.PublicJWKJSON, PrivateKeyCiphertext: esCT, CreatedAt: now,
+		},
 	}
 	invite := storage.Invitation{
 		ID:           crypto.NewUUIDv7(),
@@ -306,6 +318,7 @@ func cmdBootstrap(args []string, stdout, stderr io.Writer) error {
 	fmt.Fprintf(stdout, "LockPin bootstrapped successfully.\n")
 	fmt.Fprintf(stdout, "RS256 KID: %s\n", rsaKP.KID)
 	fmt.Fprintf(stdout, "EdDSA KID: %s\n", edKP.KID)
+	fmt.Fprintf(stdout, "ES256 KID: %s\n", esKP.KID)
 	fmt.Fprintf(stdout, "Admin enrollment URL (single-use, expires in 15m):\n%s\n", enrollURL)
 	return nil
 }

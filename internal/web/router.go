@@ -118,6 +118,7 @@ func (s *Server) Handler() http.Handler {
 	rlCfg := s.cfg.Security.RateLimit.WithDefaults()
 	generalRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 	credRL := newRateLimiter(rlCfg.CredentialRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
+	tokenClientRL := newRateLimiter(rlCfg.GeneralRequestsPerWindow, rlCfg.Window.Std(), rlCfg.MaxTrackedKeys)
 
 	// Health & readiness probes
 	r.Get("/healthz", func(w http.ResponseWriter, _ *http.Request) {
@@ -141,11 +142,12 @@ func (s *Server) Handler() http.Handler {
 	// OIDC Discovery & protocol endpoints (native 404 JSON on unknown /oidc/*)
 	if s.oidc != nil {
 		r.Get("/.well-known/openid-configuration", s.oidc.HandleDiscovery)
+		r.Get("/.well-known/jwks.json", s.oidc.HandleJWKS)
 		r.Route("/oidc", func(or chi.Router) {
 			or.Get("/jwks", s.oidc.HandleJWKS)
 			or.Get("/authorize", s.oidc.HandleAuthorize)
 			or.Get("/authorize/resume", s.oidc.HandleAuthorizeResume)
-			or.With(generalRL.middleware(s, "oidc_token")).Post("/token", s.oidc.HandleToken)
+			or.With(generalRL.middleware(s, "oidc_token"), s.oidcTokenClientRateLimit(tokenClientRL)).Post("/token", s.oidc.HandleToken)
 			or.Get("/userinfo", s.oidc.HandleUserInfo)
 			or.Post("/userinfo", s.oidc.HandleUserInfo)
 			or.Get("/end_session", s.oidc.HandleEndSession)
@@ -179,7 +181,7 @@ func (s *Server) Handler() http.Handler {
 			ar.With(credRL.middleware(s, "auth_totp")).Post("/totp", s.handleAuthTOTP)
 			ar.With(credRL.middleware(s, "auth_recovery")).Post("/recovery", s.handleAuthRecovery)
 			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/begin", s.handleAuthWebAuthnBegin)
-			ar.With(generalRL.middleware(s, "auth_webauthn")).Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
+			ar.With(credRL.middleware(s, "auth_webauthn")).Post("/webauthn/finish", s.handleAuthWebAuthnFinish)
 			ar.With(credRL.middleware(s, "auth_enroll")).Post("/enroll", s.handleAuthEnroll)
 		})
 
@@ -339,6 +341,54 @@ func contentTypeFor(name string) string {
 		return "application/json"
 	default:
 		return "application/octet-stream"
+	}
+}
+
+func (s *Server) oidcTokenClientRateLimit(rl *simpleRateLimiter) func(http.Handler) http.Handler {
+	return func(next http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			clientID := ""
+			if u, _, ok := r.BasicAuth(); ok {
+				clientID = strings.TrimSpace(u)
+			} else {
+				r.Body = http.MaxBytesReader(w, r.Body, 64<<10)
+				if err := r.ParseForm(); err == nil {
+					clientID = strings.TrimSpace(r.Form.Get("client_id"))
+				}
+			}
+			if clientID != "" {
+				now := time.Now().UTC()
+				key := "client:" + clientID
+				allowed, retryAfter, firstBlock := rl.allow(key, now)
+				if !allowed {
+					if firstBlock {
+						_ = s.store.WriteAuditEvent(r.Context(), storage.AuditEvent{
+							ID:           crypto.NewUUIDv7(),
+							OccurredAt:   now,
+							EventType:    "auth.rate_limited",
+							IPAddr:       ClientIP(r, s.cfg),
+							Outcome:      storage.AuditOutcomeDenied,
+							ReasonCode:   "client_rate_limit",
+							MetadataJSON: mustMarshal(map[string]string{"bucket": "oidc_token_client", "client_id": clientID}),
+						})
+						s.alerts.Notify(r.Context(), events.AlertPayload{
+							Severity:   "warning",
+							EventType:  "auth.rate_limited",
+							ReasonCode: "client_rate_limit",
+							Target:     clientID,
+							IPAddr:     ClientIP(r, s.cfg),
+							Detail:     "Per-client rate limit exceeded on /oidc/token",
+							OccurredAt: now,
+						})
+					}
+					w.Header().Set("Cache-Control", "no-store")
+					w.Header().Set("Pragma", "no-cache")
+					writeRateLimited(w, retryAfter, "rate limit exceeded; try again shortly")
+					return
+				}
+			}
+			next.ServeHTTP(w, r)
+		})
 	}
 }
 

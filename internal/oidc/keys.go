@@ -132,11 +132,11 @@ func (m *KeyManager) VerifyStartup(ctx context.Context) error {
 	return nil
 }
 
-// SignJWT signs claims as a compact JWS using the active key for alg (RS256 or EdDSA).
+// SignJWT signs claims as a compact JWS using the active key for alg (EdDSA, ES256, or RS256).
 // Refuses to silently fall back to a different algorithm when alg has no active key.
 func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) {
 	if alg == "" {
-		alg = string(lockcrypto.AlgRS256)
+		alg = string(lockcrypto.AlgEdDSA)
 	}
 	m.mu.RLock()
 	lk := m.active[alg]
@@ -158,6 +158,8 @@ func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) 
 		sigAlg = jose.RS256
 	case string(lockcrypto.AlgEdDSA):
 		sigAlg = jose.EdDSA
+	case string(lockcrypto.AlgES256):
+		sigAlg = jose.ES256
 	default:
 		return "", fmt.Errorf("unsupported signing alg %q", lk.alg)
 	}
@@ -171,9 +173,9 @@ func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) 
 }
 
 // VerifyJWT parses and verifies a compact JWT against active and verify_only keys,
-// checking signature, issuer, and expiration.
+// checking algorithm whitelist, key algorithm binding, signature, issuer, and expiration.
 func (m *KeyManager) VerifyJWT(tokenStr string) (map[string]any, error) {
-	parsed, err := jwt.ParseSigned(tokenStr, []jose.SignatureAlgorithm{jose.RS256, jose.EdDSA})
+	parsed, err := jwt.ParseSigned(tokenStr, []jose.SignatureAlgorithm{jose.RS256, jose.EdDSA, jose.ES256})
 	if err != nil {
 		return nil, fmt.Errorf("parse jwt: %w", err)
 	}
@@ -194,6 +196,9 @@ func (m *KeyManager) VerifyJWT(tokenStr string) (map[string]any, error) {
 	}
 	if lk == nil {
 		return nil, fmt.Errorf("unknown signing key kid %q", kid)
+	}
+	if parsed.Headers[0].Algorithm != lk.alg {
+		return nil, fmt.Errorf("jwt algorithm %q does not match key algorithm %q", parsed.Headers[0].Algorithm, lk.alg)
 	}
 
 	var stdClaims jwt.Claims

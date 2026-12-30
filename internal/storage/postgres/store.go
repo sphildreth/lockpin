@@ -26,12 +26,16 @@ var migration001SQL string
 //go:embed migrations/002_hardening.sql
 var migration002SQL string
 
+//go:embed migrations/003_security_invariants.sql
+var migration003SQL string
+
 var migrations = []struct {
 	version int
 	sql     string
 }{
 	{version: 1, sql: migration001SQL},
 	{version: 2, sql: migration002SQL},
+	{version: 3, sql: migration003SQL},
 }
 
 // Store implements storage.Provider backed by PostgreSQL.
@@ -1016,6 +1020,9 @@ func (s *Store) DeleteApplication(ctx context.Context, id, actorID, clientIP str
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.ExecContext(ctx, `DELETE FROM oidc_refresh_token_history WHERE application_id=$1`, id); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM applications WHERE id=$1`, id)
 	if err != nil {
 		return err
@@ -1323,8 +1330,9 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	var c storage.OIDCAuthCode
 	var clientID, scopesJSON, amrJSON, principalStatus string
 	var consumed sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT ac.application_id, oc.client_id, ac.subject_principal_id, ac.actor_principal_id, ac.auth_source, ac.redirect_uri, ac.scopes, ac.nonce, ac.amr, ac.auth_time, ac.code_challenge, ac.code_challenge_method, ac.expires_at, ac.consumed_at, p.status FROM oidc_auth_codes ac JOIN oidc_clients oc ON oc.application_id=ac.application_id JOIN principals p ON p.id=ac.subject_principal_id WHERE ac.code_sha256=$1 FOR UPDATE OF ac`, params.CodeSHA256).Scan(
-		&c.ApplicationID, &clientID, &c.SubjectPrincipalID, &c.ActorPrincipalID, &c.AuthSource, &c.RedirectURI, &scopesJSON, &c.Nonce, &amrJSON, &c.AuthTime, &c.CodeChallenge, &c.CodeChallengeMethod, &c.ExpiresAt, &consumed, &principalStatus)
+	var grantedFamily sql.NullString
+	err = tx.QueryRowContext(ctx, `SELECT ac.application_id, oc.client_id, ac.subject_principal_id, ac.actor_principal_id, ac.auth_source, ac.redirect_uri, ac.scopes, ac.nonce, ac.amr, ac.auth_time, ac.code_challenge, ac.code_challenge_method, ac.expires_at, ac.consumed_at, ac.granted_family_id, p.status FROM oidc_auth_codes ac JOIN oidc_clients oc ON oc.application_id=ac.application_id JOIN principals p ON p.id=ac.subject_principal_id WHERE ac.code_sha256=$1 FOR UPDATE OF ac`, params.CodeSHA256).Scan(
+		&c.ApplicationID, &clientID, &c.SubjectPrincipalID, &c.ActorPrincipalID, &c.AuthSource, &c.RedirectURI, &scopesJSON, &c.Nonce, &amrJSON, &c.AuthTime, &c.CodeChallenge, &c.CodeChallengeMethod, &c.ExpiresAt, &consumed, &grantedFamily, &principalStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.RedeemedGrant{}, storage.ErrNotFound
 	}
@@ -1332,6 +1340,23 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 		return storage.RedeemedGrant{}, err
 	}
 	if consumed.Valid {
+		if grantedFamily.Valid && grantedFamily.String != "" {
+			if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1 WHERE family_id=$2 AND revoked_at IS NULL`, now, grantedFamily.String); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+		}
+		if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_replay_detected",
+			ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+			ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "code_replay",
+			MetadataJSON: mustJSON(map[string]string{"family_id": grantedFamily.String}, "{}"),
+		}); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
 		return storage.RedeemedGrant{}, storage.ErrCodeAlreadyUsed
 	}
 	if !c.ExpiresAt.After(now) {
@@ -1350,6 +1375,20 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	}
 	if n, _ := res.RowsAffected(); n != 1 {
 		return storage.RedeemedGrant{}, storage.ErrCodeAlreadyUsed
+	}
+	if !params.RequirePKCE && c.CodeChallenge == "" && params.CodeVerifier != "" {
+		if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_redeemed",
+			ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+			ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+			Outcome: storage.AuditOutcomeDenied, ReasonCode: "pkce_unexpected_verifier", MetadataJSON: "{}",
+		}); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		if err := tx.Commit(); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		return storage.RedeemedGrant{}, storage.ErrPKCEFailed
 	}
 	if params.RequirePKCE || c.CodeChallenge != "" {
 		if !storage.VerifyPKCES256(c.CodeChallenge, params.CodeVerifier) {
@@ -1383,6 +1422,9 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_grants (id, family_id, current_token_sha256, previous_token_sha256, application_id, subject_principal_id, actor_principal_id, auth_source, scopes, amr, auth_time, expires_at, revoked_at) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,$10,$11,NULL)`,
 			grantID, familyID, params.InitialRefreshHash, c.ApplicationID, c.SubjectPrincipalID, c.ActorPrincipalID, c.AuthSource, mustJSON(scopes, "[]"), mustJSON(amr, "[]"), c.AuthTime.UTC().Truncate(time.Microsecond), params.RefreshExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
+			return storage.RedeemedGrant{}, err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE oidc_auth_codes SET granted_family_id=$1 WHERE code_sha256=$2`, familyID, params.CodeSHA256); err != nil {
 			return storage.RedeemedGrant{}, err
 		}
 	}
@@ -1422,10 +1464,15 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	// First check if presented token matches a previously rotated token (replay/theft detection).
-	var replayID, replayFamily, replayApp, replaySub, replayActor string
-	err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
-		&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
+	// First check if presented token matches any previously rotated token (replay/theft detection).
+	var replayFamily, replayApp, replaySub, replayActor string
+	err = tx.QueryRowContext(ctx, `SELECT family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_refresh_token_history WHERE token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+		&replayFamily, &replayApp, &replaySub, &replayActor)
+	if errors.Is(err, sql.ErrNoRows) {
+		var replayID string
+		err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+			&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
+	}
 	if err == nil {
 		if params.ExpectedApplicationID != "" && replayApp != params.ExpectedApplicationID {
 			return storage.RotatedRefreshToken{}, storage.ErrClientMismatch
@@ -1474,6 +1521,10 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	newExp := params.NewExpiresAt.UTC().Truncate(time.Microsecond)
 	if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET previous_token_sha256=current_token_sha256, current_token_sha256=$1, expires_at=$2 WHERE id=$3`,
 		params.NewTokenSHA256, newExp, g.ID); err != nil {
+		return storage.RotatedRefreshToken{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_refresh_token_history (token_sha256, family_id, application_id, subject_principal_id, actor_principal_id, rotated_at) VALUES ($1,$2,$3,$4,$5,$6) ON CONFLICT (token_sha256) DO NOTHING`,
+		params.PresentedTokenSHA256, g.FamilyID, g.ApplicationID, g.SubjectPrincipalID, g.ActorPrincipalID, now); err != nil {
 		return storage.RotatedRefreshToken{}, err
 	}
 	if err := insertAuditTx(ctx, tx, storage.AuditEvent{

@@ -810,6 +810,150 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 			t.Fatalf("expected burned code to return ErrCodeAlreadyUsed, got %v", err)
 		}
 	})
+
+	t.Run("AuthCodeReplayRevokesGrantFamily", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "replayuser", now)
+		app, client := mustCreateOIDCApp(t, s, "replayapp", "replay-client", now)
+
+		verifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		sum := sha256.Sum256([]byte(verifier))
+		challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, refHash, _ := crypto.GenerateToken(32)
+		grantID := crypto.NewUUIDv7()
+		familyID := crypto.NewUUIDv7()
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid", "offline_access"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				CodeChallenge: challenge, CodeChallengeMethod: "S256",
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: verifier, Now: now,
+			InitialRefreshHash: refHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: grantID, FamilyID: familyID,
+		}); err != nil {
+			t.Fatalf("initial redeem failed: %v", err)
+		}
+		// Replay the already-consumed auth code -> must revoke the issued grant family.
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: verifier, Now: now,
+			ClientIP: "127.0.0.1",
+		}); !errors.Is(err, storage.ErrCodeAlreadyUsed) {
+			t.Fatalf("expected ErrCodeAlreadyUsed on replay, got %v", err)
+		}
+		g, err := s.GetGrantByID(ctx, grantID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if g.RevokedAt == nil {
+			t.Fatal("expected grant issued from replayed auth code to be revoked")
+		}
+	})
+
+	t.Run("UnsolicitedCodeVerifierRejected", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "unsolpkce", now)
+		app, client := mustCreateOIDCApp(t, s, "unsolapp", "unsol-client", now)
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		_, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: false, CodeVerifier: "unexpected-verifier-that-is-at-least-43-characters",
+			Now: now, ClientIP: "127.0.0.1",
+		})
+		if !errors.Is(err, storage.ErrPKCEFailed) {
+			t.Fatalf("expected ErrPKCEFailed for unsolicited code_verifier, got %v", err)
+		}
+	})
+
+	t.Run("MultiHopRefreshReplayRevokesFamily", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "multihop", now)
+		app, client := mustCreateOIDCApp(t, s, "multihopapp", "multihop-client", now)
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, t1Hash, _ := crypto.GenerateToken(32)
+		_, t2Hash, _ := crypto.GenerateToken(32)
+		_, t3Hash, _ := crypto.GenerateToken(32)
+		_, t4Hash, _ := crypto.GenerateToken(32)
+		grantID := crypto.NewUUIDv7()
+		familyID := crypto.NewUUIDv7()
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid", "offline_access"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: false, Now: now, InitialRefreshHash: t1Hash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: grantID, FamilyID: familyID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// T1 -> T2 -> T3
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t1Hash, NewTokenSHA256: t2Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t2Hash, NewTokenSHA256: t3Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		// Replay T1 (two hops old) -> must detect reuse and revoke entire family including T3.
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t1Hash, NewTokenSHA256: t4Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); !errors.Is(err, storage.ErrRefreshReuseDetected) {
+			t.Fatalf("expected ErrRefreshReuseDetected on multi-hop replay of T1, got %v", err)
+		}
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256: t3Hash, NewTokenSHA256: t4Hash, NewExpiresAt: now.Add(time.Hour),
+			Now: now, ClientIP: "127.0.0.1", ExpectedApplicationID: app.ID,
+		}); !errors.Is(err, storage.ErrRefreshRevoked) {
+			t.Fatalf("expected ErrRefreshRevoked for T3 after T1 replay, got %v", err)
+		}
+	})
 }
 
 func testSigningKeys(t *testing.T) []storage.SigningKey {

@@ -4,7 +4,9 @@ package crypto
 
 import (
 	"crypto"
+	"crypto/ecdsa"
 	"crypto/ed25519"
+	"crypto/elliptic"
 	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
@@ -24,6 +26,7 @@ type SigningAlgorithm string
 const (
 	AlgRS256 SigningAlgorithm = "RS256"
 	AlgEdDSA SigningAlgorithm = "EdDSA"
+	AlgES256 SigningAlgorithm = "ES256"
 
 	RSAModulusBits = 2048
 )
@@ -37,7 +40,7 @@ type GeneratedKeyPair struct {
 	Signer        crypto.Signer
 }
 
-// GenerateSigningKey generates a new RSA (RS256) or Ed25519 (EdDSA) signing key pair.
+// GenerateSigningKey generates a new RSA (RS256), Ed25519 (EdDSA), or ECDSA P-256 (ES256) signing key pair.
 func GenerateSigningKey(alg SigningAlgorithm) (*GeneratedKeyPair, error) {
 	switch alg {
 	case AlgRS256:
@@ -108,6 +111,45 @@ func GenerateSigningKey(alg SigningAlgorithm) (*GeneratedKeyPair, error) {
 			Signer:        priv,
 		}, nil
 
+	case AlgES256:
+		priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+		if err != nil {
+			return nil, fmt.Errorf("generate es256 key: %w", err)
+		}
+		der, err := x509.MarshalPKCS8PrivateKey(priv)
+		if err != nil {
+			return nil, fmt.Errorf("marshal es256 private key: %w", err)
+		}
+		pubDER, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
+		if err != nil {
+			return nil, fmt.Errorf("marshal es256 public key: %w", err)
+		}
+		kid := computeKID("es", pubDER)
+		xBuf := make([]byte, 32)
+		yBuf := make([]byte, 32)
+		priv.PublicKey.X.FillBytes(xBuf)
+		priv.PublicKey.Y.FillBytes(yBuf)
+		jwkMap := map[string]string{
+			"kty": "EC",
+			"crv": "P-256",
+			"use": "sig",
+			"alg": string(AlgES256),
+			"kid": kid,
+			"x":   base64.RawURLEncoding.EncodeToString(xBuf),
+			"y":   base64.RawURLEncoding.EncodeToString(yBuf),
+		}
+		jwkBytes, err := json.Marshal(jwkMap)
+		if err != nil {
+			return nil, fmt.Errorf("marshal es256 jwk: %w", err)
+		}
+		return &GeneratedKeyPair{
+			KID:           kid,
+			Alg:           AlgES256,
+			PublicJWKJSON: string(jwkBytes),
+			PrivateKeyPEM: pem.EncodeToMemory(&pem.Block{Type: "PRIVATE KEY", Bytes: der}),
+			Signer:        priv,
+		}, nil
+
 	default:
 		return nil, fmt.Errorf("unsupported signing algorithm %q", alg)
 	}
@@ -118,7 +160,7 @@ func computeKID(prefix string, pubDER []byte) string {
 	return prefix + "-" + hex.EncodeToString(sum[:8])
 }
 
-// ParsePrivateKeyPEM parses a PKCS#8 PEM-encoded RSA or Ed25519 private key.
+// ParsePrivateKeyPEM parses a PKCS#8 PEM-encoded RSA, Ed25519, or ECDSA P-256 private key.
 func ParsePrivateKeyPEM(pemBytes []byte) (crypto.Signer, SigningAlgorithm, error) {
 	block, _ := pem.Decode(pemBytes)
 	if block == nil {
@@ -133,6 +175,11 @@ func ParsePrivateKeyPEM(pemBytes []byte) (crypto.Signer, SigningAlgorithm, error
 		return k, AlgRS256, nil
 	case ed25519.PrivateKey:
 		return k, AlgEdDSA, nil
+	case *ecdsa.PrivateKey:
+		if k.Curve != elliptic.P256() {
+			return nil, "", fmt.Errorf("unsupported ECDSA curve %s (only P-256/ES256 is supported)", k.Curve.Params().Name)
+		}
+		return k, AlgES256, nil
 	default:
 		return nil, "", fmt.Errorf("unsupported private key type %T", parsed)
 	}

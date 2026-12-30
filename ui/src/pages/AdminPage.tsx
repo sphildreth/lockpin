@@ -249,7 +249,7 @@ export function AdminPage() {
   const [editAppRedirectURIs, setEditAppRedirectURIs] = useState('');
   const [editAppPostLogoutURIs, setEditAppPostLogoutURIs] = useState('');
   const [editAppRequirePKCE, setEditAppRequirePKCE] = useState(true);
-  const [editAppSigningAlg, setEditAppSigningAlg] = useState('RS256');
+  const [editAppSigningAlg, setEditAppSigningAlg] = useState('EdDSA');
 
   // Application Grants modal state
   const [grantApp, setGrantApp] = useState<AppRow | null>(null);
@@ -687,7 +687,7 @@ export function AdminPage() {
     setEditAppRedirectURIs((a.oidc?.redirect_uris || []).join('\n'));
     setEditAppPostLogoutURIs((a.oidc?.post_logout_redirect_uris || []).join('\n'));
     setEditAppRequirePKCE(a.oidc?.require_pkce ?? true);
-    setEditAppSigningAlg(a.oidc?.signing_alg || 'RS256');
+    setEditAppSigningAlg(a.oidc?.signing_alg || 'EdDSA');
     setError('');
   }
 
@@ -815,7 +815,7 @@ export function AdminPage() {
     }
   }
 
-  async function onRotateKey(alg: 'RS256' | 'EdDSA') {
+  async function onRotateKey(alg: 'RS256' | 'EdDSA' | 'ES256') {
     await apiRequest('/api/v1/admin/keys/rotate', {
       method: 'POST',
       body: JSON.stringify({ alg }),
@@ -1500,17 +1500,25 @@ export function AdminPage() {
                         <Button
                           size="xs"
                           leftSection={<IconKey size={14} />}
-                          onClick={() => onRotateKey('RS256')}
+                          onClick={() => onRotateKey('EdDSA')}
                         >
-                          Rotate RS256
+                          Rotate EdDSA
                         </Button>
                         <Button
                           size="xs"
                           variant="light"
                           leftSection={<IconKey size={14} />}
-                          onClick={() => onRotateKey('EdDSA')}
+                          onClick={() => onRotateKey('ES256')}
                         >
-                          Rotate EdDSA
+                          Rotate ES256
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="default"
+                          leftSection={<IconKey size={14} />}
+                          onClick={() => onRotateKey('RS256')}
+                        >
+                          Rotate RS256
                         </Button>
                       </Group>
                     </Group>
@@ -1923,11 +1931,12 @@ export function AdminPage() {
                   <Select
                     label="Signing Algorithm"
                     data={[
-                      { value: 'RS256', label: 'RS256' },
                       { value: 'EdDSA', label: 'EdDSA' },
+                      { value: 'ES256', label: 'ES256' },
+                      { value: 'RS256', label: 'RS256' },
                     ]}
                     value={editAppSigningAlg}
-                    onChange={(v) => setEditAppSigningAlg(v || 'RS256')}
+                    onChange={(v) => setEditAppSigningAlg(v || 'EdDSA')}
                   />
                   <Switch
                     label="Require S256 PKCE"

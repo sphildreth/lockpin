@@ -9,6 +9,48 @@ date or duration estimates.
 
 ## [Unreleased]
 
+### Added
+
+- `ES256` (ECDSA P-256) JWT signing key support alongside `EdDSA` and `RS256`
+  (schema v3, `lockpin bootstrap`, Admin UI key rotation and client settings).
+- `GET /.well-known/jwks.json` alias serving the public JWKS alongside `/oidc/jwks`.
+
+### Changed
+
+- Default new OIDC applications and the `custom`/`grafana` presets to `EdDSA`
+  (keeping `RS256` available for legacy RP compatibility).
+- Raise the configurable Argon2id validation floor to 64 MiB memory, 3 iterations,
+  and 2 parallelism lanes (`65536 / 3 / 2`).
+- Require non-empty `state` on `/oidc/authorize` requests.
+- Change the CSRF cookie (`__Host-lockpin_csrf`) from `SameSite=Lax` to
+  `SameSite=Strict`.
+
+### Security
+
+- Schema v3 adds `oidc_auth_codes.granted_family_id` and
+  `oidc_refresh_token_history`: replaying a consumed authorization code now
+  revokes its issued grant family and emits a critical `oidc.code_replay_detected`
+  alert, and replaying any previously rotated refresh token (not just the most
+  recent generation) revokes the entire token family.
+- Reject unsolicited `code_verifier` parameters at `/oidc/token` when no
+  `code_challenge` was bound to the authorization code.
+- Enforce `alg` header binding against the signing key's stored algorithm in
+  `VerifyJWT`, and protect core JWT claims (`iss`, `sub`, `aud`, `exp`, `iat`,
+  `jti`, `token_use`, `nonce`, `scope`) from custom claim mapping overwrites.
+- Apply `Cache-Control: no-store` and `Pragma: no-cache` on all `/oidc/authorize`,
+  `/oidc/authorize/resume`, `/oidc/token`, and `/oidc/userinfo` responses.
+- Rotate browser session IDs/tokens on WebAuthn step-up, `/api/v1/account/reauth`,
+  `/api/v1/account/reauth/webauthn/finish`, password change, and TOTP enrollment
+  confirmation.
+- Strip inbound `Remote-User`, `Remote-Email`, `Remote-Name`, and `Remote-Groups`
+  headers on `/auth/forward` ingress alongside `X-LockPin-*`.
+- Enforce uniform lockout accounting for disabled accounts and disabled synthetic
+  principals, add per-account (IP-independent) lockout keys alongside
+  per-`(account, IP)` keys, move `/api/v1/auth/webauthn/finish` to the credential
+  rate limiter, add per-client rate limiting on `POST /oidc/token`, use
+  constant-time comparison for pending TOTP enrollment secrets, and emit critical
+  `authenticator_cloned` audit/alerts on WebAuthn clone warnings during re-auth.
+
 ## [1.1.0] - 2026-12-29
 
 ### Added

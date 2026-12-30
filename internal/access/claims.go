@@ -59,6 +59,15 @@ type TokenClaimInput struct {
 	Mapping          ClaimsMapping
 }
 
+func isReservedJWTClaim(name string) bool {
+	switch name {
+	case "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "nonce", "token_use", "scope":
+		return true
+	default:
+		return false
+	}
+}
+
 // BuildTokenClaims shapes ID/access token claims according to the client preset
 // and mapping rules, including Entra compatibility and RFC 8693 act claim.
 func BuildTokenClaims(in TokenClaimInput) map[string]any {
@@ -77,7 +86,7 @@ func BuildTokenClaims(in TokenClaimInput) map[string]any {
 
 	if in.Mapping.IncludeGroups {
 		name := in.Mapping.GroupClaimName
-		if name == "" {
+		if name == "" || isReservedJWTClaim(name) {
 			name = "groups"
 		}
 		groups := in.Groups
@@ -89,7 +98,7 @@ func BuildTokenClaims(in TokenClaimInput) map[string]any {
 
 	if in.Mapping.IncludeRoles {
 		name := in.Mapping.RoleClaimName
-		if name == "" {
+		if name == "" || isReservedJWTClaim(name) {
 			name = "roles"
 		}
 		roles := in.AppRoles

@@ -48,10 +48,10 @@ const (
 	DefaultAccountLockoutBaseDuration  = time.Minute
 	DefaultAccountLockoutMaxDuration   = 15 * time.Minute
 
-	// RFC 9106 second recommendation floors.
-	MinArgon2MemoryKiB   = 19456
-	MinArgon2Iterations  = 2
-	MinArgon2Parallelism = 1
+	// Minimum Argon2id parameters (64 MiB, t=3, p=2).
+	MinArgon2MemoryKiB   = 65536
+	MinArgon2Iterations  = 3
+	MinArgon2Parallelism = 2
 	MinPasswordMinLength = 12
 )
 

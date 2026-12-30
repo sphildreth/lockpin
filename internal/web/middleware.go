@@ -69,7 +69,7 @@ func (s *Server) issueCSRFToken(w http.ResponseWriter, r *http.Request) string {
 		MaxAge:   86400,
 		HttpOnly: true,
 		Secure:   s.cfg.IsHTTPS(),
-		SameSite: http.SameSiteLaxMode,
+		SameSite: http.SameSiteStrictMode,
 	})
 	return tok
 }

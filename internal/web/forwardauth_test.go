@@ -47,9 +47,9 @@ func TestForwardAuthAndProxyTrust_T18(t *testing.T) {
 			SessionIdleTimeout: config.Duration(12 * time.Hour),
 			SessionMaxLifetime: config.Duration(168 * time.Hour),
 			PasswordMinLength:  12,
-			Argon2MemoryKiB:    19456,
-			Argon2Iterations:   2,
-			Argon2Parallelism:  1,
+			Argon2MemoryKiB:    65536,
+			Argon2Iterations:   3,
+			Argon2Parallelism:  2,
 		},
 		Storage: config.StorageConfig{
 			Provider: config.ProviderDecentDB,
@@ -87,10 +87,14 @@ func TestForwardAuthAndProxyTrust_T18(t *testing.T) {
 	req := httptest.NewRequest(http.MethodGet, "/auth/forward?app=ai-dashboard", nil)
 	req.RemoteAddr = "203.0.113.55:12345"
 	req.Header.Set("X-LockPin-User", "spoofed-admin")
+	req.Header.Set("Remote-User", "spoofed-remote")
+	req.Header.Set("Remote-Email", "evil@example.com")
+	req.Header.Set("Remote-Name", "Evil")
+	req.Header.Set("Remote-Groups", "admins")
 	w := httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusForbidden || w.Header().Get("X-LockPin-User") != "" {
-		t.Fatalf("expected 403 with no headers for untrusted peer, got %d user=%q", w.Code, w.Header().Get("X-LockPin-User"))
+	if w.Code != http.StatusForbidden || w.Header().Get("X-LockPin-User") != "" || req.Header.Get("Remote-User") != "" || req.Header.Get("Remote-Email") != "" || req.Header.Get("Remote-Name") != "" || req.Header.Get("Remote-Groups") != "" {
+		t.Fatalf("expected 403 with stripped headers for untrusted peer, got %d user=%q remote=%+v", w.Code, w.Header().Get("X-LockPin-User"), req.Header)
 	}
 
 	// 2. Unauthenticated browser request redirects to LockPin /login (never evil X-Forwarded-Host).
