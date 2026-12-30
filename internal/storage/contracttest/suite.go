@@ -6,6 +6,8 @@ package contracttest
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"errors"
 	"fmt"
 	"sync"
@@ -261,6 +263,11 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		p := mustCreateUser(t, s, "alice", now)
 		app, client := mustCreateOIDCApp(t, s, "proxmox", "proxmox-ve", now)
 
+		// RFC 7636 Appendix B test vector (43-char verifier).
+		validVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		chSum := sha256.Sum256([]byte(validVerifier))
+		validChallenge := base64.RawURLEncoding.EncodeToString(chSum[:])
+
 		_, codeHash, _ := crypto.GenerateToken(32)
 		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
 			Code: storage.OIDCAuthCode{
@@ -274,7 +281,7 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 				Nonce:               "n1",
 				AMR:                 []string{"pwd"},
 				AuthTime:            now,
-				CodeChallenge:       "challenge",
+				CodeChallenge:       validChallenge,
 				CodeChallengeMethod: "S256",
 				ExpiresAt:           now.Add(60 * time.Second),
 			},
@@ -311,6 +318,8 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 					CodeSHA256:         codeHash,
 					ClientID:           client.ClientID,
 					RedirectURI:        client.RedirectURIs[0],
+					RequirePKCE:        true,
+					CodeVerifier:       validVerifier,
 					Now:                now,
 					InitialRefreshHash: refHash,
 					RefreshExpiresAt:   now.Add(24 * time.Hour),
@@ -745,6 +754,60 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		inv, err := s.GetInvitationByTokenHash(ctx, tokHash)
 		if err != nil || inv.ConsumedAt != nil {
 			t.Fatalf("expected invitation to remain unconsumed, got inv=%+v err=%v", inv, err)
+		}
+	})
+
+	t.Run("RedeemCodePKCEBurnWithoutGrant", func(t *testing.T) {
+		ctx := context.Background()
+		s := bootstrapStore(t, newStore)
+		now := time.Now().UTC().Truncate(time.Microsecond)
+		p := mustCreateUser(t, s, "pkceuser", now)
+		app, client := mustCreateOIDCApp(t, s, "pkceapp", "pkce-client", now)
+
+		// RFC 7636 Appendix B test vector (43-char verifier).
+		validVerifier := "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk"
+		sum := sha256.Sum256([]byte(validVerifier))
+		challenge := base64.RawURLEncoding.EncodeToString(sum[:])
+
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, refreshHash, _ := crypto.GenerateToken(32)
+		grantID := crypto.NewUUIDv7()
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+				RedirectURI: client.RedirectURIs[0], Scopes: []string{"openid"},
+				AMR: []string{"pwd"}, AuthTime: now,
+				CodeChallenge: challenge, CodeChallengeMethod: "S256",
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+
+		// Bad verifier must return ErrPKCEFailed and burn the code without inserting a grant row.
+		_, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: "wrong-verifier-that-is-at-least-43-characters-long",
+			Now: now, InitialRefreshHash: refreshHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: grantID, FamilyID: crypto.NewUUIDv7(),
+		})
+		if !errors.Is(err, storage.ErrPKCEFailed) {
+			t.Fatalf("expected ErrPKCEFailed, got %v", err)
+		}
+		if _, err := s.GetGrantByID(ctx, grantID); !errors.Is(err, storage.ErrNotFound) {
+			t.Fatalf("expected no grant row persisted on PKCE failure, got %v", err)
+		}
+		// Subsequent attempt with valid verifier must fail because the code was burned.
+		_, err = s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: client.ClientID, RedirectURI: client.RedirectURIs[0],
+			RequirePKCE: true, CodeVerifier: validVerifier,
+			Now: now, InitialRefreshHash: refreshHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: crypto.NewUUIDv7(), FamilyID: crypto.NewUUIDv7(),
+		})
+		if !errors.Is(err, storage.ErrCodeAlreadyUsed) {
+			t.Fatalf("expected burned code to return ErrCodeAlreadyUsed, got %v", err)
 		}
 	})
 }

@@ -77,6 +77,27 @@ jobs:
           LOCKPIN_TEST_POSTGRES_DSN: postgres://postgres:lockpin@127.0.0.1:5432/lockpin?sslmode=disable
         run: ./scripts/do-prechecks.py --postgres
 
+      - name: Run govulncheck
+        working-directory: lockpin
+        env:
+          DECENTDB_LIB_DIR: ${{ github.workspace }}/decentdb/target/release
+          CGO_LDFLAGS: -L${{ github.workspace }}/decentdb/target/release -Wl,-rpath,${{ github.workspace }}/decentdb/target/release
+          LD_LIBRARY_PATH: ${{ github.workspace }}/decentdb/target/release
+        run: go run golang.org/x/vuln/cmd/govulncheck@latest ./...
+
       - name: Verify embedded SPA dist is up to date
         working-directory: lockpin
         run: git diff --exit-code -- internal/web/dist
+
+  docker-smoke:
+    name: Docker build smoke test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check out lockpin
+        uses: actions/checkout@v4
+        with:
+          path: lockpin
+
+      - name: Build standalone Dockerfile (nodecentdb)
+        working-directory: lockpin
+        run: docker build -t lockpin:ci .

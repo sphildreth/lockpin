@@ -331,6 +331,8 @@ type RedeemCodeParams struct {
 	CodeSHA256         []byte
 	ClientID           string
 	RedirectURI        string
+	RequirePKCE        bool
+	CodeVerifier       string
 	Now                time.Time
 	InitialRefreshHash []byte
 	RefreshExpiresAt   time.Time

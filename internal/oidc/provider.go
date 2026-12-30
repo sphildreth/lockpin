@@ -6,9 +6,6 @@ package oidc
 
 import (
 	"context"
-	"crypto/sha256"
-	"crypto/subtle"
-	"encoding/base64"
 	"encoding/json"
 	"errors"
 	"net/http"
@@ -453,6 +450,8 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 		CodeSHA256:         lockcrypto.HashTokenSHA256(rawCode),
 		ClientID:           client.ClientID,
 		RedirectURI:        redirectURI,
+		RequirePKCE:        client.RequirePKCE || client.ClientType == "public",
+		CodeVerifier:       verifier,
 		Now:                now,
 		InitialRefreshHash: refreshHash,
 		RefreshExpiresAt:   now.Add(refreshTTL),
@@ -461,26 +460,16 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 		FamilyID:           lockcrypto.NewUUIDv7(),
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrPKCEFailed) {
+			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
+			return
+		}
 		if errors.Is(err, storage.ErrCodeAlreadyUsed) || errors.Is(err, storage.ErrCodeExpired) || errors.Is(err, storage.ErrCodeMismatch) || errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrPrincipalDisabled) {
 			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 			return
 		}
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "code redemption failed")
 		return
-	}
-
-	// Verify PKCE S256 if required (always required for public clients) or supplied.
-	if client.RequirePKCE || client.ClientType == "public" || grant.CodeChallenge != "" {
-		if !verifyPKCES256(grant.CodeChallenge, verifier) {
-			if grant.GrantID != "" {
-				if revErr := p.store.RevokeGrant(ctx, grant.GrantID, now, grant.ActorPrincipalID, clientIP); revErr != nil {
-					writeOIDCError(w, http.StatusInternalServerError, "server_error", "PKCE verification failed and grant revocation errored")
-					return
-				}
-			}
-			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
-			return
-		}
 	}
 
 	p.issueTokenResponse(w, ctx, app, client, grant.SubjectPrincipalID, grant.ActorPrincipalID, grant.AuthSource, grant.Scopes, grant.AMR, grant.AuthTime, grant.Nonce, rawRefresh, now)
@@ -765,15 +754,6 @@ func (p *Provider) clientIP(r *http.Request) string {
 		return p.sessions.ClientIPFunc(r)
 	}
 	return r.RemoteAddr
-}
-
-func verifyPKCES256(challenge, verifier string) bool {
-	if challenge == "" || verifier == "" {
-		return false
-	}
-	sum := sha256.Sum256([]byte(verifier))
-	computed := base64.RawURLEncoding.EncodeToString(sum[:])
-	return subtle.ConstantTimeCompare([]byte(computed), []byte(challenge)) == 1
 }
 
 func extractClientAuth(r *http.Request) (clientID, clientSecret string) {

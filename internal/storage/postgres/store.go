@@ -1351,6 +1351,22 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	if n, _ := res.RowsAffected(); n != 1 {
 		return storage.RedeemedGrant{}, storage.ErrCodeAlreadyUsed
 	}
+	if params.RequirePKCE || c.CodeChallenge != "" {
+		if !storage.VerifyPKCES256(c.CodeChallenge, params.CodeVerifier) {
+			if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+				ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_redeemed",
+				ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+				ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+				Outcome: storage.AuditOutcomeDenied, ReasonCode: "pkce_failed", MetadataJSON: "{}",
+			}); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			return storage.RedeemedGrant{}, storage.ErrPKCEFailed
+		}
+	}
 
 	var scopes, amr []string
 	_ = json.Unmarshal([]byte(scopesJSON), &scopes)

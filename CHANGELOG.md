@@ -75,6 +75,14 @@ date or duration estimates.
 - Upgraded recovery code hashing to HKDF-derived `HMAC-SHA256` bound to
   `principal_id` (`lockpin-recovery-v1`) with transparent fallback to legacy
   SHA-256 hashes for existing v1 codes (`M10`).
+- Moved PKCE S256 verification inside the `RedeemCode` transaction (`M3`),
+  burning failed authorization codes and emitting a denied audit event without
+  persisting an `oidc_grants` row (`storage.VerifyPKCES256`, `storage.ErrPKCEFailed`).
+- Tightened DecentDB `isUniqueViolation` (`M8`) to return strictly on typed
+  `*decentdbdrv.DecentDBError` codes without falling through to broad
+  `"constraint"` string matching.
+- Added `govulncheck` and a standalone `Dockerfile` smoke-build job to
+  `.github/workflows/ci.yml`.
 - Fixed critical Forward Auth MFA bypass (`C1`) by isolating cross-host
   handoff tokens under a distinct `forward_auth_handoff` transaction kind
   created only after full auth + MFA completion.

@@ -1612,6 +1612,22 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	if _, err := tx.ExecContext(ctx, `UPDATE oidc_auth_codes SET consumed_at=$1 WHERE code_sha256=$2 AND consumed_at IS NULL`, now, params.CodeSHA256); err != nil {
 		return storage.RedeemedGrant{}, err
 	}
+	if params.RequirePKCE || c.CodeChallenge != "" {
+		if !storage.VerifyPKCES256(c.CodeChallenge, params.CodeVerifier) {
+			if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+				ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.code_redeemed",
+				ActorPrincipalID: c.ActorPrincipalID, SubjectPrincipalID: c.SubjectPrincipalID,
+				ApplicationID: c.ApplicationID, IPAddr: params.ClientIP,
+				Outcome: storage.AuditOutcomeDenied, ReasonCode: "pkce_failed", MetadataJSON: "{}",
+			}); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			if err := tx.Commit(); err != nil {
+				return storage.RedeemedGrant{}, err
+			}
+			return storage.RedeemedGrant{}, storage.ErrPKCEFailed
+		}
+	}
 
 	var scopes, amr []string
 	_ = json.Unmarshal([]byte(scopesJSON), &scopes)
@@ -2307,12 +2323,10 @@ func scanApplication(row rowScanner) (storage.Application, error) {
 func isUniqueViolation(err error) bool {
 	var dErr *decentdbdrv.DecentDBError
 	if errors.As(err, &dErr) {
-		if dErr.SQLState == "23505" || dErr.Code == 3 {
-			return true
-		}
+		return dErr.SQLState == "23505" || dErr.Code == 3
 	}
 	msg := strings.ToLower(err.Error())
-	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate") || strings.Contains(msg, "constraint")
+	return strings.Contains(msg, "unique") || strings.Contains(msg, "duplicate")
 }
 
 func splitSQLStatements(sqlText string) []string {
