@@ -9,7 +9,7 @@ This guide shows the fastest path from zero to a running, verified single-node L
 Use `http://localhost:8080` and `--dev-insecure-localhost` **for local development only**. Use `localhost` (not a raw IP such as `127.0.0.1`) for `LOCKPIN_ISSUER` so WebAuthn `RPID` validation passes. In production, terminate TLS in front of LockPin and use an `https://` issuer without `--dev-insecure-localhost`.
 {{< /callout >}}
 
-{{< steps >}}
+{{% steps %}}
 
 ### Generate a master encryption key
 
@@ -71,9 +71,9 @@ curl -fsS http://127.0.0.1:8080/.well-known/openid-configuration | head -n 20
 
 3. Sign in at `http://localhost:8080/login`. From `/account`, enroll a passkey or TOTP factor, then open `/admin` to configure groups and applications.
 
-{{< /steps >}}
+{{% /steps %}}
 
 ## Next Steps
 
-- Review [Configuration](../configuration) to create a `lockpin.yaml` file.
-- Switch to [Production Deployment](../deployment/production) and [Reverse Proxy](../deployment/reverse-proxy) before exposing LockPin to a network.
+- Review [Configuration](../../configuration/) to create a `lockpin.yaml` file.
+- Switch to [Production Deployment](../../deployment/production/) and [Reverse Proxy](../../deployment/reverse-proxy/) before exposing LockPin to a network.
