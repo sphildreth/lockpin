@@ -435,16 +435,21 @@ func (s *Server) principalHasMFA(ctx context.Context, principalID string) (bool,
 	return len(pks) > 0, nil
 }
 
-func (s *Server) revokeOtherSessions(r *http.Request, principalID, keepSessionID string, now time.Time) {
-	sessions, err := s.store.ListPrincipalSessions(r.Context(), principalID, now)
+func (s *Server) revokeCredentialAccess(ctx context.Context, principalID, keepSessionID string, now time.Time) error {
+	sessions, err := s.store.ListPrincipalSessions(ctx, principalID, now)
 	if err != nil {
-		return
+		return err
 	}
 	for _, sess := range sessions {
-		if sess.ID != keepSessionID {
-			_ = s.store.RevokeSession(r.Context(), sess.ID, now)
+		if sess.ID == keepSessionID {
+			continue
+		}
+		if err := s.store.RevokeSession(ctx, sess.ID, now); err != nil {
+			return err
 		}
 	}
+	_, err = s.store.RevokeAllPrincipalGrants(ctx, principalID, "credential_changed", now)
+	return err
 }
 
 func (s *Server) requireFreshAccountAuth(w http.ResponseWriter, r *http.Request, sess storage.BrowserSession, p storage.Principal, now time.Time) bool {
@@ -584,12 +589,6 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hasHWK := sessionContainsAMR(sess.AMR, "hwk")
-	// Only allow password-only upgrade from a non-UV passkey session when TOTP is not enrolled
-	// and MFA has not previously been established on this session.
-	if verifiedPwd && hasHWK && !hasTOTP && sess.LastMFAAt == nil {
-		sess.LastMFAAt = &now
-		verifiedMFA = true
-	}
 
 	// If TOTP is enrolled and only password was sent, require TOTP as well to refresh MFA.
 	if hasTOTP && !verifiedMFA && verifiedPwd {
@@ -910,9 +909,10 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 		return
 	}
 	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
-	s.revokeOtherSessions(r, p.ID, newSess.ID, now)
-	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
-		s.logger.Error("failed to revoke OIDC grants after TOTP confirmation", "principal_id", p.ID, "error", gErr)
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, newSess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after TOTP confirmation", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
 	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
@@ -937,9 +937,10 @@ func (s *Server) handleAccountRegenerateRecoveryCodes(w http.ResponseWriter, r *
 		writeAPIError(w, http.StatusInternalServerError, "failed to regenerate recovery codes")
 		return
 	}
-	s.revokeOtherSessions(r, p.ID, sess.ID, now)
-	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
-		s.logger.Error("failed to revoke OIDC grants after recovery code regeneration", "principal_id", p.ID, "error", gErr)
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, sess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after recovery code regeneration", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
 	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
@@ -1055,9 +1056,10 @@ func (s *Server) handleAccountWebAuthnFinish(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
-	s.revokeOtherSessions(r, p.ID, sess.ID, now)
-	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
-		s.logger.Error("failed to revoke OIDC grants after passkey registration", "principal_id", p.ID, "error", gErr)
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, sess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after passkey registration", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
 	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
@@ -1090,9 +1092,10 @@ func (s *Server) handleAccountWebAuthnDelete(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, http.StatusInternalServerError, "failed to remove credential")
 		return
 	}
-	s.revokeOtherSessions(r, p.ID, sess.ID, now)
-	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
-		s.logger.Error("failed to revoke OIDC grants after passkey removal", "principal_id", p.ID, "error", gErr)
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, sess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after passkey removal", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
 	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",

@@ -42,6 +42,9 @@ var migration004SQL string
 //go:embed migrations/005_security_audit_hardening.sql
 var migration005SQL string
 
+//go:embed migrations/006_revoke_legacy_unbound_tokens.sql
+var migration006SQL string
+
 var migrations = []struct {
 	version int
 	sql     string
@@ -51,6 +54,7 @@ var migrations = []struct {
 	{version: 3, sql: migration003SQL},
 	{version: 4, sql: migration004SQL},
 	{version: 5, sql: migration005SQL},
+	{version: 6, sql: migration006SQL},
 }
 
 // OpenOptions configures optional DecentDB engine parameters.
@@ -616,6 +620,9 @@ func (s *Store) SetPasswordCredential(ctx context.Context, principalID, argon2Ha
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	var existing string
 	qerr := tx.QueryRowContext(ctx, `SELECT principal_id FROM credentials_password WHERE principal_id=$1`, principalID).Scan(&existing)
 	if errors.Is(qerr, sql.ErrNoRows) {
@@ -651,6 +658,9 @@ func (s *Store) ChangePasswordAndRevokeAccess(ctx context.Context, params storag
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	var existing string
 	qerr := tx.QueryRowContext(ctx, `SELECT principal_id FROM credentials_password WHERE principal_id=$1`, params.PrincipalID).Scan(&existing)
 	if errors.Is(qerr, sql.ErrNoRows) {
@@ -719,6 +729,9 @@ func (s *Store) AddWebAuthnCredential(ctx context.Context, cred storage.WebAuthn
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_webauthn (id, principal_id, name, credential_id, public_key_cbor, aaguid, sign_count, discoverable, backup_eligible, backup_state, transports, last_used_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
 		cred.ID, cred.PrincipalID, cred.Name, cred.CredentialID, cred.PublicKeyCBOR, cred.AAGUID, cred.SignCount, cred.Discoverable, cred.BackupEligible, cred.BackupState, cred.Transports, nullTime(cred.LastUsedAt), cred.CreatedAt); err != nil {
 		if isUniqueViolation(err) {
@@ -789,6 +802,9 @@ func (s *Store) DeleteWebAuthnCredential(ctx context.Context, principalID, credI
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM credentials_webauthn WHERE id=$1 AND principal_id=$2`, credID, principalID)
 	if err != nil {
 		return err
@@ -814,6 +830,9 @@ func (s *Store) SetTOTPCredential(ctx context.Context, cred storage.TOTPCredenti
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	var existing string
 	qerr := tx.QueryRowContext(ctx, `SELECT principal_id FROM credentials_totp WHERE principal_id=$1`, cred.PrincipalID).Scan(&existing)
 	if errors.Is(qerr, sql.ErrNoRows) {
@@ -875,6 +894,9 @@ func (s *Store) DeleteTOTPCredential(ctx context.Context, principalID, actorID, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM credentials_totp WHERE principal_id=$1`, principalID); err != nil {
 		return err
 	}
@@ -896,6 +918,9 @@ func (s *Store) ReplaceRecoveryCodes(ctx context.Context, principalID string, co
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM credentials_recovery_codes WHERE principal_id=$1`, principalID); err != nil {
 		return err
 	}
@@ -926,6 +951,9 @@ func (s *Store) ConsumeRecoveryCode(ctx context.Context, principalID string, cod
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	var id string
 	var consumed sql.NullTime
 	err = tx.QueryRowContext(ctx, `SELECT id, consumed_at FROM credentials_recovery_codes WHERE principal_id=$1 AND code_sha256=$2`, principalID, codeSHA256).Scan(&id, &consumed)
@@ -1306,6 +1334,9 @@ func (s *Store) UpdateApplication(ctx context.Context, app storage.Application, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE applications SET slug=$1, display_name=$2, category=$3, icon=$4, launch_url=$5, show_in_portal=$6, mode=$7, preset=$8, assurance_policy=$9, max_auth_age_seconds=$10, allowed_principal_kinds=$11, allowed_auth_sources=$12, enabled=$13, updated_at=$14 WHERE id=$15`,
 		app.Slug, app.DisplayName, app.Category, app.Icon, app.LaunchURL, app.ShowInPortal, app.Mode, app.Preset, app.AssurancePolicy, nullInt(app.MaxAuthAgeSeconds), mustJSON(app.AllowedPrincipalKinds, `["human"]`), mustJSON(app.AllowedAuthSources, `["local"]`), app.Enabled, now, app.ID)
 	if err != nil {
@@ -1368,6 +1399,9 @@ func (s *Store) DeleteApplication(ctx context.Context, id, actorID, clientIP str
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	for _, q := range []string{
 		`DELETE FROM oidc_auth_codes WHERE application_id=$1`,
 		`DELETE FROM oidc_refresh_token_history WHERE application_id=$1`,
@@ -1408,6 +1442,9 @@ func (s *Store) UpsertApplicationGrant(ctx context.Context, grant storage.Applic
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	var existing string
 	qerr := tx.QueryRowContext(ctx, `SELECT id FROM application_grants WHERE id=$1`, grant.ID).Scan(&existing)
 	if errors.Is(qerr, sql.ErrNoRows) {
@@ -1440,6 +1477,9 @@ func (s *Store) DeleteApplicationGrant(ctx context.Context, id, actorID, clientI
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM application_grants WHERE id=$1`, id)
 	if err != nil {
 		return err
@@ -1661,10 +1701,19 @@ func (s *Store) RevokeSession(ctx context.Context, id string, now time.Time) err
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	var subjectID string
+	subjectErr := tx.QueryRowContext(ctx, `SELECT subject_principal_id FROM browser_sessions WHERE id=$1`, id).Scan(&subjectID)
+	if subjectErr != nil && !errors.Is(subjectErr, sql.ErrNoRows) {
+		return subjectErr
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE id=$2 AND revoked_at IS NULL`, ts, id); err != nil {
 		return err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='session_revoked' WHERE session_id=$2 AND revoked_at IS NULL`, ts, id); err != nil {
+	if subjectErr == nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='session_revoked' WHERE revoked_at IS NULL AND (session_id=$2 OR (session_id='' AND subject_principal_id=$3))`, ts, id, subjectID); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='session_revoked' WHERE session_id=$2 AND revoked_at IS NULL`, ts, id); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -2174,6 +2223,9 @@ func (s *Store) CreateSigningKey(ctx context.Context, k storage.SigningKey, acto
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO signing_keys (kid, alg, status, public_jwk_json, private_key_ciphertext, created_at, rotated_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 		k.KID, k.Alg, k.Status, k.PublicJWKJSON, k.PrivateKeyCiphertext, now, nullTime(k.RotatedAt), nullTime(k.ExpiresAt)); err != nil {
 		return err
@@ -2219,6 +2271,9 @@ func (s *Store) RotateSigningKey(ctx context.Context, alg string, newKey storage
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE signing_keys SET status='verify_only', rotated_at=$1, expires_at=$2 WHERE alg=$3 AND status='active'`, now, verifyUntil, alg); err != nil {
 		return err
 	}
@@ -2249,6 +2304,9 @@ func (s *Store) CreateInvitation(ctx context.Context, inv storage.Invitation, ou
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO invitations (id, token_sha256, principal_id, preset_groups_json, created_by, expires_at, consumed_at) VALUES ($1,$2,$3,$4,$5,$6,NULL)`,
 		inv.ID, inv.TokenSHA256, nullString(inv.PrincipalID), mustJSON(inv.PresetGroups, "[]"), nullString(inv.CreatedBy), inv.ExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
 		return err

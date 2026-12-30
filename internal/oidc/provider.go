@@ -121,8 +121,22 @@ func (p *Provider) HandleJWKS(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to load signing keys")
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=30, must-revalidate")
+	w.Header().Set("Cache-Control", "no-store, max-age=0")
+	w.Header().Set("Pragma", "no-cache")
 	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
+}
+
+// ensureLockdownReady fails closed if the durable lockdown state cannot be read,
+// if a lockdown is active, or if this instance's evacuation epoch is stale.
+func (p *Provider) ensureLockdownReady(ctx context.Context) error {
+	st, err := p.store.GetLockdownState(ctx)
+	if err != nil {
+		return err
+	}
+	if st.Mode != storage.LockdownNormal || st.EvacuationEpoch != p.keys.EvacuationEpoch() {
+		return storage.ErrLockdownActive
+	}
+	return nil
 }
 
 // HandleAuthorize serves GET /oidc/authorize.
@@ -416,7 +430,7 @@ func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	app, client, err := p.access.GetApplicationByClientID(ctx, clientID)
 	if err != nil || !app.Enabled || app.Mode != storage.AppModeOIDC {
-		if clientSecret != "" && p.dummySecretHash != "" {
+		if p.dummySecretHash != "" {
 			_, _ = lockcrypto.VerifyPassword(clientSecret, p.dummySecretHash)
 		}
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "unknown or disabled client")
@@ -594,7 +608,7 @@ func (p *Provider) handleClientCredentialsGrant(w http.ResponseWriter, r *http.R
 		"exp":       now.Add(ttl).Unix(),
 		"jti":       lockcrypto.NewUUIDv7(),
 	}
-	if st, sErr := p.store.GetLockdownState(r.Context()); sErr == nil && (st.Mode != storage.LockdownNormal || st.EvacuationEpoch != p.keys.EvacuationEpoch()) {
+	if err := p.ensureLockdownReady(r.Context()); err != nil {
 		writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
 		return
 	}
@@ -673,7 +687,7 @@ func (p *Provider) issueTokenResponse(
 	atClaims["jti"] = lockcrypto.NewUUIDv7()
 	atClaims["scope"] = strings.Join(scopes, " ")
 
-	if st, sErr := p.store.GetLockdownState(ctx); sErr == nil && (st.Mode != storage.LockdownNormal || st.EvacuationEpoch != p.keys.EvacuationEpoch()) {
+	if err := p.ensureLockdownReady(ctx); err != nil {
 		writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
 		return
 	}
@@ -710,6 +724,10 @@ func (p *Provider) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	tok := strings.TrimSpace(auth[7:])
+	if err := p.ensureLockdownReady(r.Context()); err != nil {
+		writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
+		return
+	}
 	claims, err := p.keys.VerifyJWT(tok)
 	if err != nil {
 		w.Header().Set("WWW-Authenticate", `Bearer error="invalid_token"`)
@@ -767,6 +785,7 @@ func (p *Provider) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 // Post-logout redirect parameters are validated before mutating session state
 // so malformed or unregistered logout redirects cannot force-logout a caller.
 func (p *Provider) HandleEndSession(w http.ResponseWriter, r *http.Request) {
+	setNoStoreHeaders(w)
 	postLogout := strings.TrimSpace(r.URL.Query().Get("post_logout_redirect_uri"))
 	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
 	var target string
@@ -794,8 +813,18 @@ func (p *Provider) HandleEndSession(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
 	sessToken := readCookie(r, p.sessions.SessionCookieName)
 	if sessToken != "" {
-		if sess, _, err := p.login.ValidateSession(r.Context(), sessToken, now); err == nil {
-			_ = p.login.RevokeSession(r.Context(), sess.ID, now)
+		sess, _, err := p.login.ValidateSession(r.Context(), sessToken, now)
+		switch {
+		case err == nil:
+			if revokeErr := p.login.RevokeSession(r.Context(), sess.ID, now); revokeErr != nil {
+				writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to revoke session")
+				return
+			}
+		case errors.Is(err, storage.ErrNotFound), errors.Is(err, storage.ErrPrincipalDisabled):
+			// Already revoked/expired/disabled; clearing the cookie is sufficient.
+		default:
+			writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to validate session")
+			return
 		}
 	}
 	http.SetCookie(w, &http.Cookie{

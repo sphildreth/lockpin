@@ -5,6 +5,7 @@ package web
 import (
 	"errors"
 	"net/http"
+	"strings"
 	"time"
 
 	"github.com/sphildreth/lockpin/internal/crypto"
@@ -95,10 +96,21 @@ func (s *Server) ensureTxCookie(w http.ResponseWriter, r *http.Request, now time
 
 func (s *Server) handleAuthTx(w http.ResponseWriter, r *http.Request) {
 	now := time.Now().UTC()
-	rawTx, err := s.ensureTxCookie(w, r, now)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to create auth transaction")
-		return
+	rawTx := ""
+	if rawHeader := strings.TrimSpace(r.Header.Get("X-LockPin-Tx")); rawHeader != "" {
+		if _, err := s.store.GetPendingTxByRefHash(r.Context(), crypto.HashTokenSHA256(rawHeader), now); err != nil {
+			writeAPIError(w, http.StatusBadRequest, "authorization transaction expired or invalid")
+			return
+		}
+		rawTx = rawHeader
+		SetTxCookie(w, s.cfg.IsHTTPS(), rawTx)
+	} else {
+		var err error
+		rawTx, err = s.ensureTxCookie(w, r, now)
+		if err != nil {
+			writeAPIError(w, http.StatusInternalServerError, "failed to create auth transaction")
+			return
+		}
 	}
 	var activeSess *storage.BrowserSession
 	if sess, _, ok := s.currentSession(r); ok {

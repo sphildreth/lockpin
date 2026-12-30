@@ -62,7 +62,7 @@ sudo chown lockpin:lockpin /run/secrets/lockpin_master.key
 
 **Cause:** `trusted_proxies` is configured, and the TCP peer IP calling `GET /auth/forward` is outside the listed CIDRs.
 
-**Fix:** Add the reverse proxy's source IP/CIDR (e.g., `127.0.0.1/32` or the Docker bridge subnet) to `trusted_proxies` / `LOCKPIN_TRUSTED_PROXIES` and restart LockPin.
+**Fix:** Add the reverse proxy's source IP/CIDR (e.g., `127.0.0.1/32` or a dedicated `/24`) to `trusted_proxies` / `LOCKPIN_TRUSTED_PROXIES` and restart LockPin. Wildcards and prefixes wider than IPv4 `/24` or IPv6 `/64` are rejected; listing client networks allows XFF spoofing.
 
 ## `503 Service Temporarily Unavailable` on `/login`, `/oidc/token`, or `/auth/forward`
 
@@ -85,7 +85,7 @@ Each warning maps directly to a `Degraded` indicator on `/about`:
 | :--- | :--- |
 | `transport/cookies/WebAuthn degraded` | Configure an `https://` issuer and remove `--dev-insecure-localhost` / `LOCKPIN_DEV_INSECURE_LOCALHOST`. |
 | `proxy trust degraded: trusted_proxies is empty` | Set `trusted_proxies` to explicit reverse-proxy IPs/CIDRs (e.g., `127.0.0.1/32`). |
-| `proxy trust degraded: wildcard CIDR` | Replace `0.0.0.0/0` or `::/0` with explicit reverse-proxy CIDRs. |
+| `proxy trust degraded: trusted_proxies contains an overly broad CIDR` | Replace wildcard/broad ranges with explicit reverse-proxy IPs or IPv4 `/24`-`/32` / IPv6 `/64`-`/128` prefixes. |
 | `password KDF degraded` | Ensure Argon2id parameters meet or exceed `m=65536, t=3, p=2`. |
 | `mandatory PKCE degraded` | Enable `require_pkce` on the listed confidential OIDC client(s) in **Admin → Applications** if the relying party supports `S256` PKCE. |
 

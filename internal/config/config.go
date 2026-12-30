@@ -679,8 +679,8 @@ func (c *Config) Validate() error {
 				return fmt.Errorf("invalid trusted_proxies CIDR %q: %w", entry, err)
 			}
 			p = p.Masked()
-			if p.Bits() == 0 {
-				return fmt.Errorf("trusted_proxies must not contain wildcard CIDR %q", entry)
+			if prefixTooBroad(p) {
+				return fmt.Errorf("trusted_proxies CIDR %q is too broad (require IPv4 /24-/32 or IPv6 /64-/128)", entry)
 			}
 			prefixes = append(prefixes, p)
 		} else {
@@ -864,18 +864,22 @@ func (c *Config) IsTrustedProxy(addr netip.Addr) bool {
 	return false
 }
 
-// HasExplicitProxyAllowlist reports whether at least one explicit, non-super-net
-// CIDR is configured in TrustedProxyPrefixes (rejects IPv4 prefixes wider than /8
-// and IPv6 prefixes wider than /16, including 0.0.0.0/0 and ::/0).
+// prefixTooBroad rejects wildcard and large super-net proxy trust ranges.
+func prefixTooBroad(p netip.Prefix) bool {
+	if p.Addr().Is4() {
+		return p.Bits() < 24
+	}
+	return p.Bits() < 64
+}
+
+// HasExplicitProxyAllowlist reports whether at least one explicit,
+// non-super-net CIDR is configured in TrustedProxyPrefixes.
 func (c *Config) HasExplicitProxyAllowlist() bool {
 	if len(c.TrustedProxyPrefixes) == 0 {
 		return false
 	}
 	for _, p := range c.TrustedProxyPrefixes {
-		if p.Addr().Is4() && p.Bits() < 8 {
-			return false
-		}
-		if p.Addr().Is6() && p.Bits() < 16 {
+		if prefixTooBroad(p) {
 			return false
 		}
 	}

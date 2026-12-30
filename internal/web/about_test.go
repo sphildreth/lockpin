@@ -474,7 +474,7 @@ func TestAboutPostureLiveDegradation(t *testing.T) {
 	ae := newAboutTestEnv(t, func(cfg *config.Config) {
 		cfg.Issuer = "http://localhost:8080"
 		cfg.DevInsecureLocalhost = true
-		cfg.TrustedProxies = []string{"0.0.0.0/1"}
+		cfg.TrustedProxies = nil
 	})
 	ctx := context.Background()
 

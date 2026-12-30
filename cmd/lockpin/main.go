@@ -612,15 +612,6 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "[OK] master key loaded and HKDF subkeys derived\n")
 
-	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
-	defer cancel()
-
-	store, err := openStorage(ctx, cfg, env, false)
-	if err != nil {
-		return fmt.Errorf("[FAIL] storage: %w", err)
-	}
-	defer store.Close()
-
 	if cfg.Storage.Provider == config.ProviderDecentDB {
 		dbPath := cfg.Storage.DecentDB.Path
 		dbDir := filepath.Dir(dbPath)
@@ -633,11 +624,20 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 			}
 		}
 		fmt.Fprintf(stdout, "[OK] decentdb directory and file permissions restricted\n")
-		if cfg.Storage.DecentDB.Encrypt {
-			fmt.Fprintf(stdout, "[OK] decentdb transparent data encryption enabled\n")
-		}
 	}
 
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+	defer cancel()
+
+	store, err := openStorage(ctx, cfg, env, false)
+	if err != nil {
+		return fmt.Errorf("[FAIL] storage: %w", err)
+	}
+	defer store.Close()
+
+	if cfg.Storage.Provider == config.ProviderDecentDB && cfg.Storage.DecentDB.Encrypt {
+		fmt.Fprintf(stdout, "[OK] decentdb transparent data encryption enabled\n")
+	}
 	ver, err := store.SchemaVersion(ctx)
 	if err != nil {
 		return fmt.Errorf("[FAIL] schema version: %w", err)
@@ -668,7 +668,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies is empty (Security & Trust shows \"Degraded: Permissive\"; set trusted_proxies / LOCKPIN_TRUSTED_PROXIES to explicit reverse-proxy CIDRs such as 127.0.0.1/32)\n")
 	} else {
 		warnings++
-		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies contains a wildcard CIDR (0.0.0.0/0 or ::/0) (Security & Trust shows \"Degraded: Permissive\"; replace with explicit reverse-proxy CIDRs)\n")
+		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies contains an overly broad CIDR (require IPv4 /24-/32 or IPv6 /64-/128) (Security & Trust shows \"Degraded: Permissive\"; use explicit reverse-proxy addresses or a dedicated small CIDR)\n")
 	}
 
 	if cfg.Security.Argon2MemoryKiB >= config.MinArgon2MemoryKiB &&

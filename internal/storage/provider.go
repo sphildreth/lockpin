@@ -9,7 +9,7 @@ import (
 
 // LatestSchemaVersion is the canonical schema version implemented by both
 // storage providers.
-const LatestSchemaVersion = 5
+const LatestSchemaVersion = 6
 
 // Provider exposes LockPin's outcome-oriented persistence operations.
 // Implementations MUST keep all database/sql and driver imports private,

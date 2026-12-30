@@ -106,7 +106,7 @@ func TestForwardAuthAndProxyTrust_T18(t *testing.T) {
 	req.Header.Set("X-Forwarded-Uri", "/metrics?tab=cpu")
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "https://auth.lab.example.com/login?tx=") {
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "https://auth.lab.example.com/login#tx=") {
 		t.Fatalf("expected 302 to login tx, got %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 

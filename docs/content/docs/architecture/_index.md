@@ -36,7 +36,7 @@ flowchart TD
 - `cmd/lockpin/` — CLI entrypoint, `lockdown` escape hatch, `0600` Unix control socket, and explicit constructor injection.
 - `internal/config/` — YAML & `LOCKPIN_*` env loader and strict validation.
 - `internal/crypto/` — HKDF-SHA256 + AES-256-GCM envelope encryption, Argon2id hashing, token hashing, JWK generation, and UUIDv7.
-- `internal/storage/` — Outcome-oriented persistence contracts shared by `decentdb` and `postgres` (Schema v4). No `database/sql` or driver imports leak outside those two packages.
+- `internal/storage/` — Outcome-oriented persistence contracts shared by `decentdb` and `postgres` (Schema v6). No `database/sql` or driver imports leak outside those two packages.
 - `internal/oidc/` — Anti-corruption adapter keeping `github.com/zitadel/oidc/v3` types isolated from the rest of the codebase.
 - `internal/directory/`, `internal/access/`, `internal/methods/`, `internal/login/`, `internal/events/` — Core domain services and transactional audit/outbox dispatcher.
 - `internal/web/` — HTTP router, Lockdown & CSRF/security middleware, Forward Auth, Two-Tier About & Security Posture DTOs, and embedded SPA (`internal/web/dist/`).
@@ -73,9 +73,9 @@ sequenceDiagram
 
     U->>PX: GET https://app.example.com/
     PX->>LP: GET /auth/forward?app=slug
-    LP-->>PX: 302 -> https://auth.example.com/login?tx=...
+    LP-->>PX: 302 -> https://auth.example.com/login#tx=<raw_ref>
     PX-->>U: Redirect to LockPin login
-    U->>LP: Authenticate + satisfy assurance policy
+    U->>LP: Exchange fragment via X-LockPin-Tx, authenticate + satisfy assurance policy
     LP-->>U: 302 -> https://app.example.com/?__lockpin_fa=<token>
     U->>PX: GET /?__lockpin_fa=<token>
     PX->>LP: GET /auth/forward?app=slug (X-Forwarded-Uri)
@@ -111,5 +111,8 @@ Presets using `RS256` require `security.enable_legacy_rs256: true` (`LOCKPIN_ENA
 - **CSRF protection:** Mutating `/api/v1/*` routes enforce `Sec-Fetch-Site: same-origin` (when present) and double-submit `X-LockPin-CSRF` matching the HMAC-signed `SameSite=Strict` cookie (`__Host-lockpin_csrf` on HTTPS).
 - **Strict headers:** `X-Content-Type-Options: nosniff`, `Referrer-Policy: no-referrer`, `X-Frame-Options: DENY`, HSTS on HTTPS, and CSP (`default-src 'self'`, `script-src 'self'`, `frame-ancestors 'none'`, `form-action 'self'`, `img-src 'self' data: https:` plus `http:` only in non-HTTPS dev mode).
 - **Zero-reconnaissance `/about`:** Unauthenticated `GET /api/about/public` exposes no versions, database engines, CIDRs, or client inventories; authenticated `GET /api/about/posture` serves `Cache-Control: no-store` live attestations.
-- **Auth-code & refresh replay defense:** PKCE is verified atomically inside `RedeemCode` before grant creation; replaying an auth code or rotated refresh token revokes the entire grant family.
+- **Auth-code & refresh replay defense:** PKCE is verified atomically inside `RedeemCode` before grant creation; replaying an auth code or rotated refresh token revokes the entire grant family. New grants and auth codes are bound to the originating `browser_sessions.id`, rebound across `RotateSession`, and revoked on logout, `end_session`, credential changes, and admin bulk revocation; schema v6 revokes legacy unbound grants/codes.
+- **Lockdown fencing & evacuation epoch:** Every auth-state mutation (`CreateSession`, `RotateSession`, `ChangePasswordAndRevokeAccess`, `CreatePendingTx`, `CreateAuthCode`, `RedeemCode`, `RotateRefreshToken`, `ConsumeInvitation`, `CreateInvitation`) is fenced against `auth_lockdown_mode`. Level 2 evacuation retires signing keys, rotates to new keys, and increments `evacuation_epoch`; LockPin stamps and verifies the `le` claim and serves JWKS with `no-store, max-age=0`.
+- **WebAuthn UV:** `VerificationRequired` is enforced for `passkey_required` applications and account/admin step-up; `pwd` in AMR never substitutes for UV.
+- **Forward Auth origin isolation:** Forward Auth applications require an absolute `launch_url` on a distinct origin from the issuer; same-origin apps are rejected, and `/auth/forward` accepts only app-scoped `__Host-lockpin_fa_<slug>` cookies (never the full IdP session cookie).
 - **No network I/O inside DB transactions:** Outbound SMTP and Telegram alerts are written to the transactional outbox and delivered asynchronously by the outbox worker (payloads purged to `{}` on delivery).

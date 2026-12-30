@@ -72,7 +72,7 @@ func newAuditTestEnv(t *testing.T, mutate func(*config.Config)) (*Server, storag
 	cfg := &config.Config{
 		Issuer:         "https://auth.example.com",
 		ListenAddr:     ":8080",
-		TrustedProxies: []string{"10.0.0.0/8"},
+		TrustedProxies: []string{"10.0.0.0/24"},
 		Security: config.SecurityConfig{
 			MasterKey:               strings.Repeat("ab", 32),
 			SessionIdleTimeout:      config.Duration(time.Hour),
@@ -385,11 +385,11 @@ func TestEvacuationEpochAndJWKSCacheControl_HIGH03(t *testing.T) {
 	srv, _, _, km, _, _, _, _, _, _ := newAuditTestEnv(t, nil)
 	h := srv.Handler()
 
-	// Normal mode JWKS cache lifetime tightened to 30s must-revalidate.
+	// Normal mode JWKS must not be cacheable across evacuation transitions.
 	req := httptest.NewRequest(http.MethodGet, "/oidc/jwks", nil)
 	w := httptest.NewRecorder()
 	h.ServeHTTP(w, req)
-	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "public, max-age=30, must-revalidate" {
+	if w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store, max-age=0" {
 		t.Fatalf("unexpected normal JWKS Cache-Control: %d %q", w.Code, w.Header().Get("Cache-Control"))
 	}
 
@@ -416,23 +416,33 @@ func TestDecentDBAndBackupPermissions_MEDIUM01_02(t *testing.T) {
 	oldUmask := syscall.Umask(0o022)
 	defer syscall.Umask(oldUmask)
 
-	dir := filepath.Join(t.TempDir(), "data")
-	if err := os.MkdirAll(dir, 0o755); err != nil {
+	// Existing overly permissive parent directory must be rejected, not chmodded.
+	sharedDir := filepath.Join(t.TempDir(), "shared")
+	if err := os.MkdirAll(sharedDir, 0o775); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(dir, 0o755)
+	_ = os.Chmod(sharedDir, 0o775)
+	sharedDB := filepath.Join(sharedDir, "lockpin.ddb")
+	if _, err := decentdb.OpenRaw(context.Background(), sharedDB); errors.Is(err, storage.ErrDecentDBDisabled) {
+		t.Skip("decentdb disabled in this build")
+	} else if err == nil {
+		t.Fatal("expected OpenRaw to reject group-writable parent directory")
+	}
+	if fi, err := os.Stat(sharedDir); err != nil || fi.Mode().Perm() != 0o775 {
+		t.Fatalf("expected shared dir permissions unchanged, got %v err=%v", fi.Mode().Perm(), err)
+	}
+
+	// Missing parent directory is created as 0700.
+	dir := filepath.Join(t.TempDir(), "data")
 	dbPath := filepath.Join(dir, "lockpin.ddb")
 	s, err := decentdb.OpenRaw(context.Background(), dbPath)
-	if errors.Is(err, storage.ErrDecentDBDisabled) {
-		t.Skip("decentdb disabled in this build")
-	}
 	if err != nil {
 		t.Fatal(err)
 	}
 	defer s.Close()
 
 	if fi, err := os.Stat(dir); err != nil || fi.Mode().Perm() != 0o700 {
-		t.Fatalf("expected db dir tightened to 0700, got %v err=%v", fi.Mode().Perm(), err)
+		t.Fatalf("expected new db dir 0700, got %v err=%v", fi.Mode().Perm(), err)
 	}
 	for _, p := range []string{dbPath, dbPath + ".wal", dbPath + ".coord", dbPath + ".lock"} {
 		fi, err := os.Stat(p)
@@ -469,7 +479,7 @@ func TestDecentDBAndBackupPermissions_MEDIUM01_02(t *testing.T) {
 
 func TestClientIPNoLeftmostFallbackOrXRealIP_MEDIUM04(t *testing.T) {
 	cfg := &config.Config{
-		TrustedProxies: []string{"10.0.0.0/8"},
+		TrustedProxies: []string{"10.0.0.0/24"},
 	}
 	if err := cfg.Validate(); err == nil {
 		// Validate requires issuer etc.; parse prefix directly instead.
@@ -489,7 +499,7 @@ func TestClientIPNoLeftmostFallbackOrXRealIP_MEDIUM04(t *testing.T) {
 	// All XFF hops trusted -> must fall back to peer IP, not leftmost entry.
 	r1 := httptest.NewRequest(http.MethodGet, "/", nil)
 	r1.RemoteAddr = "10.0.0.5:1234"
-	r1.Header.Set("X-Forwarded-For", "10.1.2.3, 10.4.5.6")
+	r1.Header.Set("X-Forwarded-For", "10.0.0.3, 10.0.0.6")
 	if got := ClientIP(r1, cfg); got != "10.0.0.5" {
 		t.Fatalf("expected peer fallback 10.0.0.5 when all XFF hops trusted, got %q", got)
 	}
@@ -531,8 +541,8 @@ func TestSessionMFATimeRejectsUPOnlyPasskey_MEDIUM05(t *testing.T) {
 	}
 }
 
-func TestSameOriginForwardAuthMintsHandoff_MEDIUM07(t *testing.T) {
-	srv, s, _, _, _, loginSvc, acc, _, _, rawInv := newAuditTestEnv(t, nil)
+func TestForwardAuthOriginAndExistingSessionHandoff_MEDIUM07(t *testing.T) {
+	srv, s, _, _, _, _, acc, _, _, rawInv := newAuditTestEnv(t, nil)
 	h := srv.Handler()
 	ctx := context.Background()
 
@@ -546,9 +556,18 @@ func TestSameOriginForwardAuthMintsHandoff_MEDIUM07(t *testing.T) {
 	idpCookie := findCookie(wEnroll, "lockpin_session")
 	p, _ := s.GetPrincipalByUsername(ctx, "fauser")
 
-	appRes, err := acc.CreateApplication(ctx, access.CreateAppInput{
+	// Same-origin forward_auth apps must be rejected to prevent IdP session cookie leakage upstream.
+	if _, err := acc.CreateApplication(ctx, access.CreateAppInput{
 		Slug: "same-origin-fa", DisplayName: "Same Origin", Mode: storage.AppModeForwardAuth,
 		LaunchURL: "https://auth.example.com/protected", AssurancePolicy: storage.AssuranceStandard,
+		Enabled: true, ActorID: p.ID, ClientIP: "127.0.0.1",
+	}); err == nil {
+		t.Fatal("expected same-origin forward_auth application creation to fail")
+	}
+
+	appRes, err := acc.CreateApplication(ctx, access.CreateAppInput{
+		Slug: "cross-origin-fa", DisplayName: "Cross Origin", Mode: storage.AppModeForwardAuth,
+		LaunchURL: "https://app.example.com/protected", AssurancePolicy: storage.AssuranceStandard,
 		Enabled: true, ActorID: p.ID, ClientIP: "127.0.0.1",
 	})
 	if err != nil {
@@ -558,18 +577,8 @@ func TestSameOriginForwardAuthMintsHandoff_MEDIUM07(t *testing.T) {
 		ApplicationID: appRes.Application.ID, PrincipalID: p.ID,
 	}, p.ID, "127.0.0.1")
 
-	// Direct /auth/forward with full IdP cookie must be rejected with 401.
-	req := httptest.NewRequest(http.MethodGet, "/auth/forward?app=same-origin-fa", nil)
-	req.RemoteAddr = "10.0.0.2:1234"
-	req.AddCookie(idpCookie)
-	w := httptest.NewRecorder()
-	h.ServeHTTP(w, req)
-	if w.Code != http.StatusUnauthorized {
-		t.Fatalf("expected 401 for same-origin forward_auth with full IdP cookie, got %d", w.Code)
-	}
-
-	// Browser HTML init starts a forward_auth tx; completing login returns __lockpin_fa handoff redirect.
-	initReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=same-origin-fa", nil)
+	// Browser HTML init on the app host redirects to IdP /login#tx=<raw> without setting a tx cookie.
+	initReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=cross-origin-fa", nil)
 	initReq.RemoteAddr = "10.0.0.2:1234"
 	initReq.Header.Set("Accept", "text/html")
 	initW := httptest.NewRecorder()
@@ -577,13 +586,37 @@ func TestSameOriginForwardAuthMintsHandoff_MEDIUM07(t *testing.T) {
 	if initW.Code != http.StatusFound {
 		t.Fatalf("expected 302 init, got %d", initW.Code)
 	}
-	txCookie := findCookie(initW, "lockpin_tx")
-	res, err := loginSvc.AuthenticatePassword(ctx, txCookie.Value, "fauser", "fa strong password", "10.0.0.2", "ua", time.Now().UTC())
-	if err != nil {
-		t.Fatalf("AuthenticatePassword failed: %v", err)
+	loc, err := url.Parse(initW.Header().Get("Location"))
+	if err != nil || !strings.HasPrefix(loc.Fragment, "tx=") {
+		t.Fatalf("expected fragment tx ref, got %q err=%v", initW.Header().Get("Location"), err)
 	}
-	if !strings.Contains(res.State.RedirectTo, "__lockpin_fa=") {
-		t.Fatalf("expected same-origin forward_auth to issue __lockpin_fa handoff, got %q", res.State.RedirectTo)
+	txRef := strings.TrimPrefix(loc.Fragment, "tx=")
+	if findCookie(initW, "lockpin_tx") != nil {
+		t.Fatal("cross-host /auth/forward must not set a tx cookie on the app host")
+	}
+
+	// Existing IdP session exchanges the raw tx ref via header and completes with a handoff redirect.
+	txReq := httptest.NewRequest(http.MethodGet, "/api/v1/auth/tx", nil)
+	txReq.RemoteAddr = "10.0.0.2:1234"
+	txReq.AddCookie(idpCookie)
+	txReq.Header.Set("X-LockPin-Tx", txRef)
+	txW := httptest.NewRecorder()
+	h.ServeHTTP(txW, txReq)
+	if txW.Code != http.StatusOK {
+		t.Fatalf("expected 200 from auth tx, got %d %s", txW.Code, txW.Body.String())
+	}
+	var txState struct {
+		Step       string `json:"step"`
+		RedirectTo string `json:"redirect_to"`
+	}
+	if err := json.Unmarshal(txW.Body.Bytes(), &txState); err != nil {
+		t.Fatal(err)
+	}
+	if txState.Step != "complete" || !strings.Contains(txState.RedirectTo, "__lockpin_fa=") {
+		t.Fatalf("expected existing-session forward_auth handoff redirect, got %+v", txState)
+	}
+	if findCookie(txW, "lockpin_tx") == nil {
+		t.Fatal("expected IdP tx cookie to be set by header exchange")
 	}
 }
 
@@ -670,5 +703,54 @@ func TestAboutPostureDuringLockdownAndBodyLimits_LOW01_02_06(t *testing.T) {
 	}
 	if !foundLockdownCheck {
 		t.Fatalf("expected degraded emergency_lockdown check during freeze, got %+v", posture.Attestations)
+	}
+}
+
+func TestAccountReauthDoesNotUpgradeNonUVPasskeySession_HIGH04(t *testing.T) {
+	srv, s, _, _, _, loginSvc, _, _, _, rawInv := newAuditTestEnv(t, nil)
+	h := srv.Handler()
+	ctx := context.Background()
+
+	wEnroll := auditCSRFReq(t, h, http.MethodPost, "/api/v1/auth/enroll", map[string]string{
+		"token": rawInv, "username": "reauth-admin", "display_name": "Reauth Admin",
+		"email": "reauth@example.com", "password": "admin strong password",
+	})
+	if wEnroll.Code != http.StatusOK {
+		t.Fatalf("enroll failed: %d %s", wEnroll.Code, wEnroll.Body.String())
+	}
+	p, err := s.GetPrincipalByUsername(ctx, "reauth-admin")
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	raw, _, err := loginSvc.CreateSession(ctx, p.ID, "local", []string{"pwd", "hwk", "be0"}, &now, nil, &now, "10.0.0.2", "ua", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sessCookie := &http.Cookie{Name: SessionCookieName(true), Value: raw}
+	wReauth := auditCSRFReq(t, h, http.MethodPost, "/api/v1/account/reauth", map[string]string{
+		"password": "admin strong password",
+	}, sessCookie)
+	if wReauth.Code != http.StatusOK {
+		t.Fatalf("reauth failed: %d %s", wReauth.Code, wReauth.Body.String())
+	}
+	newCookie := findCookie(wReauth, "lockpin_session")
+	if newCookie == nil {
+		t.Fatal("expected rotated session cookie after reauth")
+	}
+	rotated, err := s.GetSessionByTokenHash(ctx, crypto.HashTokenSHA256(newCookie.Value), time.Now().UTC().Add(time.Second))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rotated.LastMFAAt != nil {
+		t.Fatalf("password-only reauth must not establish MFA for a non-UV passkey session: %v", rotated.LastMFAAt)
+	}
+	adminReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/overview", nil)
+	adminReq.AddCookie(newCookie)
+	adminW := httptest.NewRecorder()
+	h.ServeHTTP(adminW, adminReq)
+	if adminW.Code != http.StatusForbidden {
+		t.Fatalf("expected admin step-up denial after password-only reauth, got %d %s", adminW.Code, adminW.Body.String())
 	}
 }

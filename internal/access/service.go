@@ -447,6 +447,11 @@ func (s *Service) CreateApplication(ctx context.Context, in CreateAppInput) (Cre
 	if err := ValidateApplicationSettings(app, client); err != nil {
 		return CreateAppResult{}, err
 	}
+	if app.Mode == storage.AppModeForwardAuth {
+		if err := ValidateForwardAuthOrigin(s.issuer, app.LaunchURL); err != nil {
+			return CreateAppResult{}, err
+		}
+	}
 
 	created, err := s.store.CreateApplication(ctx, app, client, in.ActorID, in.ClientIP)
 	if err != nil {
@@ -492,6 +497,11 @@ func (s *Service) UpdateApplication(ctx context.Context, app storage.Application
 	}
 	if err := ValidateApplicationSettings(app, client); err != nil {
 		return err
+	}
+	if app.Mode == storage.AppModeForwardAuth {
+		if err := ValidateForwardAuthOrigin(s.issuer, app.LaunchURL); err != nil {
+			return err
+		}
 	}
 	if client != nil {
 		for _, uri := range client.RedirectURIs {
@@ -560,6 +570,29 @@ func (s *Service) ListPortalApplications(ctx context.Context, principalID, authS
 		}
 	}
 	return out, nil
+}
+
+// ValidateForwardAuthOrigin requires forward_auth applications to use an absolute
+// http(s) launch URL on a different origin from the configured issuer so browser
+// IdP session cookies are never sent to the protected application's host.
+func ValidateForwardAuthOrigin(issuer, launchURL string) error {
+	u, err := url.Parse(strings.TrimSpace(launchURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("forward_auth launch_url must be an absolute http(s) URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return errors.New("forward_auth launch_url scheme must be http or https")
+	}
+	iu, err := url.Parse(strings.TrimSpace(issuer))
+	if err != nil || iu.Scheme == "" || iu.Host == "" {
+		return errors.New("configured issuer is invalid")
+	}
+	if strings.EqualFold(u.Scheme+"://"+u.Host, iu.Scheme+"://"+iu.Host) {
+		return errors.New("forward_auth launch_url must use a different origin from the issuer")
+	}
+	return nil
 }
 
 // ValidateLaunchURL restricts application launch_url values to empty, root-relative,

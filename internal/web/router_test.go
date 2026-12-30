@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1707,21 +1708,23 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	faReq.Header.Set("Accept", "text/html")
 	faW := httptest.NewRecorder()
 	h.ServeHTTP(faW, faReq)
-	if faW.Code != http.StatusFound || !strings.Contains(faW.Header().Get("Location"), "/login?tx=") {
-		t.Fatalf("expected redirect to /login?tx=, got %d %q", faW.Code, faW.Header().Get("Location"))
+	if faW.Code != http.StatusFound || !strings.Contains(faW.Header().Get("Location"), "/login#tx=") {
+		t.Fatalf("expected redirect to /login#tx=, got %d %q", faW.Code, faW.Header().Get("Location"))
 	}
-	var faTxCookie *http.Cookie
+	faLoc, err := url.Parse(faW.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	faTxRef := strings.TrimPrefix(faLoc.Fragment, "tx=")
+	if faTxRef == "" || faTxRef == faLoc.Fragment {
+		t.Fatalf("expected raw tx ref in location fragment, got %q", faW.Header().Get("Location"))
+	}
+	faTxCookie := &http.Cookie{Name: TxCookieName(true), Value: faTxRef}
 	var faStateCookie *http.Cookie
 	for _, c := range faW.Result().Cookies() {
-		if strings.Contains(c.Name, "lockpin_tx") {
-			faTxCookie = c
-		}
 		if strings.Contains(c.Name, "lockpin_fa_state_dash") {
 			faStateCookie = c
 		}
-	}
-	if faTxCookie == nil {
-		t.Fatal("expected tx cookie from /auth/forward")
 	}
 	if faStateCookie == nil {
 		t.Fatal("expected pre-auth state cookie from /auth/forward")
@@ -2021,7 +2024,7 @@ func TestSecurityInvariants_JWKS_CSRF_Lockout_Disabled(t *testing.T) {
 	}
 	cfg := &config.Config{
 		Issuer:         "https://auth.lab.example.com",
-		TrustedProxies: []string{"10.0.0.0/8"},
+		TrustedProxies: []string{"10.0.0.0/24"},
 		Security: config.SecurityConfig{
 			MasterKey:          strings.Repeat("ab", 32),
 			SessionIdleTimeout: config.Duration(12 * time.Hour),

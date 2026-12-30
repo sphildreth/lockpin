@@ -84,6 +84,19 @@ func TestPresetsAndEntraClaims_T17(t *testing.T) {
 	}
 
 	// Verify v2 actor != subject emits RFC 8693 act claim.
+	reservedLe := BuildTokenClaims(TokenClaimInput{
+		Issuer:    "https://auth.lab.example.com",
+		Principal: storage.Principal{ID: "sub-id", Username: "jane-test", DisplayName: "Jane Test"},
+		Groups:    []string{"devs"},
+		Mapping:   ClaimsMapping{IncludeGroups: true, GroupClaimName: "le"},
+	})
+	if _, hasLe := reservedLe["le"]; hasLe {
+		t.Fatal("reserved evacuation epoch claim le must not be overridden by custom group claim name")
+	}
+	if _, hasGroups := reservedLe["groups"]; !hasGroups {
+		t.Fatal("expected fallback to groups claim when custom name is reserved")
+	}
+
 	claimsV2 := BuildTokenClaims(TokenClaimInput{
 		Issuer:           "https://auth.lab.example.com",
 		Principal:        storage.Principal{ID: "sub-id", Username: "jane-test", DisplayName: "Jane Test"},

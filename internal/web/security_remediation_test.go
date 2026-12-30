@@ -254,7 +254,7 @@ func (o *fakeOIDC) SetEvacuationEpoch(int64) {}
 func newTestSecurityConfig(rateLimit int) *config.Config {
 	return &config.Config{
 		Issuer:         "https://auth.example.com",
-		TrustedProxies: []string{"10.0.0.0/8"},
+		TrustedProxies: []string{"10.0.0.0/24"},
 		Security: config.SecurityConfig{
 			MasterKey:          strings.Repeat("ab", 32),
 			SessionIdleTimeout: config.Duration(time.Hour),

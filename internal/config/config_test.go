@@ -109,7 +109,7 @@ storage:
 	t.Setenv("LOCKPIN_ISSUER", "https://new.example.com")
 	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "postgres")
 	t.Setenv("LOCKPIN_POSTGRES_DSN_FILE", dsnFile)
-	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "10.0.0.0/8, 172.16.0.1")
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "10.10.0.0/24, 172.16.0.1")
 	t.Setenv("LOCKPIN_MASTER_KEY", strings.Repeat("ab", 32))
 
 	cfg, err := Load(cfgPath, LoadOptions{})
@@ -441,21 +441,16 @@ func TestTrustedProxyWildcardAndSupernetValidation_MEDIUM04(t *testing.T) {
 		}
 	}
 
-	for _, bad := range []string{"0.0.0.0/0", "::/0"} {
-		if err := base(bad).Validate(); err == nil {
-			t.Fatalf("expected wildcard CIDR %q to fail Validate()", bad)
-		}
-	}
-	for _, broad := range []string{"0.0.0.0/1", "10.0.0.0/4", "::/8"} {
+	for _, broad := range []string{"0.0.0.0/0", "::/0", "0.0.0.0/1", "10.0.0.0/8", "10.0.0.0/4", "::/8"} {
 		cfg := base(broad)
-		if err := cfg.Validate(); err != nil {
-			t.Fatalf("unexpected validation error for %q: %v", broad, err)
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected overly broad CIDR %q to fail Validate()", broad)
 		}
 		if cfg.HasExplicitProxyAllowlist() {
-			t.Fatalf("expected HasExplicitProxyAllowlist() false for super-net %q", broad)
+			t.Fatalf("expected HasExplicitProxyAllowlist() false for rejected CIDR %q", broad)
 		}
 	}
-	for _, explicit := range []string{"127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "fd00::/48"} {
+	for _, explicit := range []string{"127.0.0.1/32", "10.10.0.0/24", "172.16.1.0/24", "fd00::/64"} {
 		cfg := base(explicit)
 		if err := cfg.Validate(); err != nil {
 			t.Fatalf("unexpected validation error for %q: %v", explicit, err)

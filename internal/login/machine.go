@@ -291,6 +291,19 @@ func (s *Service) evaluateNextStep(ctx context.Context, tx storage.PendingAuthTr
 	}
 
 	st.Step = StepComplete
+	if payload.Kind == TxKindForwardAuth && payload.ForwardURL != "" {
+		if sess == nil {
+			st.Step = StepIdentify
+			st.AllowedMethods = []string{"password", "passkey"}
+			return st, nil
+		}
+		redirectTo, err := s.buildCompletionRedirect(ctx, tx, payload, p, sess.AMR, sess.LastPasswordAt, sess.LastMFAAt, sess.LastWebAuthnAt, now)
+		if err != nil {
+			return TxState{}, err
+		}
+		st.RedirectTo = redirectTo
+		return st, nil
+	}
 	st.RedirectTo = s.completionRedirect(payload, tx.ID)
 	return st, nil
 }

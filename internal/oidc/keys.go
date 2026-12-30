@@ -240,9 +240,9 @@ func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) 
 	for k, v := range claims {
 		signedClaims[k] = v
 	}
-	if _, ok := signedClaims["le"]; !ok {
-		signedClaims["le"] = m.evacuationEpoch.Load()
-	}
+	// Always stamp the authoritative evacuation epoch; never trust a
+	// caller-provided value (for example, a custom group/role claim name).
+	signedClaims["le"] = m.evacuationEpoch.Load()
 
 	signerOpts := (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", lk.kid)
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: sigAlg, Key: lk.signer}, signerOpts)

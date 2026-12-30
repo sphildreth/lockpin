@@ -87,6 +87,10 @@ func forwardAuthHandler(
 			http.Error(w, "application not found or disabled", http.StatusForbidden)
 			return
 		}
+		if err := access.ValidateForwardAuthOrigin(cfg.Issuer, app.LaunchURL); err != nil {
+			http.Error(w, "invalid forward_auth application origin", http.StatusForbidden)
+			return
+		}
 
 		now := time.Now().UTC()
 		clientIP := ClientIP(r, cfg)
@@ -178,7 +182,7 @@ func forwardAuthHandler(
 					return
 				}
 				forwardURL := safeForwardReturnURL(app.LaunchURL, r, cfg)
-				rawTx, tx, err := loginSvc.StartTransaction(ctx, app.ID, login.TxPayload{
+				rawTx, _, err := loginSvc.StartTransaction(ctx, app.ID, login.TxPayload{
 					Kind:                   login.TxKindForwardAuth,
 					ForwardURL:             forwardURL,
 					ForwardAuthStateSHA256: base64.RawURLEncoding.EncodeToString(stateHash),
@@ -190,8 +194,10 @@ func forwardAuthHandler(
 					return
 				}
 				SetForwardAuthStateCookie(w, app.Slug, cfg.IsHTTPS(), rawState)
-				SetTxCookie(w, cfg.IsHTTPS(), rawTx)
-				http.Redirect(w, r, cfg.Issuer+"/login?tx="+url.QueryEscape(tx.ID), http.StatusFound)
+				// Keep the raw transaction reference in the URL fragment so it is
+				// not sent to the IdP server in request logs or Referer headers; the
+				// login SPA exchanges it via X-LockPin-Tx for a host-only IdP cookie.
+				http.Redirect(w, r, cfg.Issuer+"/login#tx="+url.QueryEscape(rawTx), http.StatusFound)
 				return
 			}
 			http.Error(w, "authentication required", http.StatusUnauthorized)

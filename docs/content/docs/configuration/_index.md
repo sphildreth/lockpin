@@ -104,8 +104,8 @@ notifications:
 | :--- | :--- | :--- | :--- | :--- | :--- |
 | `issuer` | `LOCKPIN_ISSUER` | string | — | Yes | Exact `https://` origin without trailing slash, query, or fragment. Used for OIDC discovery, cookies, and WebAuthn `RPID`/`Origin`. `http://` is permitted only on loopback (`localhost`, `127.0.0.1`, `::1`) with `--dev-insecure-localhost`. |
 | `listen_addr` | `LOCKPIN_LISTEN_ADDR` | string | `0.0.0.0:8080` | No | HTTP bind address and port. |
-| `control_socket` | `LOCKPIN_CONTROL_SOCKET` | string | `<decentdb_dir>/lockpin.ctl.sock` (DecentDB); empty (PostgreSQL) | No | Path to the `0600` Unix domain socket used for out-of-band `lockpin lockdown` commands. |
-| `trusted_proxies` | `LOCKPIN_TRUSTED_PROXIES` | list / CSV | `[]` | Recommended | CIDRs or bare IPs (normalized to `/32` or `/128`) trusted to supply `X-Forwarded-*` headers and call `/auth/forward`. Wildcards (`0.0.0.0/0`, `::/0`) and empty lists mark proxy trust as `Degraded` on `/about` and in `lockpin doctor`. |
+| `control_socket` | `LOCKPIN_CONTROL_SOCKET` | string | `<decentdb_dir>/lockpin.ctl.sock` (DecentDB); empty (PostgreSQL) | No | Path to the `0600` Unix domain socket used for out-of-band `lockpin lockdown` commands. Its parent directory must be a dedicated `0700` directory (shared system directories such as `/tmp` or `/run` are rejected). |
+| `trusted_proxies` | `LOCKPIN_TRUSTED_PROXIES` | list / CSV | `[]` | Recommended | Reverse-proxy IPs or small CIDRs trusted to supply `X-Forwarded-For` and call `/auth/forward`. Wildcards and prefixes wider than IPv4 `/24` or IPv6 `/64` are rejected by validation; empty lists degrade proxy trust on `/about` and in `lockpin doctor`. |
 | *(runtime only)* | `LOCKPIN_DEV_INSECURE_LOCALHOST` | bool | `false` | No | Same as `--dev-insecure-localhost`. Allows `http://` loopback issuer and Telegram API URL for local development only. |
 | *(runtime only)* | `LOCKPIN_EMERGENCY_LIFT_ON_BOOT` | bool | `false` | No | Same as `serve --lift-lockdown-on-boot`. One-shot failsafe that lifts active `freeze`/`evacuate` lockdown during startup. Surfaces `Degraded` on `/about` until unset. |
 
@@ -116,7 +116,7 @@ notifications:
 | `security.master_key_file` | `LOCKPIN_MASTER_KEY_FILE` | string | — | Yes* | Path to raw 32-byte or 64-character hex master key. Permissions must be `0600` or `0400`. |
 | *(env only)* | `LOCKPIN_MASTER_KEY` | string | — | Yes* | Inline master key alternative to `master_key_file`. (*At least one of file or env is required.) |
 | `security.session_idle_timeout` | `LOCKPIN_SESSION_IDLE_TIMEOUT` | duration | `12h` | No | Must be positive. Idle expiration for browser sessions. |
-| `security.session_max_lifetime` | `LOCKPIN_SESSION_MAX_LIFETIME` (fallback: `SESSION_TTL`) | duration | `168h` | No | Must be `>= session_idle_timeout`. Absolute maximum browser session lifetime. |
+| `security.session_max_lifetime` | `LOCKPIN_SESSION_MAX_LIFETIME` (fallback: `SESSION_TTL`) | duration | `168h` | No | Must be `>= session_idle_timeout`. Absolute maximum browser session lifetime; rotation preserves immutable `created_at` and caps `expires_at` at `created_at + session_max_lifetime`. |
 | `security.admin_require_mfa` | `LOCKPIN_ADMIN_REQUIRE_MFA` | bool | `true` | No | Require MFA verification for all `/api/v1/admin/*` endpoints. |
 | `security.admin_mfa_max_age` | `LOCKPIN_ADMIN_MFA_MAX_AGE` | duration | `1h` | No | Must not be negative. Maximum MFA freshness for general admin API reads. |
 | `security.admin_sensitive_mfa_max_age` | `LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE` | duration | `15m` | No | Must not be negative and must be `<= admin_mfa_max_age` (when `admin_mfa_max_age > 0`). Enforced on all mutating `/api/v1/admin/*` routes even if `admin_require_mfa` is `false`. |

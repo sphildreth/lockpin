@@ -86,9 +86,9 @@ sudo -u lockpin lockpin doctor --strict --config /etc/lockpin/lockpin.yaml
 
 Rotate active `EdDSA`, `ES256` (and opt-in `RS256`) signing keys from **Admin → Operations** (`POST /api/v1/admin/keys/rotate`).
 
-- Rotated keys remain published in JWKS during the verification grace period so relying parties can validate previously issued tokens.
+- Rotated keys remain published in JWKS during the verification grace period so relying parties can validate previously issued tokens. LockPin serves JWKS with `Cache-Control: no-store, max-age=0`; external RPs that cache keys locally must refresh them or use short access-token TTLs.
 - PostgreSQL multi-replica deployments automatically refresh signing key caches from storage.
-- Level 2 Emergency Lockdown (`evacuate`) performs immediate hard rotation and removes pre-evacuation keys from `/.well-known/jwks.json` and `/oidc/jwks`.
+- Level 2 Emergency Lockdown (`evacuate`) performs immediate hard rotation, removes pre-evacuation keys from `/.well-known/jwks.json` and `/oidc/jwks`, increments `evacuation_epoch`, and causes LockPin to reject pre-evacuation `le` tokens at its own endpoints. External relying parties that verify stateless JWTs locally cannot be force-revoked; they must refresh JWKS/use short TTLs or their own introspection policy.
 
 ## Two-Tier Security Posture (`/about`)
 
@@ -99,13 +99,13 @@ Run `lockpin doctor --strict` in automation or after configuration changes to fa
 
 ## Emergency Lockdown ("Deadbolt Mode")
 
-LockPin persists a two-stage `auth_lockdown_mode` (`normal`, `freeze`, `evacuate`) in storage, cached in memory with `1s` polling and exposed over a local `0600` Unix control socket (`<decentdb_dir>/lockpin.ctl.sock` by default on DecentDB, or `control_socket` / `LOCKPIN_CONTROL_SOCKET`).
+LockPin persists a two-stage `auth_lockdown_mode` (`normal`, `freeze`, `evacuate`), monotonic `generation`, and `evacuation_epoch` in storage, cached in memory with `1s` polling and exposed over a local `0600` Unix control socket (`<decentdb_dir>/lockpin.ctl.sock` by default on DecentDB, or `control_socket` / `LOCKPIN_CONTROL_SOCKET`). The socket parent directory must be a dedicated `0700` directory; peer credentials are verified via `SO_PEERCRED` on Linux, and socket-driven evacuations require server-side `confirm: "EVACUATE"`.
 
 | Mode | Effect |
 | :--- | :--- |
 | `normal` | Standard operation. |
 | `freeze` (Level 1) | Blocks `/login`, `/authorize`, `/token`, `/userinfo`, `/introspect`, `/auth/forward`, and `/api/v1/auth/*` with neutral `503` responses (`Retry-After: 300`, `Cache-Control: no-store`, `Pragma: no-cache`). Keeps `/healthz`, `/readyz`, `/notices`, discovery, logout, `no-store` JWKS, `/about`, and existing valid admin sessions on `/admin` available. |
-| `evacuate` (Level 2) | Applies all Level 1 blocks, atomically revokes every browser session and refresh token family, purges pending transactions and auth codes, rotates signing keys, removes pre-evacuation keys from JWKS, and blocks `/api/v1/admin/*`. |
+| `evacuate` (Level 2) | Applies all Level 1 blocks, atomically rewrites the database under the lockdown advisory lock to revoke every browser session and refresh token family (including legacy unbound grants via migration v6), purges pending transactions and auth codes, rotates signing keys, increments `evacuation_epoch`, removes pre-evacuation keys from JWKS, and blocks `/api/v1/admin/*`. All in-flight auth mutations are fenced by the same advisory lock/state check. |
 
 ### Out-of-Band CLI Recovery
 

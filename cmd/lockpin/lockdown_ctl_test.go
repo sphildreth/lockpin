@@ -23,16 +23,27 @@ import (
 func TestControlSocketHardening_MEDIUM06(t *testing.T) {
 	tmp := t.TempDir()
 	sockDir := filepath.Join(tmp, "ctl")
-	if err := os.MkdirAll(sockDir, 0o755); err != nil {
+	if err := os.MkdirAll(sockDir, 0o775); err != nil {
 		t.Fatal(err)
 	}
-	_ = os.Chmod(sockDir, 0o755)
+	_ = os.Chmod(sockDir, 0o775)
 	sockPath := filepath.Join(sockDir, "lockpin.ctl.sock")
 
-	// 1. Refuse to remove a non-socket regular file at sockPath.
+	// 1. Refuse to use/chmod an existing overly permissive parent directory.
 	if err := os.WriteFile(sockPath, []byte("keep-me"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := startLockdownControlSocket(context.Background(), sockPath, nil, nil, false); err == nil || !strings.Contains(err.Error(), "group/world-writable") {
+		t.Fatalf("expected error refusing overly permissive socket directory, got %v", err)
+	}
+	if fi, err := os.Stat(sockDir); err != nil || fi.Mode().Perm() != 0o775 {
+		t.Fatalf("expected socket dir permissions unchanged, got %v err=%v", fi.Mode().Perm(), err)
+	}
+	if err := os.Chmod(sockDir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Refuse to remove a non-socket regular file at sockPath.
 	if _, err := startLockdownControlSocket(context.Background(), sockPath, nil, nil, false); err == nil || !strings.Contains(err.Error(), "non-socket") {
 		t.Fatalf("expected error refusing to remove non-socket file, got %v", err)
 	}

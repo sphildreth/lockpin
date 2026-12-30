@@ -52,7 +52,20 @@ export function LoginPage() {
     void (async () => {
       try {
         await fetchSession();
-        const state = await apiRequest<TxState>('/api/v1/auth/tx');
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        const txRef = hashParams.get('tx') || '';
+        let state: TxState;
+        try {
+          state = txRef
+            ? await apiRequest<TxState>('/api/v1/auth/tx', {
+                headers: { 'X-LockPin-Tx': txRef },
+              })
+            : await apiRequest<TxState>('/api/v1/auth/tx');
+        } finally {
+          if (txRef) {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          }
+        }
         if (state.step === 'complete' && state.redirect_to) {
           handleRedirect(state.redirect_to);
           return;

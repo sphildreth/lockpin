@@ -1797,6 +1797,19 @@ func testLockdownFencing(t *testing.T, newStore func(t *testing.T) storage.Provi
 	}); !errors.Is(err, storage.ErrLockdownActive) {
 		t.Fatalf("expected ErrLockdownActive for ConsumeInvitation during freeze, got %v", err)
 	}
+	_, pwNewHash, _ := crypto.GenerateToken(32)
+	if err := s.ChangePasswordAndRevokeAccess(ctx, storage.ChangePasswordParams{
+		PrincipalID: p.ID,
+		Argon2Hash:  "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+		NewSession: storage.BrowserSession{
+			ID: crypto.NewUUIDv7(), TokenSHA256: pwNewHash,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		},
+		Now: now, ActorID: p.ID, ClientIP: "127.0.0.1",
+	}); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for ChangePasswordAndRevokeAccess during freeze, got %v", err)
+	}
 
 	// Admin RotateSession is allowed during freeze if old session is still active.
 	rotID := crypto.NewUUIDv7()
@@ -1838,6 +1851,12 @@ func testLockdownFencing(t *testing.T, newStore func(t *testing.T) storage.Provi
 		AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
 	}, now.Add(2*time.Second)); !errors.Is(err, storage.ErrLockdownActive) {
 		t.Fatalf("expected ErrLockdownActive for RotateSession during evacuate, got %v", err)
+	}
+	if err := s.CreateInvitation(ctx, storage.Invitation{
+		ID: crypto.NewUUIDv7(), TokenSHA256: crypto.HashTokenSHA256("inv-evac"),
+		ExpiresAt: now.Add(time.Hour),
+	}, nil, p.ID, "127.0.0.1"); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for CreateInvitation during evacuate, got %v", err)
 	}
 }
 
@@ -1932,5 +1951,36 @@ func testSessionBoundRefreshTokens(t *testing.T, newStore func(t *testing.T) sto
 	}); !errors.Is(err, storage.ErrRefreshRevoked) {
 		t.Fatalf("expected ErrRefreshRevoked after RevokeAllPrincipalGrants, got %v", err)
 	}
-	_ = s2
+
+	// Legacy unbound grant (empty session_id) must be revoked by any subject session logout.
+	legacyCodeHash := crypto.HashTokenSHA256("legacy-code")
+	legacyRTHash := crypto.HashTokenSHA256("legacy-rt")
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: legacyCodeHash, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+			AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+			Scopes: []string{"openid", "offline_access"}, AMR: []string{"pwd"}, AuthTime: now,
+			ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+		CodeSHA256: legacyCodeHash, ClientID: app.Slug, RedirectURI: "https://rp.example.com/cb",
+		Now: now, InitialRefreshHash: legacyRTHash, RefreshExpiresAt: now.Add(time.Hour),
+		GrantID: crypto.NewUUIDv7(), FamilyID: crypto.NewUUIDv7(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeSession(ctx, s2, now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+		PresentedTokenSHA256: legacyRTHash, NewTokenSHA256: crypto.HashTokenSHA256("legacy-rt2"),
+		NewExpiresAt: now.Add(time.Hour), Now: now.Add(3 * time.Second), ExpectedApplicationID: app.ID,
+	}); !errors.Is(err, storage.ErrRefreshRevoked) {
+		t.Fatalf("expected legacy unbound grant revoked by session logout, got %v", err)
+	}
 }

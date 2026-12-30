@@ -304,7 +304,7 @@ func (s *Server) buildAttestationGroups(ctx context.Context) []postureGroupDTO {
 		ID:     "jwks_rotation",
 		Label:  "JWKS Multi-Key Rotation",
 		Status: postureEnforced,
-		Detail: "Active and verify-only key overlap supported for LockPin verification (external RPs caching JWKS observe token TTL / cache max-age)",
+		Detail: "Active and verify-only key overlap supported; JWKS served no-store (external RPs verifying stateless JWTs locally must honor JWKS refresh or short token TTLs)",
 	}
 	if s.lockdown != nil && s.lockdown.KeyringDirty() {
 		jwksCheck.Status = postureDegraded
