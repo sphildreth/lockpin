@@ -84,6 +84,19 @@ func TestPresetsAndEntraClaims_T17(t *testing.T) {
 	}
 
 	// Verify v2 actor != subject emits RFC 8693 act claim.
+	reservedLe := BuildTokenClaims(TokenClaimInput{
+		Issuer:    "https://auth.lab.example.com",
+		Principal: storage.Principal{ID: "sub-id", Username: "jane-test", DisplayName: "Jane Test"},
+		Groups:    []string{"devs"},
+		Mapping:   ClaimsMapping{IncludeGroups: true, GroupClaimName: "le"},
+	})
+	if _, hasLe := reservedLe["le"]; hasLe {
+		t.Fatal("reserved evacuation epoch claim le must not be overridden by custom group claim name")
+	}
+	if _, hasGroups := reservedLe["groups"]; !hasGroups {
+		t.Fatal("expected fallback to groups claim when custom name is reserved")
+	}
+
 	claimsV2 := BuildTokenClaims(TokenClaimInput{
 		Issuer:           "https://auth.lab.example.com",
 		Principal:        storage.Principal{ID: "sub-id", Username: "jane-test", DisplayName: "Jane Test"},
@@ -112,10 +125,14 @@ func TestEvaluateAssuranceStepUp_T15(t *testing.T) {
 	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
 		t.Fatalf("expected step_up_passkey when WebAuthn stale, got %+v", res)
 	}
-	// Non-UV standalone passkey (missing "user" and "pwd") must NOT satisfy passkey_required.
+	// Non-UV passkey (even with "pwd" in AMR) must NOT satisfy passkey_required.
 	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"hwk"}}, now)
 	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
-		t.Fatalf("expected step_up_passkey when WebAuthn lacks UV/pwd, got %+v", res)
+		t.Fatalf("expected step_up_passkey when WebAuthn lacks UV, got %+v", res)
+	}
+	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"pwd", "hwk"}}, now)
+	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
+		t.Fatalf("expected step_up_passkey when password + UP-only WebAuthn lacks UV, got %+v", res)
 	}
 	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"hwk", "user"}}, now)
 	if !res.Satisfied {
@@ -201,6 +218,41 @@ func TestRedirectURIValidationAndAppCreation_T04_T12(t *testing.T) {
 	for _, bad := range []string{"javascript:alert(1)", "data:image/svg+xml,<svg/>", "//evil.example.com/x.png", "not-a-url"} {
 		if err := ValidateIconURL(bad); !errors.Is(err, ErrInvalidIconURL) {
 			t.Fatalf("expected ErrInvalidIconURL for %q, got %v", bad, err)
+		}
+	}
+}
+
+func TestValidateRedirectURIAdversarialCorpus(t *testing.T) {
+	valid := []string{
+		"https://rp.example.com/callback",
+		"https://rp.example.com:8443/cb?x=1",
+		"http://localhost/cb",
+		"http://localhost:3000/callback",
+		"http://127.0.0.1:8080/cb",
+		"http://[::1]:8080/cb",
+	}
+	for _, u := range valid {
+		if err := ValidateRedirectURI(u); err != nil {
+			t.Errorf("expected valid redirect URI %q, got %v", u, err)
+		}
+	}
+
+	invalid := []string{
+		"http://rp.example.com/callback",
+		"http://10.0.0.5/callback",
+		"http://192.168.1.10:8080/cb",
+		"https://*.example.com/cb",
+		"https://rp.example.com/cb#frag",
+		"https://user:pass@rp.example.com/cb",
+		`https://rp.example.com\evil`,
+		"javascript:alert(1)",
+		"ftp://rp.example.com/cb",
+		"/relative/cb",
+		"",
+	}
+	for _, u := range invalid {
+		if err := ValidateRedirectURI(u); !errors.Is(err, ErrInvalidRedirectURI) {
+			t.Errorf("expected ErrInvalidRedirectURI for %q, got %v", u, err)
 		}
 	}
 }

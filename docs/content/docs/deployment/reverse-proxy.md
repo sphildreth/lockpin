@@ -7,7 +7,7 @@ LockPin expects a TLS-terminating reverse proxy in front of `listen_addr` (`0.0.
 
 ## Trusted Proxies & Forwarded Headers
 
-Configure `trusted_proxies` (`LOCKPIN_TRUSTED_PROXIES`) with the exact IP addresses or CIDR ranges of your reverse proxy peers:
+Configure `trusted_proxies` (`LOCKPIN_TRUSTED_PROXIES`) with the exact IP addresses or a dedicated small CIDR range of your reverse proxy peers (IPv4 `/24`-`/32`, IPv6 `/64`-`/128`):
 
 ```yaml
 trusted_proxies:
@@ -17,7 +17,8 @@ trusted_proxies:
 
 - LockPin parses `X-Forwarded-For` right-to-left, ignoring headers from peers outside `trusted_proxies`.
 - On `GET /auth/forward`, requests from peers outside `trusted_proxies` are rejected with **`403 untrusted proxy`** whenever `trusted_proxies` is non-empty.
-- Leaving `trusted_proxies` empty or using wildcard CIDRs (`0.0.0.0/0`, `::/0`) marks proxy trust as **`Degraded: Permissive`** on `/about` and triggers a warning in `lockpin doctor`.
+- Wildcard CIDRs (`0.0.0.0/0`, `::/0`) and overly broad prefixes (wider than IPv4 `/24` or IPv6 `/64`) are rejected by configuration validation. Leaving `trusted_proxies` empty marks proxy trust as **`Degraded: Permissive`** on `/about` and triggers a warning in `lockpin doctor`. Only actual reverse-proxy peers may be listed; never list client networks.
+- `X-Real-IP` is ignored; only `X-Forwarded-For` from a trusted peer is parsed right-to-left. If every XFF hop is trusted, the TCP peer IP is used.
 
 ## TLS, Cookies, and Origin Requirements
 
@@ -123,7 +124,7 @@ server {
 ```
 
 {{< callout type="info" >}}
-When using Nginx `auth_request`, ensure `Accept: text/html` and `X-Forwarded-Method` / `X-Forwarded-Uri` are passed if you want LockPin to return a `302` redirect directly to `/login?tx=...` for browser requests.
+When using Nginx `auth_request`, ensure `Accept: text/html` and `X-Forwarded-Method` / `X-Forwarded-Uri` are passed if you want LockPin to return a `302` redirect directly to `/login#tx=<raw_ref>` for browser requests.
 {{< /callout >}}
 {{< /tab >}}
 
@@ -154,8 +155,9 @@ http:
   - `X-LockPin-User` — Canonical username
   - `X-LockPin-Email` — Principal email address
   - `X-LockPin-Groups` — Comma-separated group slugs
-- **Spoofed header stripping:** LockPin unconditionally strips inbound `X-LockPin-*`, `Remote-User`, `Remote-Email`, `Remote-Name`, and `Remote-Groups` headers before evaluating policy (and during Emergency Lockdown).
-- **Cross-host handoff:** When a user authenticates on `auth.lab.example.com` for an app on a different host (`dashboard.lab.example.com`), LockPin redirects back with a single-use `__lockpin_fa` handoff token (`forward_auth_handoff` transaction kind). `/auth/forward` consumes the token once, mints an app-scoped `__Host-lockpin_fa_<slug>` session cookie, and redirects to the clean URL with `__lockpin_fa` stripped.
-- **Session isolation:** App-scoped Forward Auth cookies cannot be used against IdP routes (`/oidc/*`), `/api/v1/*`, or other applications.
+- **Spoofed header stripping:** LockPin unconditionally strips inbound `X-LockPin-*`, `Remote-*`, `X-Remote-*`, `X-Auth-Request-*`, and `X-Forwarded-User`/`Email`/`Groups`/`Name`/`Preferred-Username`/`Preferences` headers before evaluating policy (and during Emergency Lockdown). Reverse proxies must also strip identity headers before forwarding requests upstream.
+- **Distinct origin requirement:** Forward Auth applications must use an absolute `launch_url` on an origin different from the issuer. Same-origin or relative Forward Auth applications are rejected so the browser IdP session cookie is never sent to the protected upstream app.
+- **Cross-host handoff:** When a user authenticates on `auth.lab.example.com` for an app on a different host (`dashboard.lab.example.com`), LockPin redirects to `/login#tx=<raw_ref>`; the login SPA exchanges the fragment through the `X-LockPin-Tx` header so the IdP sets its own host-only transaction cookie. After login LockPin redirects back with a single-use `__lockpin_fa` handoff token (`forward_auth_handoff` transaction kind). `/auth/forward` consumes the token once, mints an app-scoped `__Host-lockpin_fa_<slug>` session cookie, and redirects to the clean URL with `__lockpin_fa` stripped. Existing IdP sessions also complete via a handoff when visiting a Forward Auth app, never via the raw IdP session cookie.
+- **Session isolation:** `/auth/forward` accepts only app-scoped `__Host-lockpin_fa_<slug>` cookies (or a valid single-use handoff + pre-auth state cookie); the full IdP session cookie is rejected. App-scoped cookies cannot be used against IdP routes (`/oidc/*`), `/api/v1/*`, or other applications.
 - **Open-redirect protection:** Post-login redirects are bound strictly to the scheme and host of the application's registered `LaunchURL`.
 - **Upstream cookie hygiene:** Strip LockPin cookies before forwarding to upstream applications that do not need them.

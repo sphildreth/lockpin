@@ -43,7 +43,7 @@ All config-loading commands (`bootstrap`, `serve`, `migrate`, `doctor`, `lockdow
 
 ## `bootstrap`
 
-Acquires the storage lock, verifies the database is uninitialized, creates the canonical Schema v4 tables, generates master-key-encrypted `EdDSA` and `ES256` signing keys (plus `RS256` only when `security.enable_legacy_rs256` / `ENABLE_LEGACY_RS256` is enabled), creates a single-use 15-minute admin enrollment token, and prints the enrollment URL to stdout. Fails closed if the database is already initialized.
+Acquires the storage lock, verifies the database is uninitialized, creates the canonical Schema v6 tables, generates master-key-encrypted `EdDSA` and `ES256` signing keys (plus `RS256` only when `security.enable_legacy_rs256` / `ENABLE_LEGACY_RS256` is enabled), creates a single-use 15-minute admin enrollment token, and prints the enrollment URL to stdout. Fails closed if the database is already initialized.
 
 **Flags:** Shared config flags (`--config`, `--dev-insecure-localhost`).
 
@@ -72,7 +72,7 @@ lockpin serve --dev-insecure-localhost
 
 ## `migrate`
 
-Opens the configured storage provider and applies any pending forward schema migrations idempotently up to the version expected by this binary (Schema v4). Prints the previous and current schema versions.
+Opens the configured storage provider and applies any pending forward schema migrations idempotently up to the version expected by this binary (Schema v6). Prints the previous and current schema versions.
 
 **Flags:** Shared config flags (`--config`, `--dev-insecure-localhost`).
 
@@ -87,11 +87,11 @@ Runs non-destructive readiness and Security & Trust posture diagnostics:
 - Validates configuration and HTTPS issuer alignment.
 - Verifies `master_key_file` permissions (`0600` or `0400`).
 - Verifies `notifications.telegram.bot_token_file` permissions and token resolution when Telegram alerts are enabled.
-- Verifies storage connectivity, TDE status (if enabled), and schema version.
+- Verifies DecentDB dedicated directory (`0700`) and database/sidecar file (`0600`) permissions before opening storage (failing closed on group/world-writable directories or overly permissive files), storage connectivity, TDE status (if enabled), and schema version.
 - Confirms active signing keys decrypt cleanly.
 - Checks every runtime condition that can surface as `Degraded` on `/about`:
   - HTTPS transport, HSTS, `__Host-` / `Secure` cookies, and WebAuthn origin binding.
-  - Explicit non-wildcard `trusted_proxies` allowlist.
+  - Explicit `trusted_proxies` allowlist containing only reverse-proxy IPs or small prefixes (IPv4 /24-/32, IPv6 /64-/128; wildcards and wider super-nets are rejected).
   - Argon2id baseline (`m>=65536, t>=3, p>=2`).
   - Mandatory `S256` PKCE across all enabled OIDC clients.
 
@@ -195,7 +195,7 @@ Out-of-band Emergency Lockdown ("Deadbolt Mode") escape hatch operating via the 
 | `status` | Print `auth_lockdown_mode`, timestamp, actor, source, reason, active session/grant counts, active KIDs, and boot-override warning. Supports `--json`. |
 | `lift` | Restore `normal` operating mode (idempotent). |
 | `freeze` | Engage Level 1 Auth Freeze. Optional `--revoke-sessions` also revokes active sessions and refresh token families. |
-| `evacuate` | Engage Level 2 Hard Evacuation (revokes all sessions/tokens, purges pending tx/auth codes, rotates signing keys). Prompts for `EVACUATE` interactively, or requires `--yes` / `--confirm` non-interactively. |
+| `evacuate` | Engage Level 2 Hard Evacuation (revokes all sessions/tokens, purges pending tx/auth codes, rotates signing keys, increments `evacuation_epoch`). Prompts for `EVACUATE` interactively, or requires `--yes` / `--confirm` non-interactively. |
 
 **Flags:**
 

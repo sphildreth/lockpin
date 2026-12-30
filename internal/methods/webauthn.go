@@ -21,12 +21,16 @@ import (
 // ErrAuthenticatorCloned is returned when WebAuthn sign_count indicates a cloned key.
 var ErrAuthenticatorCloned = errors.New("authenticator clone warning detected")
 
+// ErrUserVerificationRequired is returned when an authenticator did not perform
+// required user verification (UV=0).
+var ErrUserVerificationRequired = errors.New("authenticator user verification (UV) is required")
+
 // WebAuthnStore is the narrow persistence contract for WebAuthn credentials.
 type WebAuthnStore interface {
 	AddWebAuthnCredential(ctx context.Context, cred storage.WebAuthnCredential, actorID, clientIP string) error
 	ListWebAuthnCredentials(ctx context.Context, principalID string) ([]storage.WebAuthnCredential, error)
 	GetWebAuthnCredentialByCredID(ctx context.Context, credID []byte) (storage.WebAuthnCredential, error)
-	UpdateWebAuthnSignCount(ctx context.Context, id string, signCount int64, backupState bool, usedAt time.Time) error
+	UpdateWebAuthnSignCount(ctx context.Context, id string, expectedOldCount, newCount int64, backupState bool, usedAt time.Time) (bool, error)
 	DeleteWebAuthnCredential(ctx context.Context, principalID, credID, actorID, clientIP string) error
 	GetPrincipalByID(ctx context.Context, id string) (storage.Principal, error)
 }
@@ -185,11 +189,21 @@ func (s *WebAuthnService) FinishRegistration(ctx context.Context, principal stor
 
 // BeginLogin starts a 2FA/step-up assertion scoped to principal's registered credentials.
 func (s *WebAuthnService) BeginLogin(ctx context.Context, principal storage.Principal) (*protocol.CredentialAssertion, string, error) {
+	return s.BeginLoginWithOptions(ctx, principal, false)
+}
+
+// BeginLoginWithOptions starts a 2FA/step-up assertion scoped to principal's
+// registered credentials, optionally requiring user verification (UV).
+func (s *WebAuthnService) BeginLoginWithOptions(ctx context.Context, principal storage.Principal, requireUV bool) (*protocol.CredentialAssertion, string, error) {
 	u, err := s.loadUser(ctx, principal)
 	if err != nil {
 		return nil, "", err
 	}
-	assertion, sessionData, err := s.wa.BeginLogin(u, webauthn.WithUserVerification(protocol.VerificationPreferred))
+	uv := protocol.VerificationPreferred
+	if requireUV {
+		uv = protocol.VerificationRequired
+	}
+	assertion, sessionData, err := s.wa.BeginLogin(u, webauthn.WithUserVerification(uv))
 	if err != nil {
 		return nil, "", err
 	}
@@ -198,6 +212,27 @@ func (s *WebAuthnService) BeginLogin(ctx context.Context, principal storage.Prin
 		return nil, "", err
 	}
 	return assertion, string(sessJSON), nil
+}
+
+func findLoadedSignCount(u *waUser, credID []byte) int64 {
+	if u == nil {
+		return 0
+	}
+	for _, c := range u.creds {
+		if len(c.ID) == len(credID) {
+			match := true
+			for i := range c.ID {
+				if c.ID[i] != credID[i] {
+					match = false
+					break
+				}
+			}
+			if match {
+				return int64(c.Authenticator.SignCount)
+			}
+		}
+	}
+	return 0
 }
 
 // FinishLogin verifies a 2FA/step-up assertion, checks clone warning, updates sign_count,
@@ -222,6 +257,11 @@ func (s *WebAuthnService) FinishLogin(ctx context.Context, principal storage.Pri
 	if cred.Authenticator.CloneWarning {
 		return storage.WebAuthnCredential{}, false, ErrAuthenticatorCloned
 	}
+	uv := parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified()
+	if sessionData.UserVerification == protocol.VerificationRequired && !uv {
+		return storage.WebAuthnCredential{}, false, ErrUserVerificationRequired
+	}
+	expectedOldCount := findLoadedSignCount(u, cred.ID)
 	stored, err := s.store.GetWebAuthnCredentialByCredID(ctx, cred.ID)
 	if err != nil {
 		return storage.WebAuthnCredential{}, false, err
@@ -229,19 +269,33 @@ func (s *WebAuthnService) FinishLogin(ctx context.Context, principal storage.Pri
 	be := parsedResponse.Response.AuthenticatorData.Flags.HasBackupEligible()
 	bs := parsedResponse.Response.AuthenticatorData.Flags.HasBackupState()
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	if err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, int64(cred.Authenticator.SignCount), bs, now); err != nil {
+	updated, err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, expectedOldCount, int64(cred.Authenticator.SignCount), bs, now)
+	if err != nil {
 		return storage.WebAuthnCredential{}, false, err
+	}
+	if !updated {
+		return storage.WebAuthnCredential{}, false, ErrAuthenticatorCloned
 	}
 	stored.SignCount = int64(cred.Authenticator.SignCount)
 	stored.BackupEligible = be
 	stored.BackupState = bs
 	stored.LastUsedAt = &now
-	return stored, parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified(), nil
+	return stored, uv, nil
 }
 
 // BeginDiscoverableLogin starts a passwordless discoverable passkey assertion.
 func (s *WebAuthnService) BeginDiscoverableLogin() (*protocol.CredentialAssertion, string, error) {
-	assertion, sessionData, err := s.wa.BeginDiscoverableLogin(webauthn.WithUserVerification(protocol.VerificationPreferred))
+	return s.BeginDiscoverableLoginWithOptions(false)
+}
+
+// BeginDiscoverableLoginWithOptions starts a passwordless discoverable passkey
+// assertion, optionally requiring user verification (UV).
+func (s *WebAuthnService) BeginDiscoverableLoginWithOptions(requireUV bool) (*protocol.CredentialAssertion, string, error) {
+	uv := protocol.VerificationPreferred
+	if requireUV {
+		uv = protocol.VerificationRequired
+	}
+	assertion, sessionData, err := s.wa.BeginDiscoverableLogin(webauthn.WithUserVerification(uv))
 	if err != nil {
 		return nil, "", err
 	}
@@ -260,6 +314,7 @@ func (s *WebAuthnService) FinishDiscoverableLogin(ctx context.Context, sessionJS
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, fmt.Errorf("invalid webauthn session: %w", err)
 	}
 	var matched storage.Principal
+	var matchedUser *waUser
 	handler := func(rawID, userHandle []byte) (webauthn.User, error) {
 		p, err := s.store.GetPrincipalByID(ctx, string(userHandle))
 		if err != nil {
@@ -268,8 +323,13 @@ func (s *WebAuthnService) FinishDiscoverableLogin(ctx context.Context, sessionJS
 		if p.Status != storage.PrincipalStatusActive {
 			return nil, storage.ErrPrincipalDisabled
 		}
+		u, err := s.loadUser(ctx, p)
+		if err != nil {
+			return nil, err
+		}
 		matched = p
-		return s.loadUser(ctx, p)
+		matchedUser = u
+		return u, nil
 	}
 	parsedResponse, err := protocol.ParseCredentialRequestResponse(r)
 	if err != nil {
@@ -282,6 +342,11 @@ func (s *WebAuthnService) FinishDiscoverableLogin(ctx context.Context, sessionJS
 	if cred.Authenticator.CloneWarning {
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, ErrAuthenticatorCloned
 	}
+	uv := parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified()
+	if sessionData.UserVerification == protocol.VerificationRequired && !uv {
+		return storage.Principal{}, storage.WebAuthnCredential{}, false, ErrUserVerificationRequired
+	}
+	expectedOldCount := findLoadedSignCount(matchedUser, cred.ID)
 	stored, err := s.store.GetWebAuthnCredentialByCredID(ctx, cred.ID)
 	if err != nil {
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, err
@@ -289,14 +354,18 @@ func (s *WebAuthnService) FinishDiscoverableLogin(ctx context.Context, sessionJS
 	be := parsedResponse.Response.AuthenticatorData.Flags.HasBackupEligible()
 	bs := parsedResponse.Response.AuthenticatorData.Flags.HasBackupState()
 	now := time.Now().UTC().Truncate(time.Microsecond)
-	if err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, int64(cred.Authenticator.SignCount), bs, now); err != nil {
+	updated, err := s.store.UpdateWebAuthnSignCount(ctx, stored.ID, expectedOldCount, int64(cred.Authenticator.SignCount), bs, now)
+	if err != nil {
 		return storage.Principal{}, storage.WebAuthnCredential{}, false, err
+	}
+	if !updated {
+		return storage.Principal{}, storage.WebAuthnCredential{}, false, ErrAuthenticatorCloned
 	}
 	stored.SignCount = int64(cred.Authenticator.SignCount)
 	stored.BackupEligible = be
 	stored.BackupState = bs
 	stored.LastUsedAt = &now
-	return matched, stored, parsedResponse.Response.AuthenticatorData.Flags.HasUserVerified(), nil
+	return matched, stored, uv, nil
 }
 
 func (s *WebAuthnService) ListCredentials(ctx context.Context, principalID string) ([]storage.WebAuthnCredential, error) {

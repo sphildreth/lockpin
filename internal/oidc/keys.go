@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"sort"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/go-jose/go-jose/v4"
@@ -43,11 +44,26 @@ type KeyManager struct {
 	issuer            string
 	enableLegacyRS256 bool
 
-	mu         sync.RWMutex
-	active     map[string]*loadedKey // alg -> active key
-	verify     map[string]*loadedKey // kid -> active or verify_only key
-	pubSet     []json.RawMessage
-	lastReload time.Time
+	mu              sync.RWMutex
+	active          map[string]*loadedKey // alg -> active key
+	verify          map[string]*loadedKey // kid -> active or verify_only key
+	pubSet          []json.RawMessage
+	lastReload      time.Time
+	evacuationEpoch atomic.Int64
+}
+
+// SetEvacuationEpoch records the latest committed Level 2 evacuation epoch so
+// SignJWT stamps new tokens and VerifyJWT rejects pre-evacuation tokens.
+func (m *KeyManager) SetEvacuationEpoch(epoch int64) {
+	if epoch < 0 {
+		epoch = 0
+	}
+	m.evacuationEpoch.Store(epoch)
+}
+
+// EvacuationEpoch returns the currently cached Level 2 evacuation epoch.
+func (m *KeyManager) EvacuationEpoch() int64 {
+	return m.evacuationEpoch.Load()
 }
 
 // SetLegacyRS256 controls whether legacy RS256 signing keys are loaded,
@@ -160,6 +176,17 @@ func (m *KeyManager) Reload(ctx context.Context, now time.Time) error {
 	return nil
 }
 
+// InvalidateKeys clears all cached signing and verification keys so token
+// signing and verification fail closed until the next successful Reload.
+func (m *KeyManager) InvalidateKeys() {
+	m.mu.Lock()
+	m.active = make(map[string]*loadedKey)
+	m.verify = make(map[string]*loadedKey)
+	m.pubSet = nil
+	m.lastReload = time.Time{}
+	m.mu.Unlock()
+}
+
 // VerifyStartup reloads keys and verifies an active EdDSA key exists (and an
 // active RS256 key when legacy RS256 is explicitly enabled).
 func (m *KeyManager) VerifyStartup(ctx context.Context) error {
@@ -209,12 +236,20 @@ func (m *KeyManager) SignJWT(alg string, claims map[string]any) (string, error) 
 		return "", fmt.Errorf("unsupported signing alg %q", lk.alg)
 	}
 
+	signedClaims := make(map[string]any, len(claims)+1)
+	for k, v := range claims {
+		signedClaims[k] = v
+	}
+	// Always stamp the authoritative evacuation epoch; never trust a
+	// caller-provided value (for example, a custom group/role claim name).
+	signedClaims["le"] = m.evacuationEpoch.Load()
+
 	signerOpts := (&jose.SignerOptions{}).WithType("JWT").WithHeader("kid", lk.kid)
 	signer, err := jose.NewSigner(jose.SigningKey{Algorithm: sigAlg, Key: lk.signer}, signerOpts)
 	if err != nil {
 		return "", fmt.Errorf("create jwt signer: %w", err)
 	}
-	return jwt.Signed(signer).Claims(claims).Serialize()
+	return jwt.Signed(signer).Claims(signedClaims).Serialize()
 }
 
 // VerifyJWT parses and verifies a compact JWT against active and verify_only keys,
@@ -263,6 +298,24 @@ func (m *KeyManager) VerifyJWT(tokenStr string) (map[string]any, error) {
 		Time:   time.Now().UTC(),
 	}); err != nil {
 		return nil, fmt.Errorf("validate jwt claims: %w", err)
+	}
+	if curEpoch := m.evacuationEpoch.Load(); curEpoch > 0 {
+		tokenEpoch := int64(-1)
+		switch v := allClaims["le"].(type) {
+		case float64:
+			tokenEpoch = int64(v)
+		case int64:
+			tokenEpoch = v
+		case int:
+			tokenEpoch = int64(v)
+		case json.Number:
+			if n, nErr := v.Int64(); nErr == nil {
+				tokenEpoch = n
+			}
+		}
+		if tokenEpoch < curEpoch {
+			return nil, errors.New("token invalidated by emergency evacuation epoch")
+		}
 	}
 	return allClaims, nil
 }

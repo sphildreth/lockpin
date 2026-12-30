@@ -179,11 +179,16 @@ func cmdLockdown(args []string, stdout, stderr io.Writer) error {
 			fmt.Fprintln(stdout, "LockPin is already in normal operating mode.")
 			return nil
 		}
+		var confirmText string
+		if sub == "evacuate" {
+			confirmText = "EVACUATE"
+		}
 		tResp, tok := callLockdownControlSocket(sockPath, lockdownCTLRequest{
 			Op:             sub,
 			Reason:         reason,
 			Actor:          actor,
 			Source:         source,
+			Confirm:        confirmText,
 			RevokeSessions: revokeSessions,
 		})
 		if tok {

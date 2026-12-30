@@ -106,7 +106,7 @@ func TestForwardAuthAndProxyTrust_T18(t *testing.T) {
 	req.Header.Set("X-Forwarded-Uri", "/metrics?tab=cpu")
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
-	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "https://auth.lab.example.com/login?tx=") {
+	if w.Code != http.StatusFound || !strings.HasPrefix(w.Header().Get("Location"), "https://auth.lab.example.com/login#tx=") {
 		t.Fatalf("expected 302 to login tx, got %d loc=%q", w.Code, w.Header().Get("Location"))
 	}
 
@@ -120,24 +120,45 @@ func TestForwardAuthAndProxyTrust_T18(t *testing.T) {
 		t.Fatalf("expected 401 for XHR miss, got %d", w.Code)
 	}
 
-	// 4. Authenticated but unauthorized principal gets 403 + denied audit event.
+	// 4. Full IdP session cookie MUST be rejected on /auth/forward (MEDIUM-07 isolation).
 	req = httptest.NewRequest(http.MethodGet, "/auth/forward?app=ai-dashboard", nil)
 	req.RemoteAddr = "10.10.0.5:4321"
 	req.Header.Set("X-LockPin-User", "spoofed")
+	req.Header.Set("X-Forwarded-User", "spoofed-xfu")
+	req.Header.Set("X-Auth-Request-User", "spoofed-xaru")
+	req.Header.Set("X-Remote-User", "spoofed-xru")
 	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: rawSess})
+	w = httptest.NewRecorder()
+	handler.ServeHTTP(w, req)
+	if w.Code != http.StatusUnauthorized || w.Header().Get("X-LockPin-User") != "" ||
+		req.Header.Get("X-Forwarded-User") != "" || req.Header.Get("X-Auth-Request-User") != "" || req.Header.Get("X-Remote-User") != "" {
+		t.Fatalf("expected 401 with stripped headers for full IdP session on /auth/forward, got %d", w.Code)
+	}
+
+	// Mint app-scoped Forward Auth session for ai-dashboard.
+	rawFASess, _, err := loginSvc.CreateSession(ctx, u.ID, login.ForwardAuthSourcePrefix+appRes.Application.ID, []string{"pwd"}, &now, nil, nil, "10.10.0.1", "test-agent", now)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 5. Authenticated (app-scoped) but unauthorized principal gets 403 + denied audit event.
+	req = httptest.NewRequest(http.MethodGet, "/auth/forward?app=ai-dashboard", nil)
+	req.RemoteAddr = "10.10.0.5:4321"
+	req.Header.Set("X-LockPin-User", "spoofed")
+	req.AddCookie(&http.Cookie{Name: ForwardAuthCookieName(true, "ai-dashboard"), Value: rawFASess})
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusForbidden || w.Header().Get("X-LockPin-User") != "" {
 		t.Fatalf("expected 403 for unauthorized user, got %d", w.Code)
 	}
 
-	// 5. Grant group access -> 200 OK with sanitized X-LockPin-* headers.
+	// 6. Grant group access -> 200 OK with sanitized X-LockPin-* headers.
 	_ = acc.UpsertGrant(ctx, storage.ApplicationGrant{
 		ApplicationID: appRes.Application.ID, GroupID: g.ID,
 	}, u.ID, "10.10.0.1")
 	req = httptest.NewRequest(http.MethodGet, "/auth/forward?app=ai-dashboard", nil)
 	req.RemoteAddr = "10.10.0.5:4321"
-	req.AddCookie(&http.Cookie{Name: "__Host-lockpin_session", Value: rawSess})
+	req.AddCookie(&http.Cookie{Name: ForwardAuthCookieName(true, "ai-dashboard"), Value: rawFASess})
 	w = httptest.NewRecorder()
 	handler.ServeHTTP(w, req)
 	if w.Code != http.StatusOK {

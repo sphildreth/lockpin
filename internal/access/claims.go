@@ -61,7 +61,7 @@ type TokenClaimInput struct {
 
 func isReservedJWTClaim(name string) bool {
 	switch name {
-	case "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "nonce", "token_use", "scope":
+	case "iss", "sub", "aud", "exp", "iat", "nbf", "jti", "nonce", "token_use", "scope", "le":
 		return true
 	default:
 		return false

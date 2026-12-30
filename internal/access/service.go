@@ -52,7 +52,7 @@ type AssuranceResult struct {
 func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now time.Time) AssuranceResult {
 	switch app.AssurancePolicy {
 	case storage.AssurancePasskeyRequired:
-		if sess.LastWebAuthnAt == nil || (!containsAMR(sess.AMR, "hwk") && !containsAMR(sess.AMR, "swk")) || (!containsAMR(sess.AMR, "user") && !containsAMR(sess.AMR, "pwd")) {
+		if sess.LastWebAuthnAt == nil || (!containsAMR(sess.AMR, "hwk") && !containsAMR(sess.AMR, "swk")) || !containsAMR(sess.AMR, "user") {
 			return AssuranceResult{Satisfied: false, RequiredStep: "step_up_passkey", Reason: "passkey_required"}
 		}
 		if app.MaxAuthAgeSeconds != nil && *app.MaxAuthAgeSeconds > 0 {
@@ -69,7 +69,7 @@ func EvaluateAssurance(app storage.Application, sess storage.BrowserSession, now
 			t := *sess.LastMFAAt
 			latest = &t
 		}
-		if sess.LastWebAuthnAt != nil && (containsAMR(sess.AMR, "user") || containsAMR(sess.AMR, "pwd")) {
+		if sess.LastWebAuthnAt != nil && containsAMR(sess.AMR, "user") {
 			if latest == nil || sess.LastWebAuthnAt.After(*latest) {
 				t := *sess.LastWebAuthnAt
 				latest = &t
@@ -193,20 +193,47 @@ func NewService(store Store, issuer string, argonParams crypto.Argon2Params) *Se
 	}
 }
 
-// ValidateRedirectURI rejects wildcards, fragments, and non-http(s) schemes.
+// IsLoopbackHost reports whether host is a loopback hostname or IP literal.
+func IsLoopbackHost(host string) bool {
+	h := strings.ToLower(strings.TrimSpace(host))
+	return h == "localhost" || h == "127.0.0.1" || h == "::1"
+}
+
+// IsSecureRedirectURI reports whether a redirect URI uses HTTPS, or HTTP strictly
+// for a loopback host (RFC 9700 / RFC 8252).
+func IsSecureRedirectURI(raw string) bool {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" {
+		return false
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "https":
+		return true
+	case "http":
+		return IsLoopbackHost(u.Hostname())
+	default:
+		return false
+	}
+}
+
+// ValidateRedirectURI rejects wildcards, fragments, userinfo, backslashes,
+// non-http(s) schemes, and non-loopback http:// redirect URIs.
 func ValidateRedirectURI(raw string) error {
-	if strings.Contains(raw, "*") {
+	if strings.Contains(raw, "*") || strings.Contains(raw, `\`) {
 		return ErrInvalidRedirectURI
 	}
 	u, err := url.Parse(raw)
-	if err != nil || u.Host == "" || u.Fragment != "" {
+	if err != nil || u.Host == "" || u.Fragment != "" || u.User != nil {
 		return ErrInvalidRedirectURI
 	}
 	scheme := strings.ToLower(u.Scheme)
-	if scheme != "https" && scheme != "http" {
-		return ErrInvalidRedirectURI
+	if scheme == "https" {
+		return nil
 	}
-	return nil
+	if scheme == "http" && IsLoopbackHost(u.Hostname()) {
+		return nil
+	}
+	return ErrInvalidRedirectURI
 }
 
 // ValidateIconURL allows empty strings, root-relative paths (not //), or http(s) URLs.
@@ -420,6 +447,11 @@ func (s *Service) CreateApplication(ctx context.Context, in CreateAppInput) (Cre
 	if err := ValidateApplicationSettings(app, client); err != nil {
 		return CreateAppResult{}, err
 	}
+	if app.Mode == storage.AppModeForwardAuth {
+		if err := ValidateForwardAuthOrigin(s.issuer, app.LaunchURL); err != nil {
+			return CreateAppResult{}, err
+		}
+	}
 
 	created, err := s.store.CreateApplication(ctx, app, client, in.ActorID, in.ClientIP)
 	if err != nil {
@@ -465,6 +497,11 @@ func (s *Service) UpdateApplication(ctx context.Context, app storage.Application
 	}
 	if err := ValidateApplicationSettings(app, client); err != nil {
 		return err
+	}
+	if app.Mode == storage.AppModeForwardAuth {
+		if err := ValidateForwardAuthOrigin(s.issuer, app.LaunchURL); err != nil {
+			return err
+		}
 	}
 	if client != nil {
 		for _, uri := range client.RedirectURIs {
@@ -533,6 +570,29 @@ func (s *Service) ListPortalApplications(ctx context.Context, principalID, authS
 		}
 	}
 	return out, nil
+}
+
+// ValidateForwardAuthOrigin requires forward_auth applications to use an absolute
+// http(s) launch URL on a different origin from the configured issuer so browser
+// IdP session cookies are never sent to the protected application's host.
+func ValidateForwardAuthOrigin(issuer, launchURL string) error {
+	u, err := url.Parse(strings.TrimSpace(launchURL))
+	if err != nil || u.Scheme == "" || u.Host == "" {
+		return errors.New("forward_auth launch_url must be an absolute http(s) URL")
+	}
+	switch strings.ToLower(u.Scheme) {
+	case "http", "https":
+	default:
+		return errors.New("forward_auth launch_url scheme must be http or https")
+	}
+	iu, err := url.Parse(strings.TrimSpace(issuer))
+	if err != nil || iu.Scheme == "" || iu.Host == "" {
+		return errors.New("configured issuer is invalid")
+	}
+	if strings.EqualFold(u.Scheme+"://"+u.Host, iu.Scheme+"://"+iu.Host) {
+		return errors.New("forward_auth launch_url must use a different origin from the issuer")
+	}
+	return nil
 }
 
 // ValidateLaunchURL restricts application launch_url values to empty, root-relative,

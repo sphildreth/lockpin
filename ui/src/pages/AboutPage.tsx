@@ -139,7 +139,7 @@ export function AboutPage() {
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
           <Group gap="sm">
-            <LockPinLogo height={32} />
+            <LockPinLogo variant="icon" height={38} />
             {session?.principal?.username && (
               <Badge variant="light">{session.principal.username}</Badge>
             )}

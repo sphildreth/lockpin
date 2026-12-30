@@ -10,6 +10,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -1472,7 +1473,7 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	loginSvc := login.NewService(s, dir, acc, pw, totpSvc, waSvc, cfg)
 	h := NewServer(ServerDeps{
 		Config: cfg, Store: s, Directory: dir, Access: acc, Login: loginSvc,
-		Passwords: pw, TOTP: totpSvc, WebAuthn: waSvc,
+		Passwords: pw, TOTP: totpSvc, WebAuthn: waSvc, Envelope: env,
 	}).Handler()
 
 	csrfTok, csrfCookie := fetchCSRF(t, h)
@@ -1707,17 +1708,26 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	faReq.Header.Set("Accept", "text/html")
 	faW := httptest.NewRecorder()
 	h.ServeHTTP(faW, faReq)
-	if faW.Code != http.StatusFound || !strings.Contains(faW.Header().Get("Location"), "/login?tx=") {
-		t.Fatalf("expected redirect to /login?tx=, got %d %q", faW.Code, faW.Header().Get("Location"))
+	if faW.Code != http.StatusFound || !strings.Contains(faW.Header().Get("Location"), "/login#tx=") {
+		t.Fatalf("expected redirect to /login#tx=, got %d %q", faW.Code, faW.Header().Get("Location"))
 	}
-	var faTxCookie *http.Cookie
+	faLoc, err := url.Parse(faW.Header().Get("Location"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	faTxRef := strings.TrimPrefix(faLoc.Fragment, "tx=")
+	if faTxRef == "" || faTxRef == faLoc.Fragment {
+		t.Fatalf("expected raw tx ref in location fragment, got %q", faW.Header().Get("Location"))
+	}
+	faTxCookie := &http.Cookie{Name: TxCookieName(true), Value: faTxRef}
+	var faStateCookie *http.Cookie
 	for _, c := range faW.Result().Cookies() {
-		if strings.Contains(c.Name, "lockpin_tx") {
-			faTxCookie = c
+		if strings.Contains(c.Name, "lockpin_fa_state_dash") {
+			faStateCookie = c
 		}
 	}
-	if faTxCookie == nil {
-		t.Fatal("expected tx cookie from /auth/forward")
+	if faStateCookie == nil {
+		t.Fatal("expected pre-auth state cookie from /auth/forward")
 	}
 
 	// Complete login on auth host -> password step stops at MFA (C1 regression check!).
@@ -1757,6 +1767,7 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	// Exchange handoff token on app host -> sets app-scoped cookie & redirects cleanly without token.
 	exchReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=dash", nil)
 	exchReq.Header.Set("Accept", "text/html")
+	exchReq.AddCookie(faStateCookie)
 	exchReq.URL.RawQuery = "app=dash&__lockpin_fa=" + strings.SplitN(faState.RedirectTo, "__lockpin_fa=", 2)[1]
 	exchW := httptest.NewRecorder()
 	h.ServeHTTP(exchW, exchReq)
@@ -1829,6 +1840,12 @@ func (a testOIDCAdapter) ActiveSigningAlgorithms() []string {
 }
 func (a testOIDCAdapter) ReloadSigningKeys(ctx context.Context) error {
 	return a.keys.Reload(ctx, time.Now().UTC())
+}
+func (a testOIDCAdapter) InvalidateKeys() {
+	a.keys.InvalidateKeys()
+}
+func (a testOIDCAdapter) SetEvacuationEpoch(epoch int64) {
+	a.keys.SetEvacuationEpoch(epoch)
 }
 
 func TestInteractiveOIDCAuthorizeLoginResumeToken(t *testing.T) {
@@ -2007,7 +2024,7 @@ func TestSecurityInvariants_JWKS_CSRF_Lockout_Disabled(t *testing.T) {
 	}
 	cfg := &config.Config{
 		Issuer:         "https://auth.lab.example.com",
-		TrustedProxies: []string{"10.0.0.0/8"},
+		TrustedProxies: []string{"10.0.0.0/24"},
 		Security: config.SecurityConfig{
 			MasterKey:          strings.Repeat("ab", 32),
 			SessionIdleTimeout: config.Duration(12 * time.Hour),
@@ -2231,12 +2248,21 @@ func TestAdminAuditExportAndPurge(t *testing.T) {
 		t.Fatalf("expected deleted=%d, got %d", expResp.Count, purgeResp.Deleted)
 	}
 
-	// Listing after purge returns [].
+	// Listing after purge contains the durable admin.audit_purged record.
 	listReq := httptest.NewRequest(http.MethodGet, "/api/v1/admin/audit", nil)
 	listReq.AddCookie(sessCookie)
 	listW := httptest.NewRecorder()
 	h.ServeHTTP(listW, listReq)
-	if listW.Code != http.StatusOK || strings.TrimSpace(listW.Body.String()) != "[]" {
-		t.Fatalf("expected empty list after purge, got %d %s", listW.Code, listW.Body.String())
+	if listW.Code != http.StatusOK {
+		t.Fatalf("expected 200 listing audit after purge, got %d %s", listW.Code, listW.Body.String())
+	}
+	var afterPurge []struct {
+		EventType string `json:"event_type"`
+	}
+	if err := json.Unmarshal(listW.Body.Bytes(), &afterPurge); err != nil {
+		t.Fatalf("decode audit after purge: %v %s", err, listW.Body.String())
+	}
+	if len(afterPurge) != 1 || afterPurge[0].EventType != "admin.audit_purged" {
+		t.Fatalf("expected 1 admin.audit_purged record after purge, got %+v", afterPurge)
 	}
 }

@@ -9,7 +9,7 @@ import (
 
 // LatestSchemaVersion is the canonical schema version implemented by both
 // storage providers.
-const LatestSchemaVersion = 4
+const LatestSchemaVersion = 6
 
 // Provider exposes LockPin's outcome-oriented persistence operations.
 // Implementations MUST keep all database/sql and driver imports private,
@@ -38,11 +38,12 @@ type Provider interface {
 
 	// Credentials
 	SetPasswordCredential(ctx context.Context, principalID, argon2Hash string, now time.Time, actorID, clientIP string) error
+	ChangePasswordAndRevokeAccess(ctx context.Context, params ChangePasswordParams) error
 	GetPasswordCredential(ctx context.Context, principalID string) (PasswordCredential, error)
 	AddWebAuthnCredential(ctx context.Context, cred WebAuthnCredential, actorID, clientIP string) error
 	ListWebAuthnCredentials(ctx context.Context, principalID string) ([]WebAuthnCredential, error)
 	GetWebAuthnCredentialByCredID(ctx context.Context, credID []byte) (WebAuthnCredential, error)
-	UpdateWebAuthnSignCount(ctx context.Context, id string, signCount int64, backupState bool, usedAt time.Time) error
+	UpdateWebAuthnSignCount(ctx context.Context, id string, expectedOldCount, newCount int64, backupState bool, usedAt time.Time) (bool, error)
 	DeleteWebAuthnCredential(ctx context.Context, principalID, credID, actorID, clientIP string) error
 	SetTOTPCredential(ctx context.Context, cred TOTPCredential, actorID, clientIP string) error
 	GetTOTPCredential(ctx context.Context, principalID string) (TOTPCredential, error)
@@ -80,10 +81,12 @@ type Provider interface {
 
 	// Browser Sessions
 	CreateSession(ctx context.Context, s BrowserSession) error
+	RotateSession(ctx context.Context, oldSessionID string, newSession BrowserSession, now time.Time) error
 	GetSessionByTokenHash(ctx context.Context, tokenSHA256 []byte, now time.Time) (BrowserSession, error)
 	UpdateSessionActivity(ctx context.Context, s BrowserSession) error
 	RevokeSession(ctx context.Context, id string, now time.Time) error
 	RevokeAllPrincipalSessions(ctx context.Context, principalID string, now time.Time) error
+	RevokeAllPrincipalAccess(ctx context.Context, principalID string, now time.Time, actorID, clientIP string) (sessionsRevoked int64, grantsRevoked int64, err error)
 	ListPrincipalSessions(ctx context.Context, principalID string, now time.Time) ([]BrowserSession, error)
 
 	// Pending Auth Transactions
@@ -91,12 +94,14 @@ type Provider interface {
 	GetPendingTxByRefHash(ctx context.Context, refSHA256 []byte, now time.Time) (PendingAuthTransaction, error)
 	UpdatePendingTx(ctx context.Context, tx PendingAuthTransaction) error
 	ConsumePendingTx(ctx context.Context, id string, now time.Time) error
+	PurgeExpiredAuthArtifacts(ctx context.Context, now time.Time, batchLimit int) (PurgeResult, error)
 
 	// OIDC Codes & Refresh Token Families
 	CreateAuthCode(ctx context.Context, params CreateAuthCodeParams) error
 	RedeemCode(ctx context.Context, params RedeemCodeParams) (RedeemedGrant, error)
 	RotateRefreshToken(ctx context.Context, params RotateRefreshTokenParams) (RotatedRefreshToken, error)
 	RevokeGrant(ctx context.Context, grantID string, now time.Time, actorID, clientIP string) error
+	RevokeAllPrincipalGrants(ctx context.Context, principalID, reason string, now time.Time) (int64, error)
 	GetGrantByID(ctx context.Context, grantID string) (OIDCGrant, error)
 
 	// Signing Keys
@@ -114,7 +119,7 @@ type Provider interface {
 	WriteAuditEvent(ctx context.Context, ev AuditEvent) error
 	ListAuditEvents(ctx context.Context, filter AuditFilter) ([]AuditEvent, error)
 	ExportAuditEvents(ctx context.Context) ([]AuditEvent, error)
-	PurgeAuditEvents(ctx context.Context) (int64, error)
+	PurgeAuditEvents(ctx context.Context, actorID, clientIP string, now time.Time) (int64, error)
 	EnqueueOutbox(ctx context.Context, msg OutboxMessage) error
 	ClaimOutboxMessages(ctx context.Context, limit int, now, lockUntil time.Time) ([]OutboxMessage, error)
 	MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error

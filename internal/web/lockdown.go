@@ -62,6 +62,7 @@ type LockdownManager struct {
 	logger             *slog.Logger
 	state              atomic.Pointer[storage.LockdownState]
 	bootOverrideActive atomic.Bool
+	keyringDirty       atomic.Bool
 }
 
 // NewLockdownManager constructs a LockdownManager initialized to normal mode.
@@ -108,9 +109,16 @@ func (m *LockdownManager) BootOverrideActive() bool {
 	return m.bootOverrideActive.Load()
 }
 
+// KeyringDirty reports whether the in-memory signing/verification keyring failed
+// to reload after a lockdown/evacuation transition and has not yet recovered.
+func (m *LockdownManager) KeyringDirty() bool {
+	return m.keyringDirty.Load()
+}
+
 // Refresh loads the persisted lockdown state from storage and updates the cache.
-// If signing keys changed externally (e.g., CLI evacuate on PostgreSQL), callers
-// can rely on Refresh reloading the OIDC key ring on transitions into/out of evacuate.
+// If signing keys changed externally (e.g., CLI evacuate on PostgreSQL), or if
+// a previous reload failed (keyringDirty), Refresh reloads the OIDC key ring
+// and fails closed (invalidating cached keys) on reload failure.
 func (m *LockdownManager) Refresh(ctx context.Context) error {
 	st, err := m.store.GetLockdownState(ctx)
 	if err != nil {
@@ -121,11 +129,22 @@ func (m *LockdownManager) Refresh(ctx context.Context) error {
 	}
 	prev := m.State()
 	m.state.Store(&st)
-	if prev.Mode != st.Mode && (st.Mode == storage.LockdownEvacuate || prev.Mode == storage.LockdownEvacuate) && m.oidc != nil {
+	if m.oidc != nil {
+		m.oidc.SetEvacuationEpoch(st.EvacuationEpoch)
+	}
+	needsReload := m.keyringDirty.Load() ||
+		st.EvacuationEpoch != prev.EvacuationEpoch ||
+		(prev.Mode != st.Mode && (st.Mode == storage.LockdownEvacuate || prev.Mode == storage.LockdownEvacuate)) ||
+		(st.Mode == storage.LockdownEvacuate && !st.UpdatedAt.Equal(prev.UpdatedAt))
+	if needsReload && m.oidc != nil {
 		if err := m.oidc.ReloadSigningKeys(ctx); err != nil {
-			m.logger.Error("CRITICAL: failed to reload signing keys after external lockdown transition",
+			m.keyringDirty.Store(true)
+			m.oidc.InvalidateKeys()
+			m.logger.Error("CRITICAL: failed to reload signing keys after external lockdown transition; verifier keys cleared",
 				"severity", "CRITICAL", "from_mode", prev.Mode, "to_mode", st.Mode, "error", err)
+			return fmt.Errorf("reload signing keys after lockdown state refresh: %w", err)
 		}
+		m.keyringDirty.Store(false)
 	}
 	return nil
 }
@@ -240,13 +259,21 @@ func (m *LockdownManager) Transition(ctx context.Context, req LockdownTransition
 
 	st := res.State
 	m.state.Store(&st)
+	if m.oidc != nil {
+		m.oidc.SetEvacuationEpoch(st.EvacuationEpoch)
+	}
 
-	if req.Mode == storage.LockdownEvacuate && m.oidc != nil {
+	needsReload := req.Mode == storage.LockdownEvacuate ||
+		(req.Mode == storage.LockdownNormal && (res.FromMode == storage.LockdownEvacuate || m.keyringDirty.Load()))
+	if needsReload && m.oidc != nil {
 		if err := m.oidc.ReloadSigningKeys(ctx); err != nil {
-			m.logger.Error("CRITICAL: failed to reload signing keys after evacuation",
-				"severity", "CRITICAL", "error", err)
-			return res, fmt.Errorf("evacuation committed but signing key reload failed: %w", err)
+			m.keyringDirty.Store(true)
+			m.oidc.InvalidateKeys()
+			m.logger.Error("CRITICAL: failed to reload signing keys after lockdown transition; verifier keys cleared",
+				"severity", "CRITICAL", "from_mode", res.FromMode, "to_mode", req.Mode, "error", err)
+			return res, fmt.Errorf("lockdown transition committed but signing key reload failed: %w", err)
 		}
+		m.keyringDirty.Store(false)
 	}
 
 	m.logger.Error("auth_lockdown_mode transition",
@@ -391,13 +418,7 @@ func (s *Server) LockdownMiddleware(next http.Handler) http.Handler {
 
 		// Strip client identity headers on forward_auth and fail closed (503).
 		if p == "/auth/forward" {
-			for k := range r.Header {
-				lk := strings.ToLower(k)
-				if strings.HasPrefix(lk, "x-lockpin-") ||
-					lk == "remote-user" || lk == "remote-email" || lk == "remote-name" || lk == "remote-groups" {
-					r.Header.Del(k)
-				}
-			}
+			stripInboundIdentityHeaders(r.Header)
 			writeLockdownAPIError(w, http.StatusServiceUnavailable)
 			return
 		}

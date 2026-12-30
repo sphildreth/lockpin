@@ -109,7 +109,7 @@ storage:
 	t.Setenv("LOCKPIN_ISSUER", "https://new.example.com")
 	t.Setenv("LOCKPIN_STORAGE_PROVIDER", "postgres")
 	t.Setenv("LOCKPIN_POSTGRES_DSN_FILE", dsnFile)
-	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "10.0.0.0/8, 172.16.0.1")
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "10.10.0.0/24, 172.16.0.1")
 	t.Setenv("LOCKPIN_MASTER_KEY", strings.Repeat("ab", 32))
 
 	cfg, err := Load(cfgPath, LoadOptions{})
@@ -415,5 +415,48 @@ func TestDecentDBEncryptConfig(t *testing.T) {
 	}
 	if !cfg.Storage.DecentDB.Encrypt {
 		t.Fatal("expected storage.decentdb.encrypt to be true")
+	}
+}
+
+func TestTrustedProxyWildcardAndSupernetValidation_MEDIUM04(t *testing.T) {
+	base := func(proxies ...string) *Config {
+		return &Config{
+			Issuer:         "https://auth.example.com",
+			ListenAddr:     ":8080",
+			TrustedProxies: proxies,
+			Security: SecurityConfig{
+				MasterKey:          strings.Repeat("ab", 32),
+				SessionIdleTimeout: Duration(time.Hour),
+				SessionMaxLifetime: Duration(24 * time.Hour),
+				PasswordMinLength:  MinPasswordMinLength,
+				Argon2MemoryKiB:    MinArgon2MemoryKiB,
+				Argon2Iterations:   MinArgon2Iterations,
+				Argon2Parallelism:  MinArgon2Parallelism,
+			},
+			Storage: StorageConfig{
+				Provider: ProviderDecentDB,
+				DecentDB: DecentDBConfig{Path: "/tmp/lockpin.ddb"},
+			},
+			Logging: LoggingConfig{Level: "info", Format: "json"},
+		}
+	}
+
+	for _, broad := range []string{"0.0.0.0/0", "::/0", "0.0.0.0/1", "10.0.0.0/8", "10.0.0.0/4", "::/8"} {
+		cfg := base(broad)
+		if err := cfg.Validate(); err == nil {
+			t.Fatalf("expected overly broad CIDR %q to fail Validate()", broad)
+		}
+		if cfg.HasExplicitProxyAllowlist() {
+			t.Fatalf("expected HasExplicitProxyAllowlist() false for rejected CIDR %q", broad)
+		}
+	}
+	for _, explicit := range []string{"127.0.0.1/32", "10.10.0.0/24", "172.16.1.0/24", "fd00::/64"} {
+		cfg := base(explicit)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected validation error for %q: %v", explicit, err)
+		}
+		if !cfg.HasExplicitProxyAllowlist() {
+			t.Fatalf("expected HasExplicitProxyAllowlist() true for explicit CIDR %q", explicit)
+		}
 	}
 }

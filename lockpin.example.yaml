@@ -3,11 +3,11 @@
 
 issuer: "https://auth.lab.example.com"   # Must be HTTPS (except explicit --dev-insecure-localhost)
 listen_addr: "0.0.0.0:8080"
-# control_socket: "/var/lib/lockpin/lockpin.ctl.sock" # Optional 0600 Unix socket for out-of-band CLI lockdown control
+# control_socket: "/var/lib/lockpin/lockpin.ctl.sock" # Optional 0600 Unix socket (parent directory must be dedicated 0700)
 
 trusted_proxies:
   - "127.0.0.1/32"
-  - "10.10.0.0/24"                       # Forwarded / X-Forwarded-* ignored outside these CIDRs
+  - "10.10.0.0/24"                       # Reverse-proxy peers only (IPv4 /24-/32, IPv6 /64-/128; wildcards rejected)
 
 security:
   master_key_file: "/run/secrets/lockpin_master.key" # Raw 32-byte or 64-char hex key (mode 0600 or 0400)
@@ -36,7 +36,7 @@ security:
 storage:
   provider: "decentdb"                   # Required: "decentdb" or "postgres" (never auto-switches)
   decentdb:
-    path: "/var/lib/lockpin/lockpin.ddb"
+    path: "/var/lib/lockpin/lockpin.ddb" # Parent directory must be dedicated 0700; files are 0600
     encrypt: false                       # Optional: enable XChaCha20-Poly1305 TDE (LOCKPIN_DECENTDB_ENCRYPT)
   postgres:
     dsn_file: "/run/secrets/lockpin_pg_dsn"

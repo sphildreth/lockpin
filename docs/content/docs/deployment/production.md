@@ -11,7 +11,8 @@ Run LockPin behind a TLS-terminating reverse proxy with an exact `https://` issu
 - [ ] `--dev-insecure-localhost` and `LOCKPIN_DEV_INSECURE_LOCALHOST` are **not** set.
 - [ ] `LOCKPIN_EMERGENCY_LIFT_ON_BOOT` and `--lift-lockdown-on-boot` are **not** set.
 - [ ] `security.master_key_file` (and `notifications.telegram.bot_token_file`, if enabled) has permissions `0600` or `0400` owned by the `lockpin` service user.
-- [ ] `trusted_proxies` lists only explicit reverse-proxy IPs/CIDRs (no empty list, no `0.0.0.0/0`, no `::/0`).
+- [ ] `trusted_proxies` lists only actual reverse-proxy IPs or small CIDRs (IPv4 `/24`-`/32`, IPv6 `/64`-`/128`; no empty list, no wildcards/overly broad prefixes, no client networks).
+- [ ] DecentDB parent directory and control-socket parent directory are dedicated `0700` directories not shared with other services.
 - [ ] Database is initialized via `lockpin bootstrap` and verified with `lockpin doctor --strict`.
 - [ ] Master key is backed up separately from database backups.
 - [ ] Break-glass local admin access remains available on relying parties such as Proxmox (`root@pam`) and Vaultwarden (`SSO_ONLY=false`).

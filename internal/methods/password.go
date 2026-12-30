@@ -19,9 +19,10 @@ type PasswordStore interface {
 
 // PasswordVerifier hashes and verifies passwords using Argon2id.
 type PasswordVerifier struct {
-	store  PasswordStore
-	params crypto.Argon2Params
-	minLen int
+	store     PasswordStore
+	params    crypto.Argon2Params
+	minLen    int
+	dummyHash string
 }
 
 // NewPasswordVerifier constructs a PasswordVerifier.
@@ -32,7 +33,8 @@ func NewPasswordVerifier(store PasswordStore, params crypto.Argon2Params, minLen
 	if minLen < 12 {
 		minLen = 12
 	}
-	return &PasswordVerifier{store: store, params: params, minLen: minLen}
+	dummy, _ := crypto.HashPassword("lockpin-dummy-password-timing-equalizer", params)
+	return &PasswordVerifier{store: store, params: params, minLen: minLen, dummyHash: dummy}
 }
 
 // Hash validates length and computes an Argon2id PHC hash outside any DB transaction.
@@ -57,6 +59,9 @@ func (p *PasswordVerifier) Verify(ctx context.Context, principalID, plaintext st
 	cred, err := p.store.GetPasswordCredential(ctx, principalID)
 	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
+			if p.dummyHash != "" {
+				_, _ = crypto.VerifyPassword(plaintext, p.dummyHash)
+			}
 			return false, nil
 		}
 		return false, err

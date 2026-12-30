@@ -48,6 +48,42 @@ func ForwardAuthCookieName(isHTTPS bool, appSlug string) string {
 	return "lockpin_fa_" + slug
 }
 
+// ForwardAuthStateCookieName returns the app-host pre-auth state cookie name
+// used to bind cross-host Forward Auth handoffs to the initiating browser.
+func ForwardAuthStateCookieName(isHTTPS bool, appSlug string) string {
+	slug := strings.ToLower(strings.TrimSpace(appSlug))
+	if isHTTPS {
+		return "__Host-lockpin_fa_state_" + slug
+	}
+	return "lockpin_fa_state_" + slug
+}
+
+// SetForwardAuthStateCookie sets a short-lived HttpOnly pre-auth state cookie on the app host.
+func SetForwardAuthStateCookie(w http.ResponseWriter, appSlug string, isHTTPS bool, rawState string) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     ForwardAuthStateCookieName(isHTTPS, appSlug),
+		Value:    rawState,
+		Path:     "/",
+		MaxAge:   600,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
+// ClearForwardAuthStateCookie expires the app-host pre-auth state cookie.
+func ClearForwardAuthStateCookie(w http.ResponseWriter, appSlug string, isHTTPS bool) {
+	http.SetCookie(w, &http.Cookie{
+		Name:     ForwardAuthStateCookieName(isHTTPS, appSlug),
+		Value:    "",
+		Path:     "/",
+		MaxAge:   -1,
+		HttpOnly: true,
+		Secure:   isHTTPS,
+		SameSite: http.SameSiteLaxMode,
+	})
+}
+
 // SetNamedSessionCookie writes a Secure (on HTTPS), HttpOnly, SameSite=Lax cookie with name.
 func SetNamedSessionCookie(w http.ResponseWriter, name string, isHTTPS bool, rawToken string, maxAgeSeconds int) {
 	http.SetCookie(w, &http.Cookie{
@@ -127,16 +163,16 @@ func IsFromTrustedProxy(r *http.Request, cfg *config.Config) bool {
 	return cfg.IsTrustedProxy(PeerIP(r))
 }
 
-// ClientIP returns the audited client IP, honoring X-Forwarded-For / X-Real-IP
-// ONLY when the immediate peer IP matches cfg.TrustedProxyPrefixes.
-// X-Forwarded-For is parsed right-to-left skipping trusted proxy hops so a
-// client-supplied leftmost address cannot spoof rate-limit buckets or audit IPs.
+// ClientIP returns the audited client IP, honoring X-Forwarded-For ONLY when
+// the immediate peer IP matches cfg.TrustedProxyPrefixes. X-Forwarded-For is
+// parsed right-to-left skipping trusted proxy hops so a client-supplied
+// leftmost address cannot spoof rate-limit buckets or audit IPs. If all hops
+// are trusted (or no untrusted hop is found), it falls back to the peer IP.
 func ClientIP(r *http.Request, cfg *config.Config) string {
 	peer := PeerIP(r)
 	if cfg.IsTrustedProxy(peer) {
 		if xff := r.Header.Get("X-Forwarded-For"); xff != "" {
 			parts := strings.Split(xff, ",")
-			var lastValid netip.Addr
 			for i := len(parts) - 1; i >= 0; i-- {
 				entry := strings.TrimSpace(parts[i])
 				if entry == "" {
@@ -147,18 +183,9 @@ func ClientIP(r *http.Request, cfg *config.Config) string {
 					break
 				}
 				addr = addr.Unmap()
-				lastValid = addr
 				if !cfg.IsTrustedProxy(addr) {
 					return addr.String()
 				}
-			}
-			if lastValid.IsValid() {
-				return lastValid.String()
-			}
-		}
-		if xri := strings.TrimSpace(r.Header.Get("X-Real-IP")); xri != "" {
-			if addr, err := netip.ParseAddr(xri); err == nil {
-				return addr.Unmap().String()
 			}
 		}
 	}

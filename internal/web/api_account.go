@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -335,7 +336,11 @@ func (s *Server) handleAccountRevokeSession(w http.ResponseWriter, r *http.Reque
 		writeAPIError(w, http.StatusNotFound, "session not found")
 		return
 	}
-	_ = s.login.RevokeSession(r.Context(), id, time.Now().UTC())
+	if err := s.login.RevokeSession(r.Context(), id, time.Now().UTC()); err != nil {
+		s.logger.Error("failed to revoke account session", "session_id", id, "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke session")
+		return
+	}
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -394,22 +399,24 @@ func (s *Server) handleAccountPassword(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	ip := ClientIP(r, s.cfg)
-	if err := s.passwords.Set(ctx, p.ID, req.NewPassword, p.ID, ip); err != nil {
-		writeAPIError(w, http.StatusBadRequest, err.Error())
+	newHash, err := s.passwords.Hash(req.NewPassword)
+	if err != nil {
+		s.writePublicAuthError(w, r, http.StatusBadRequest, "invalid new password", err)
 		return
 	}
-	if newRaw, newSess, err := s.login.RotateSession(ctx, currentSess, ip, r.UserAgent(), now); err == nil {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
-		s.revokeOtherSessions(r, p.ID, newSess.ID, now)
-	} else {
-		s.revokeOtherSessions(r, p.ID, currentSess.ID, now)
+	newRaw, _, err := s.login.ChangePassword(ctx, currentSess, newHash, p.ID, ip, r.UserAgent(), now)
+	if err != nil {
+		s.logger.Error("failed to change password and revoke access", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to update password")
+		return
 	}
+	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	s.alerts.Notify(ctx, events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "Account password changed; other sessions revoked.",
+		Detail:     "Account password changed; other sessions and OIDC refresh grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]bool{"ok": true})
@@ -428,16 +435,21 @@ func (s *Server) principalHasMFA(ctx context.Context, principalID string) (bool,
 	return len(pks) > 0, nil
 }
 
-func (s *Server) revokeOtherSessions(r *http.Request, principalID, keepSessionID string, now time.Time) {
-	sessions, err := s.store.ListPrincipalSessions(r.Context(), principalID, now)
+func (s *Server) revokeCredentialAccess(ctx context.Context, principalID, keepSessionID string, now time.Time) error {
+	sessions, err := s.store.ListPrincipalSessions(ctx, principalID, now)
 	if err != nil {
-		return
+		return err
 	}
 	for _, sess := range sessions {
-		if sess.ID != keepSessionID {
-			_ = s.store.RevokeSession(r.Context(), sess.ID, now)
+		if sess.ID == keepSessionID {
+			continue
+		}
+		if err := s.store.RevokeSession(ctx, sess.ID, now); err != nil {
+			return err
 		}
 	}
+	_, err = s.store.RevokeAllPrincipalGrants(ctx, principalID, "credential_changed", now)
+	return err
 }
 
 func (s *Server) requireFreshAccountAuth(w http.ResponseWriter, r *http.Request, sess storage.BrowserSession, p storage.Principal, now time.Time) bool {
@@ -577,12 +589,6 @@ func (s *Server) handleAccountReauth(w http.ResponseWriter, r *http.Request) {
 	}
 
 	hasHWK := sessionContainsAMR(sess.AMR, "hwk")
-	// Only allow password-only upgrade from a non-UV passkey session when TOTP is not enrolled
-	// and MFA has not previously been established on this session.
-	if verifiedPwd && hasHWK && !hasTOTP && sess.LastMFAAt == nil {
-		sess.LastMFAAt = &now
-		verifiedMFA = true
-	}
 
 	// If TOTP is enrolled and only password was sent, require TOTP as well to refresh MFA.
 	if hasTOTP && !verifiedMFA && verifiedPwd {
@@ -628,7 +634,7 @@ func (s *Server) handleAccountReauthWebAuthnBegin(w http.ResponseWriter, r *http
 	}
 	ctx := r.Context()
 	_, p, _ := s.currentSession(r)
-	assertion, sessJSON, err := s.webauthn.BeginLogin(ctx, p)
+	assertion, sessJSON, err := s.webauthn.BeginLoginWithOptions(ctx, p, true)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
@@ -760,9 +766,11 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 		sess.AMR = append(sess.AMR, "user")
 	}
 	sess.LastWebAuthnAt = &now
-	if userVerified || sessionContainsAMR(sess.AMR, "pwd") {
-		sess.LastMFAAt = &now
+	if !userVerified {
+		writeAPIError(w, http.StatusUnauthorized, methods.ErrUserVerificationRequired.Error())
+		return
 	}
+	sess.LastMFAAt = &now
 	sess.LastSeenAt = now
 	newRaw, _, err := s.login.RotateSession(ctx, sess, ip, r.UserAgent(), now)
 	if err != nil {
@@ -789,20 +797,40 @@ func (s *Server) handleAccountTOTPBegin(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusInternalServerError, "failed to generate TOTP setup")
 		return
 	}
+	if s.envelope == nil {
+		writeAPIError(w, http.StatusInternalServerError, "encryption envelope unavailable")
+		return
+	}
 	rawTx, err := s.ensureTxCookie(w, r, now)
-	if err == nil && rawTx != "" {
-		if tx, gErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now); gErr == nil {
-			var payload login.TxPayload
-			if tx.OIDCParamsJSON != "" {
-				_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
-			}
-			payload.PendingTOTPSecret = enroll.Secret
-			if b, mErr := json.Marshal(payload); mErr == nil {
-				tx.AuthenticatedPrincipalID = p.ID
-				tx.OIDCParamsJSON = string(b)
-				_ = s.store.UpdatePendingTx(r.Context(), tx)
-			}
-		}
+	if err != nil || rawTx == "" {
+		writeAPIError(w, http.StatusInternalServerError, "failed to initialize TOTP enrollment transaction")
+		return
+	}
+	tx, gErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now)
+	if gErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load TOTP enrollment transaction")
+		return
+	}
+	encSecret, encErr := s.envelope.EncryptPendingTOTP(tx.ID, p.ID, []byte(enroll.Secret))
+	if encErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to protect TOTP enrollment secret")
+		return
+	}
+	var payload login.TxPayload
+	if tx.OIDCParamsJSON != "" {
+		_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
+	}
+	payload.PendingTOTPSecret = encSecret
+	b, mErr := json.Marshal(payload)
+	if mErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to save TOTP enrollment state")
+		return
+	}
+	tx.AuthenticatedPrincipalID = p.ID
+	tx.OIDCParamsJSON = string(b)
+	if err := s.store.UpdatePendingTx(r.Context(), tx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to persist TOTP enrollment state")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"secret":        enroll.Secret,
@@ -837,11 +865,26 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 			_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
 		}
 		if payload.PendingTOTPSecret != "" {
-			if req.Secret != "" && subtle.ConstantTimeCompare([]byte(req.Secret), []byte(payload.PendingTOTPSecret)) != 1 {
+			if s.envelope == nil {
+				writeAPIError(w, http.StatusInternalServerError, "encryption envelope unavailable")
+				return
+			}
+			plainBytes, decErr := s.envelope.DecryptPendingTOTP(tx.ID, p.ID, payload.PendingTOTPSecret)
+			if decErr != nil {
+				writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction invalid")
+				return
+			}
+			plainSecret := string(plainBytes)
+			if req.Secret != "" && subtle.ConstantTimeCompare([]byte(req.Secret), []byte(plainSecret)) != 1 {
 				writeAPIError(w, http.StatusBadRequest, "TOTP secret does not match enrollment session")
 				return
 			}
-			secret = payload.PendingTOTPSecret
+			secret = plainSecret
+			payload.PendingTOTPSecret = ""
+			if b, mErr := json.Marshal(payload); mErr == nil {
+				tx.OIDCParamsJSON = string(b)
+				_ = s.store.UpdatePendingTx(r.Context(), tx)
+			}
 		}
 		if err := s.store.ConsumePendingTx(r.Context(), tx.ID, now); err != nil {
 			writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction already used")
@@ -859,19 +902,24 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 	if !sessionContainsAMR(sess.AMR, "otp") {
 		sess.AMR = append(sess.AMR, "otp")
 	}
-	if newRaw, newSess, err := s.login.RotateSession(r.Context(), sess, ip, r.UserAgent(), now); err == nil {
-		SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
-		s.revokeOtherSessions(r, p.ID, newSess.ID, now)
-	} else {
-		_ = s.store.UpdateSessionActivity(r.Context(), sess)
-		s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	newRaw, newSess, err := s.login.RotateSession(r.Context(), sess, ip, r.UserAgent(), now)
+	if err != nil {
+		s.logger.Error("failed to rotate session after TOTP confirmation", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to rotate session")
+		return
+	}
+	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, newSess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after TOTP confirmation", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
 	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "TOTP authenticator enrolled or replaced; other sessions revoked.",
+		Detail:     "TOTP authenticator enrolled or replaced; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
@@ -889,13 +937,17 @@ func (s *Server) handleAccountRegenerateRecoveryCodes(w http.ResponseWriter, r *
 		writeAPIError(w, http.StatusInternalServerError, "failed to regenerate recovery codes")
 		return
 	}
-	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, sess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after recovery code regeneration", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "Recovery codes regenerated; other sessions revoked.",
+		Detail:     "Recovery codes regenerated; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
@@ -913,7 +965,13 @@ func (s *Server) handleAccountWebAuthnBegin(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		Discoverable bool `json:"discoverable"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	creation, sessJSON, err := s.webauthn.BeginRegistration(r.Context(), p, req.Discoverable)
 	if err != nil {
 		s.logger.Warn("webauthn begin registration failed", "principal_id", p.ID, "error", err)
@@ -998,13 +1056,17 @@ func (s *Server) handleAccountWebAuthnFinish(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
-	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, sess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after passkey registration", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "New passkey registered; other sessions revoked.",
+		Detail:     "New passkey registered; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -1030,13 +1092,17 @@ func (s *Server) handleAccountWebAuthnDelete(w http.ResponseWriter, r *http.Requ
 		writeAPIError(w, http.StatusInternalServerError, "failed to remove credential")
 		return
 	}
-	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	if err := s.revokeCredentialAccess(r.Context(), p.ID, sess.ID, now); err != nil {
+		s.logger.Error("failed to revoke existing sessions/grants after passkey removal", "principal_id", p.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke existing sessions and grants")
+		return
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "Passkey removed; other sessions revoked.",
+		Detail:     "Passkey removed; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	w.WriteHeader(http.StatusNoContent)

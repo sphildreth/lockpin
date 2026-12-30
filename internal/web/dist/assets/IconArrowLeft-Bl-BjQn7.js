@@ -1,0 +1,1 @@
+import{c as e}from"./index-CR8hDEWW.js";const o=[["path",{d:"M5 12l14 0",key:"svg-0"}],["path",{d:"M5 12l6 6",key:"svg-1"}],["path",{d:"M5 12l6 -6",key:"svg-2"}]],r=e("outline","arrow-left","ArrowLeft",o);export{r as I};

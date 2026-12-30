@@ -343,7 +343,7 @@ export function AccountPage() {
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
           <Group gap="sm">
-            <LockPinLogo height={32} />
+            <LockPinLogo variant="icon" height={38} />
             <Badge variant="light">{session?.principal?.username}</Badge>
           </Group>
           <Group gap="xs">

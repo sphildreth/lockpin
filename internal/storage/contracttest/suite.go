@@ -981,7 +981,7 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		if exported[0].OccurredAt.Before(exported[1].OccurredAt) {
 			t.Fatalf("expected exported audit events ordered newest first, got %v before %v", exported[0].OccurredAt, exported[1].OccurredAt)
 		}
-		deleted, err := s.PurgeAuditEvents(ctx)
+		deleted, err := s.PurgeAuditEvents(ctx, "actor-purge-test", "127.0.0.1", now.Add(time.Minute))
 		if err != nil {
 			t.Fatalf("PurgeAuditEvents failed: %v", err)
 		}
@@ -992,17 +992,45 @@ func Run(t *testing.T, newStore func(t *testing.T) storage.Provider) {
 		if err != nil {
 			t.Fatalf("ExportAuditEvents after purge failed: %v", err)
 		}
-		if len(after) != 0 {
-			t.Fatalf("expected 0 audit events after purge, got %d", len(after))
+		if len(after) != 1 || after[0].EventType != "admin.audit_purged" || after[0].ActorPrincipalID != "actor-purge-test" {
+			t.Fatalf("expected durable admin.audit_purged event after purge, got %+v", after)
 		}
 		listed, err := s.ListAuditEvents(ctx, storage.AuditFilter{Limit: 10})
-		if err != nil || len(listed) != 0 {
-			t.Fatalf("expected 0 listed audit events after purge, got %d err=%v", len(listed), err)
+		if err != nil || len(listed) != 1 || listed[0].EventType != "admin.audit_purged" {
+			t.Fatalf("expected 1 admin.audit_purged listed audit event after purge, got %+v err=%v", listed, err)
 		}
 	})
 
 	t.Run("EmergencyLockdown", func(t *testing.T) {
 		testEmergencyLockdown(t, newStore)
+	})
+
+	t.Run("ConcurrentRefreshReplayRace_HIGH01", func(t *testing.T) {
+		testConcurrentRefreshReplayRace(t, newStore)
+	})
+
+	t.Run("PasswordChangeAndRevokeAllGrants_HIGH02", func(t *testing.T) {
+		testPasswordChangeAndRevokeAllGrants(t, newStore)
+	})
+
+	t.Run("LockdownFencing_HIGH01", func(t *testing.T) {
+		testLockdownFencing(t, newStore)
+	})
+
+	t.Run("SessionBoundRefreshTokens_HIGH02", func(t *testing.T) {
+		testSessionBoundRefreshTokens(t, newStore)
+	})
+
+	t.Run("RotateSessionAtomicity_MEDIUM04", func(t *testing.T) {
+		testRotateSessionAtomicity(t, newStore)
+	})
+
+	t.Run("WebAuthnSignCountConditional_MEDIUM02", func(t *testing.T) {
+		testWebAuthnSignCountConditional(t, newStore)
+	})
+
+	t.Run("PurgeExpiredAuthArtifacts_HIGH03", func(t *testing.T) {
+		testPurgeExpiredAuthArtifacts(t, newStore)
 	})
 }
 
@@ -1316,5 +1344,643 @@ func testEmergencyLockdown(t *testing.T, newStore func(t *testing.T) storage.Pro
 	audits, err := s.ListAuditEvents(ctx, storage.AuditFilter{EventType: "security.lockdown_changed", Limit: 10})
 	if err != nil || len(audits) != 3 {
 		t.Fatalf("expected 3 security.lockdown_changed audit events, got %d err=%v", len(audits), err)
+	}
+}
+
+func testConcurrentRefreshReplayRace(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	p := createTestPrincipal(t, ctx, s, "race-user", now)
+	app := createTestApp(t, ctx, s, "race-app", now)
+
+	for trial := 0; trial < 20; trial++ {
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, rtHash, _ := crypto.GenerateToken(32)
+		grantID := crypto.NewUUIDv7()
+		familyID := crypto.NewUUIDv7()
+
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+				AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+				Scopes: []string{"openid", "offline_access"}, AMR: []string{"pwd"},
+				AuthTime: now, ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatalf("trial %d CreateAuthCode: %v", trial, err)
+		}
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: "race-app", RedirectURI: "https://rp.example.com/cb",
+			Now: now, InitialRefreshHash: rtHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: grantID, FamilyID: familyID,
+		}); err != nil {
+			t.Fatalf("trial %d RedeemCode: %v", trial, err)
+		}
+
+		_, newHashA, _ := crypto.GenerateToken(32)
+		_, newHashB, _ := crypto.GenerateToken(32)
+		start := make(chan struct{})
+		type result struct {
+			err  error
+			hash []byte
+		}
+		resCh := make(chan result, 2)
+		for _, nh := range [][]byte{newHashA, newHashB} {
+			go func(nextHash []byte) {
+				<-start
+				_, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+					PresentedTokenSHA256:  rtHash,
+					NewTokenSHA256:        nextHash,
+					NewExpiresAt:          now.Add(time.Hour),
+					Now:                   now.Add(time.Millisecond),
+					ClientIP:              "127.0.0.1",
+					ExpectedApplicationID: app.ID,
+				})
+				resCh <- result{err: err, hash: nextHash}
+			}(nh)
+		}
+		close(start)
+
+		r1 := <-resCh
+		r2 := <-resCh
+		var wins, reuses int
+		var winningHash []byte
+		for _, r := range []result{r1, r2} {
+			switch {
+			case r.err == nil:
+				wins++
+				winningHash = r.hash
+			case errors.Is(r.err, storage.ErrRefreshReuseDetected):
+				reuses++
+			default:
+				t.Fatalf("trial %d unexpected RotateRefreshToken error: %v", trial, r.err)
+			}
+		}
+		if wins != 1 || reuses != 1 {
+			t.Fatalf("trial %d expected 1 win and 1 ErrRefreshReuseDetected, got wins=%d reuses=%d (r1=%v r2=%v)", trial, wins, reuses, r1.err, r2.err)
+		}
+		g, err := s.GetGrantByID(ctx, grantID)
+		if err != nil {
+			t.Fatalf("trial %d GetGrantByID: %v", trial, err)
+		}
+		if g.RevokedAt == nil {
+			t.Fatalf("trial %d expected grant family %s to be revoked after parallel replay", trial, familyID)
+		}
+		_, followHash, _ := crypto.GenerateToken(32)
+		if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+			PresentedTokenSHA256:  winningHash,
+			NewTokenSHA256:        followHash,
+			NewExpiresAt:          now.Add(time.Hour),
+			Now:                   now.Add(2 * time.Millisecond),
+			ClientIP:              "127.0.0.1",
+			ExpectedApplicationID: app.ID,
+		}); !errors.Is(err, storage.ErrRefreshRevoked) {
+			t.Fatalf("trial %d expected winner token to fail with ErrRefreshRevoked, got %v", trial, err)
+		}
+	}
+}
+
+func testPasswordChangeAndRevokeAllGrants(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	p := createTestPrincipal(t, ctx, s, "pw-user", now)
+	app := createTestApp(t, ctx, s, "pw-app", now)
+
+	makeSession := func(id string) (storage.BrowserSession, []byte) {
+		_, tokHash, _ := crypto.GenerateToken(32)
+		return storage.BrowserSession{
+			ID: id, TokenSHA256: tokHash, SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+			AuthSource: "local", AMR: []string{"pwd"}, LastSeenAt: now, ExpiresAt: now.Add(time.Hour),
+			IPAddr: "127.0.0.1", UserAgent: "test",
+		}, tokHash
+	}
+	issueGrant := func() (string, []byte) {
+		_, codeHash, _ := crypto.GenerateToken(32)
+		_, rtHash, _ := crypto.GenerateToken(32)
+		gid := crypto.NewUUIDv7()
+		fid := crypto.NewUUIDv7()
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID, SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+				AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+				Scopes: []string{"openid", "offline_access"}, AMR: []string{"pwd"},
+				AuthTime: now, ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: "pw-app", RedirectURI: "https://rp.example.com/cb",
+			Now: now, InitialRefreshHash: rtHash, RefreshExpiresAt: now.Add(time.Hour),
+			ClientIP: "127.0.0.1", GrantID: gid, FamilyID: fid,
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return gid, rtHash
+	}
+
+	oldSess, oldHash := makeSession(crypto.NewUUIDv7())
+	if err := s.CreateSession(ctx, oldSess); err != nil {
+		t.Fatal(err)
+	}
+	newSess, newHash := makeSession(crypto.NewUUIDv7())
+	gid1, _ := issueGrant()
+
+	if err := s.ChangePasswordAndRevokeAccess(ctx, storage.ChangePasswordParams{
+		PrincipalID: p.ID,
+		Argon2Hash:  "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+		NewSession:  newSess,
+		Now:         now.Add(time.Second),
+		ActorID:     p.ID,
+		ClientIP:    "127.0.0.1",
+	}); err != nil {
+		t.Fatalf("ChangePasswordAndRevokeAccess: %v", err)
+	}
+	if _, err := s.GetSessionByTokenHash(ctx, oldHash, now.Add(2*time.Second)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected old session revoked after password change, got %v", err)
+	}
+	if _, err := s.GetSessionByTokenHash(ctx, newHash, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("expected new session valid after password change, got %v", err)
+	}
+	if g, err := s.GetGrantByID(ctx, gid1); err != nil || g.RevokedAt == nil {
+		t.Fatalf("expected grant revoked after password change, got g=%+v err=%v", g, err)
+	}
+
+	// Admin bulk revoke-all must revoke both sessions and grants.
+	gid2, _ := issueGrant()
+	sr, gr, err := s.RevokeAllPrincipalAccess(ctx, p.ID, now.Add(3*time.Second), p.ID, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("RevokeAllPrincipalAccess: %v", err)
+	}
+	if sr != 1 || gr != 1 {
+		t.Fatalf("expected 1 session and 1 grant revoked, got sr=%d gr=%d", sr, gr)
+	}
+	if _, err := s.GetSessionByTokenHash(ctx, newHash, now.Add(4*time.Second)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected session revoked after RevokeAllPrincipalAccess, got %v", err)
+	}
+	if g, err := s.GetGrantByID(ctx, gid2); err != nil || g.RevokedAt == nil {
+		t.Fatalf("expected grant revoked after RevokeAllPrincipalAccess, got g=%+v err=%v", g, err)
+	}
+}
+
+func testRotateSessionAtomicity(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	p := createTestPrincipal(t, ctx, s, "rot-user", now)
+
+	_, oldHash, _ := crypto.GenerateToken(32)
+	oldSess := storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: oldHash, SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+		AuthSource: "local", AMR: []string{"pwd"}, LastSeenAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	if err := s.CreateSession(ctx, oldSess); err != nil {
+		t.Fatal(err)
+	}
+	_, newHash, _ := crypto.GenerateToken(32)
+	newSess := storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: newHash, SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+		AuthSource: "local", AMR: []string{"pwd", "otp"}, LastSeenAt: now.Add(time.Second), ExpiresAt: now.Add(time.Hour),
+	}
+	if err := s.RotateSession(ctx, oldSess.ID, newSess, now.Add(time.Second)); err != nil {
+		t.Fatalf("RotateSession: %v", err)
+	}
+	if _, err := s.GetSessionByTokenHash(ctx, oldHash, now.Add(2*time.Second)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected old session revoked after RotateSession, got %v", err)
+	}
+	if _, err := s.GetSessionByTokenHash(ctx, newHash, now.Add(2*time.Second)); err != nil {
+		t.Fatalf("expected new session valid after RotateSession, got %v", err)
+	}
+}
+
+func testWebAuthnSignCountConditional(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	p := createTestPrincipal(t, ctx, s, "wa-user", now)
+
+	cred := storage.WebAuthnCredential{
+		ID: crypto.NewUUIDv7(), PrincipalID: p.ID, Name: "Key",
+		CredentialID: []byte("cred-1"), PublicKeyCBOR: []byte("pk"), AAGUID: []byte("aaguid"),
+		SignCount: 0, CreatedAt: now,
+	}
+	if err := s.AddWebAuthnCredential(ctx, cred, p.ID, "127.0.0.1"); err != nil {
+		t.Fatal(err)
+	}
+	// Zero -> zero is permitted for non-incrementing authenticators.
+	ok, err := s.UpdateWebAuthnSignCount(ctx, cred.ID, 0, 0, false, now.Add(time.Second))
+	if err != nil || !ok {
+		t.Fatalf("expected 0->0 update to succeed, got ok=%v err=%v", ok, err)
+	}
+	// Concurrent 0 -> 10: exactly one wins.
+	start := make(chan struct{})
+	var wins, losses atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 4; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			<-start
+			updated, uerr := s.UpdateWebAuthnSignCount(ctx, cred.ID, 0, 10, false, now.Add(2*time.Second))
+			if uerr != nil {
+				t.Errorf("unexpected error: %v", uerr)
+				return
+			}
+			if updated {
+				wins.Add(1)
+			} else {
+				losses.Add(1)
+			}
+		}()
+	}
+	close(start)
+	wg.Wait()
+	if wins.Load() != 1 || losses.Load() != 3 {
+		t.Fatalf("expected 1 win and 3 losses on signCount race, got wins=%d losses=%d", wins.Load(), losses.Load())
+	}
+	// Equal nonzero or backward update rejected.
+	if ok, err := s.UpdateWebAuthnSignCount(ctx, cred.ID, 10, 10, false, now.Add(3*time.Second)); err != nil || ok {
+		t.Fatalf("expected equal nonzero 10->10 rejected, got ok=%v err=%v", ok, err)
+	}
+	if ok, err := s.UpdateWebAuthnSignCount(ctx, cred.ID, 10, 5, false, now.Add(3*time.Second)); err != nil || ok {
+		t.Fatalf("expected backward 10->5 rejected, got ok=%v err=%v", ok, err)
+	}
+	// Monotonic advance succeeds.
+	if ok, err := s.UpdateWebAuthnSignCount(ctx, cred.ID, 10, 11, true, now.Add(4*time.Second)); err != nil || !ok {
+		t.Fatalf("expected monotonic 10->11 accepted, got ok=%v err=%v", ok, err)
+	}
+}
+
+func testPurgeExpiredAuthArtifacts(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+	p := createTestPrincipal(t, ctx, s, "janitor-user", now)
+	app := createTestApp(t, ctx, s, "janitor-app", now)
+
+	// 3 expired pending transactions + 1 live.
+	for i := 0; i < 3; i++ {
+		_, h, _ := crypto.GenerateToken(32)
+		if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+			ID: crypto.NewUUIDv7(), TxRefSHA256: h, OIDCParamsJSON: "{}", ExpiresAt: now.Add(-time.Minute),
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	_, liveTxHash, _ := crypto.GenerateToken(32)
+	liveTxID := crypto.NewUUIDv7()
+	if err := s.CreatePendingTx(ctx, storage.PendingAuthTransaction{
+		ID: liveTxID, TxRefSHA256: liveTxHash, OIDCParamsJSON: "{}", ExpiresAt: now.Add(10 * time.Minute),
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2 expired auth codes + 1 live.
+	for i := 0; i < 2; i++ {
+		_, ch, _ := crypto.GenerateToken(32)
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: ch, ApplicationID: app.ID, SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+				AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+				Scopes: []string{"openid"}, AMR: []string{"pwd"},
+				AuthTime: now.Add(-time.Hour), ExpiresAt: now.Add(-time.Minute),
+			},
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Bounded batch of 2 deletes only 2 expired pending tx.
+	res1, err := s.PurgeExpiredAuthArtifacts(ctx, now, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res1.PendingTxDeleted != 2 || res1.AuthCodesDeleted != 2 {
+		t.Fatalf("unexpected first bounded purge result: %+v", res1)
+	}
+	res2, err := s.PurgeExpiredAuthArtifacts(ctx, now, 10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res2.PendingTxDeleted != 1 || res2.AuthCodesDeleted != 0 {
+		t.Fatalf("unexpected second purge result: %+v", res2)
+	}
+	// Live transaction still present.
+	if _, err := s.GetPendingTxByRefHash(ctx, liveTxHash, now); err != nil {
+		t.Fatalf("expected live pending tx preserved, got %v", err)
+	}
+}
+
+func createTestPrincipal(t *testing.T, ctx context.Context, s storage.Provider, username string, now time.Time) storage.Principal {
+	t.Helper()
+	pid := crypto.NewUUIDv7()
+	p, err := s.CreatePrincipal(ctx, storage.CreatePrincipalParams{
+		Principal: storage.Principal{
+			ID: pid, Kind: storage.PrincipalKindHuman, Username: username,
+			DisplayName: username, Email: username + "@example.com",
+			Status: storage.PrincipalStatusActive, CreatedAt: now, UpdatedAt: now,
+		},
+		Identity: storage.PrincipalIdentity{
+			ID: crypto.NewUUIDv7(), PrincipalID: pid, Provider: "local", ExternalSubject: pid, LinkedAt: now,
+		},
+		ClientIP: "127.0.0.1",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func createTestApp(t *testing.T, ctx context.Context, s storage.Provider, slug string, now time.Time) storage.Application {
+	t.Helper()
+	appID := crypto.NewUUIDv7()
+	app, err := s.CreateApplication(ctx, storage.Application{
+		ID: appID, Slug: slug, DisplayName: slug, Mode: storage.AppModeOIDC,
+		AssurancePolicy:       storage.AssuranceStandard,
+		AllowedPrincipalKinds: []string{storage.PrincipalKindHuman},
+		AllowedAuthSources:    []string{"local"},
+		Enabled:               true, CreatedAt: now, UpdatedAt: now,
+	}, &storage.OIDCClient{
+		ApplicationID: appID, ClientID: slug, ClientType: "public",
+		RedirectURIs: []string{"https://rp.example.com/cb"},
+		GrantTypes:   []string{"authorization_code", "refresh_token"},
+		RequirePKCE:  false, SigningAlg: "EdDSA",
+		AccessTokenTTLSeconds: 900, RefreshTokenTTLSeconds: 3600,
+	}, "", "127.0.0.1")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return app
+}
+
+func testLockdownFencing(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	t.Helper()
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	p := createTestPrincipal(t, ctx, s, "fence-user", now)
+	app := createTestApp(t, ctx, s, "fence-app", now)
+
+	_, s1Hash, _ := crypto.GenerateToken(32)
+	s1 := storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: s1Hash,
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+		AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}
+	if err := s.CreateSession(ctx, s1); err != nil {
+		t.Fatalf("CreateSession before freeze failed: %v", err)
+	}
+
+	_, codeHash, _ := crypto.GenerateToken(32)
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: codeHash, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, SessionID: s1.ID,
+			AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+			Scopes: []string{"openid"}, AMR: []string{"pwd"}, AuthTime: now,
+			ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatalf("CreateAuthCode before freeze failed: %v", err)
+	}
+
+	// Freeze without revoking sessions: normal auth mutations fenced, RotateSession allowed.
+	fRes, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownFreeze, Reason: "fencing test", Actor: "test", Source: "unit", Now: now,
+	})
+	if err != nil {
+		t.Fatalf("freeze failed: %v", err)
+	}
+	if fRes.State.Generation <= 0 {
+		t.Fatalf("expected generation > 0 after freeze, got %d", fRes.State.Generation)
+	}
+	_, s2Hash, _ := crypto.GenerateToken(32)
+	if err := s.CreateSession(ctx, storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: s2Hash,
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+		AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for CreateSession during freeze, got %v", err)
+	}
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: crypto.HashTokenSHA256("other-code"), ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, SessionID: s1.ID,
+			AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+			Scopes: []string{"openid"}, AMR: []string{"pwd"}, AuthTime: now,
+			ExpiresAt: now.Add(time.Minute),
+		},
+	}); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for CreateAuthCode during freeze, got %v", err)
+	}
+	if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+		CodeSHA256: codeHash, ClientID: app.Slug, RedirectURI: "https://rp.example.com/cb",
+		Now: now, InitialRefreshHash: crypto.HashTokenSHA256("rt-1"), RefreshExpiresAt: now.Add(time.Hour),
+	}); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for RedeemCode during freeze, got %v", err)
+	}
+	if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+		PresentedTokenSHA256: crypto.HashTokenSHA256("rt-1"), NewTokenSHA256: crypto.HashTokenSHA256("rt-2"),
+		NewExpiresAt: now.Add(time.Hour), Now: now, ExpectedApplicationID: app.ID,
+	}); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for RotateRefreshToken during freeze, got %v", err)
+	}
+	if _, err := s.ConsumeInvitation(ctx, storage.ConsumeInvitationParams{
+		TokenSHA256: crypto.HashTokenSHA256("inv-1"), Now: now,
+	}); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for ConsumeInvitation during freeze, got %v", err)
+	}
+	_, pwNewHash, _ := crypto.GenerateToken(32)
+	if err := s.ChangePasswordAndRevokeAccess(ctx, storage.ChangePasswordParams{
+		PrincipalID: p.ID,
+		Argon2Hash:  "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA",
+		NewSession: storage.BrowserSession{
+			ID: crypto.NewUUIDv7(), TokenSHA256: pwNewHash,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		},
+		Now: now, ActorID: p.ID, ClientIP: "127.0.0.1",
+	}); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for ChangePasswordAndRevokeAccess during freeze, got %v", err)
+	}
+
+	// Admin RotateSession is allowed during freeze if old session is still active.
+	rotID := crypto.NewUUIDv7()
+	if err := s.RotateSession(ctx, s1.ID, storage.BrowserSession{
+		ID: rotID, TokenSHA256: s2Hash,
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+		AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}, now); err != nil {
+		t.Fatalf("expected RotateSession allowed during non-revoking freeze, got %v", err)
+	}
+
+	// Revoke sessions via freeze --revoke-sessions: rotating old revoked session must fail.
+	if _, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownFreeze, RevokeSessions: true, Reason: "revoke test", Actor: "test", Source: "unit", Now: now.Add(time.Second),
+	}); err != nil {
+		t.Fatalf("freeze --revoke-sessions failed: %v", err)
+	}
+	if err := s.RotateSession(ctx, rotID, storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: crypto.HashTokenSHA256("s3"),
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+		AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}, now.Add(time.Second)); !errors.Is(err, storage.ErrNotFound) {
+		t.Fatalf("expected ErrNotFound rotating revoked session, got %v", err)
+	}
+
+	// Evacuate increments evacuation_epoch and blocks RotateSession too.
+	eRes, err := s.SetLockdownState(ctx, storage.SetLockdownParams{
+		Mode: storage.LockdownEvacuate, Reason: "evacuate test", Actor: "test", Source: "unit", Now: now.Add(2 * time.Second),
+	})
+	if err != nil {
+		t.Fatalf("evacuate failed: %v", err)
+	}
+	if eRes.State.EvacuationEpoch != 1 {
+		t.Fatalf("expected evacuation_epoch=1, got %d", eRes.State.EvacuationEpoch)
+	}
+	if err := s.RotateSession(ctx, rotID, storage.BrowserSession{
+		ID: crypto.NewUUIDv7(), TokenSHA256: crypto.HashTokenSHA256("s4"),
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+		AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}, now.Add(2*time.Second)); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for RotateSession during evacuate, got %v", err)
+	}
+	if err := s.CreateInvitation(ctx, storage.Invitation{
+		ID: crypto.NewUUIDv7(), TokenSHA256: crypto.HashTokenSHA256("inv-evac"),
+		ExpiresAt: now.Add(time.Hour),
+	}, nil, p.ID, "127.0.0.1"); !errors.Is(err, storage.ErrLockdownActive) {
+		t.Fatalf("expected ErrLockdownActive for CreateInvitation during evacuate, got %v", err)
+	}
+}
+
+func testSessionBoundRefreshTokens(t *testing.T, newStore func(t *testing.T) storage.Provider) {
+	t.Helper()
+	ctx := context.Background()
+	s := bootstrapStore(t, newStore)
+	now := time.Now().UTC().Truncate(time.Microsecond)
+
+	p := createTestPrincipal(t, ctx, s, "sessbind-user", now)
+	app := createTestApp(t, ctx, s, "sessbind-app", now)
+
+	makeGrant := func(tag string) (sessID string, rtHash []byte) {
+		sessID = crypto.NewUUIDv7()
+		if err := s.CreateSession(ctx, storage.BrowserSession{
+			ID: sessID, TokenSHA256: crypto.HashTokenSHA256("sess-" + tag),
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+			AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		codeHash := crypto.HashTokenSHA256("code-" + tag)
+		if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+			Code: storage.OIDCAuthCode{
+				CodeSHA256: codeHash, ApplicationID: app.ID,
+				SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, SessionID: sessID,
+				AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+				Scopes: []string{"openid", "offline_access"}, AMR: []string{"pwd"}, AuthTime: now,
+				ExpiresAt: now.Add(time.Minute),
+			},
+			ClientIP: "127.0.0.1",
+		}); err != nil {
+			t.Fatal(err)
+		}
+		rtHash = crypto.HashTokenSHA256("rt-" + tag)
+		if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+			CodeSHA256: codeHash, ClientID: app.Slug, RedirectURI: "https://rp.example.com/cb",
+			Now: now, InitialRefreshHash: rtHash, RefreshExpiresAt: now.Add(time.Hour),
+			GrantID: crypto.NewUUIDv7(), FamilyID: crypto.NewUUIDv7(),
+		}); err != nil {
+			t.Fatal(err)
+		}
+		return sessID, rtHash
+	}
+
+	s1, rt1 := makeGrant("1")
+	s2, rt2 := makeGrant("2")
+
+	// Rotating session 1 rebinds its grant to the new session ID.
+	s1New := crypto.NewUUIDv7()
+	if err := s.RotateSession(ctx, s1, storage.BrowserSession{
+		ID: s1New, TokenSHA256: crypto.HashTokenSHA256("sess-1-rot"),
+		SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID, AuthSource: "local",
+		AMR: []string{"pwd"}, LastSeenAt: now, CreatedAt: now, ExpiresAt: now.Add(time.Hour),
+	}, now); err != nil {
+		t.Fatal(err)
+	}
+	rt1Rot := crypto.HashTokenSHA256("rt-1-rot")
+	if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+		PresentedTokenSHA256: rt1, NewTokenSHA256: rt1Rot,
+		NewExpiresAt: now.Add(time.Hour), Now: now, ExpectedApplicationID: app.ID,
+	}); err != nil {
+		t.Fatalf("expected rebound refresh token to rotate, got %v", err)
+	}
+
+	// Revoking rotated session 1 revokes rt1Rot, while sibling session 2's rt2 remains valid.
+	if err := s.RevokeSession(ctx, s1New, now.Add(time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+		PresentedTokenSHA256: rt1Rot, NewTokenSHA256: crypto.HashTokenSHA256("rt-1-rot2"),
+		NewExpiresAt: now.Add(time.Hour), Now: now.Add(time.Second), ExpectedApplicationID: app.ID,
+	}); !errors.Is(err, storage.ErrRefreshRevoked) {
+		t.Fatalf("expected ErrRefreshRevoked after session revoked, got %v", err)
+	}
+	rt2Rot := crypto.HashTokenSHA256("rt-2-rot")
+	if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+		PresentedTokenSHA256: rt2, NewTokenSHA256: rt2Rot,
+		NewExpiresAt: now.Add(time.Hour), Now: now.Add(time.Second), ExpectedApplicationID: app.ID,
+	}); err != nil {
+		t.Fatalf("expected sibling session refresh token to remain valid, got %v", err)
+	}
+
+	// RevokeAllPrincipalGrants revokes rt2Rot even while s2 is still active.
+	n, err := s.RevokeAllPrincipalGrants(ctx, p.ID, "credential_changed", now.Add(2*time.Second))
+	if err != nil || n != 1 {
+		t.Fatalf("expected RevokeAllPrincipalGrants to revoke 1 grant, got n=%d err=%v", n, err)
+	}
+	if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+		PresentedTokenSHA256: rt2Rot, NewTokenSHA256: crypto.HashTokenSHA256("rt-2-rot2"),
+		NewExpiresAt: now.Add(time.Hour), Now: now.Add(2 * time.Second), ExpectedApplicationID: app.ID,
+	}); !errors.Is(err, storage.ErrRefreshRevoked) {
+		t.Fatalf("expected ErrRefreshRevoked after RevokeAllPrincipalGrants, got %v", err)
+	}
+
+	// Legacy unbound grant (empty session_id) must be revoked by any subject session logout.
+	legacyCodeHash := crypto.HashTokenSHA256("legacy-code")
+	legacyRTHash := crypto.HashTokenSHA256("legacy-rt")
+	if err := s.CreateAuthCode(ctx, storage.CreateAuthCodeParams{
+		Code: storage.OIDCAuthCode{
+			CodeSHA256: legacyCodeHash, ApplicationID: app.ID,
+			SubjectPrincipalID: p.ID, ActorPrincipalID: p.ID,
+			AuthSource: "local", RedirectURI: "https://rp.example.com/cb",
+			Scopes: []string{"openid", "offline_access"}, AMR: []string{"pwd"}, AuthTime: now,
+			ExpiresAt: now.Add(time.Minute),
+		},
+		ClientIP: "127.0.0.1",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RedeemCode(ctx, storage.RedeemCodeParams{
+		CodeSHA256: legacyCodeHash, ClientID: app.Slug, RedirectURI: "https://rp.example.com/cb",
+		Now: now, InitialRefreshHash: legacyRTHash, RefreshExpiresAt: now.Add(time.Hour),
+		GrantID: crypto.NewUUIDv7(), FamilyID: crypto.NewUUIDv7(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeSession(ctx, s2, now.Add(3*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.RotateRefreshToken(ctx, storage.RotateRefreshTokenParams{
+		PresentedTokenSHA256: legacyRTHash, NewTokenSHA256: crypto.HashTokenSHA256("legacy-rt2"),
+		NewExpiresAt: now.Add(time.Hour), Now: now.Add(3 * time.Second), ExpectedApplicationID: app.ID,
+	}); !errors.Is(err, storage.ErrRefreshRevoked) {
+		t.Fatalf("expected legacy unbound grant revoked by session logout, got %v", err)
 	}
 }

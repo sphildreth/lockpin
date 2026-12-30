@@ -251,7 +251,7 @@ export function AdminPrincipalDetailPage() {
       <AppShell.Header>
         <Group h="100%" px="md" justify="space-between">
           <Group gap="sm">
-            <LockPinLogo height={30} />
+            <LockPinLogo variant="icon" height={38} />
             <Badge color="cobalt">Admin</Badge>
           </Group>
           <Button

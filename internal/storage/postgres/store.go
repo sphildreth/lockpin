@@ -32,6 +32,12 @@ var migration003SQL string
 //go:embed migrations/004_emergency_lockdown.sql
 var migration004SQL string
 
+//go:embed migrations/005_security_audit_hardening.sql
+var migration005SQL string
+
+//go:embed migrations/006_revoke_legacy_unbound_tokens.sql
+var migration006SQL string
+
 var migrations = []struct {
 	version int
 	sql     string
@@ -40,6 +46,8 @@ var migrations = []struct {
 	{version: 2, sql: migration002SQL},
 	{version: 3, sql: migration003SQL},
 	{version: 4, sql: migration004SQL},
+	{version: 5, sql: migration005SQL},
+	{version: 6, sql: migration006SQL},
 }
 
 // Store implements storage.Provider backed by PostgreSQL.
@@ -449,6 +457,9 @@ func (s *Store) SetPasswordCredential(ctx context.Context, principalID, argon2Ha
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_password (principal_id, argon2id_hash, updated_at) VALUES ($1,$2,$3) ON CONFLICT (principal_id) DO UPDATE SET argon2id_hash=EXCLUDED.argon2id_hash, updated_at=EXCLUDED.updated_at`,
 		principalID, argon2Hash, now); err != nil {
 		return err
@@ -457,6 +468,55 @@ func (s *Store) SetPasswordCredential(ctx context.Context, principalID, argon2Ha
 		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "credential.password_set",
 		ActorPrincipalID: actorID, SubjectPrincipalID: principalID, IPAddr: clientIP,
 		Outcome: storage.AuditOutcomeSuccess, MetadataJSON: "{}",
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) ChangePasswordAndRevokeAccess(ctx context.Context, params storage.ChangePasswordParams) error {
+	now := params.Now.UTC().Truncate(time.Microsecond)
+	bs := params.NewSession
+	if bs.ID == "" {
+		bs.ID = crypto.NewUUIDv7()
+	}
+	createdAt := bs.CreatedAt.UTC().Truncate(time.Microsecond)
+	if bs.CreatedAt.IsZero() {
+		createdAt = now
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_password (principal_id, argon2id_hash, updated_at) VALUES ($1,$2,$3) ON CONFLICT (principal_id) DO UPDATE SET argon2id_hash=EXCLUDED.argon2id_hash, updated_at=EXCLUDED.updated_at`,
+		params.PrincipalID, params.Argon2Hash, now); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO browser_sessions (id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, created_at, expires_at, ip_addr, user_agent, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL)`,
+		bs.ID, bs.TokenSHA256, bs.SubjectPrincipalID, bs.ActorPrincipalID, bs.AuthSource, mustJSON(bs.AMR, "[]"), nullTime(bs.LastPasswordAt), nullTime(bs.LastMFAAt), nullTime(bs.LastWebAuthnAt), bs.LastSeenAt.UTC().Truncate(time.Microsecond), createdAt, bs.ExpiresAt.UTC().Truncate(time.Microsecond), bs.IPAddr, bs.UserAgent); err != nil {
+		return err
+	}
+	sr, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE subject_principal_id=$2 AND id<>$3 AND revoked_at IS NULL`,
+		now, params.PrincipalID, bs.ID)
+	if err != nil {
+		return err
+	}
+	sessionsRevoked, _ := sr.RowsAffected()
+	gr, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='password_changed' WHERE subject_principal_id=$2 AND revoked_at IS NULL`,
+		now, params.PrincipalID)
+	if err != nil {
+		return err
+	}
+	grantsRevoked, _ := gr.RowsAffected()
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "credential.password_set",
+		ActorPrincipalID: params.ActorID, SubjectPrincipalID: params.PrincipalID, IPAddr: params.ClientIP,
+		Outcome:      storage.AuditOutcomeSuccess,
+		MetadataJSON: mustJSON(map[string]int64{"sessions_revoked": sessionsRevoked, "grants_revoked": grantsRevoked}, "{}"),
 	}); err != nil {
 		return err
 	}
@@ -485,6 +545,9 @@ func (s *Store) AddWebAuthnCredential(ctx context.Context, cred storage.WebAuthn
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_webauthn (id, principal_id, name, credential_id, public_key_cbor, aaguid, sign_count, discoverable, backup_eligible, backup_state, transports, last_used_at, created_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)`,
 		cred.ID, cred.PrincipalID, cred.Name, cred.CredentialID, cred.PublicKeyCBOR, cred.AAGUID, cred.SignCount, cred.Discoverable, cred.BackupEligible, cred.BackupState, cred.Transports, nullTime(cred.LastUsedAt), cred.CreatedAt); err != nil {
 		if isUniqueViolation(err) {
@@ -523,9 +586,25 @@ func (s *Store) GetWebAuthnCredentialByCredID(ctx context.Context, credID []byte
 	return scanWebAuthn(s.db.QueryRowContext(ctx, `SELECT id, principal_id, name, credential_id, public_key_cbor, aaguid, sign_count, discoverable, backup_eligible, backup_state, transports, last_used_at, created_at FROM credentials_webauthn WHERE credential_id=$1`, credID))
 }
 
-func (s *Store) UpdateWebAuthnSignCount(ctx context.Context, id string, signCount int64, backupState bool, usedAt time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE credentials_webauthn SET sign_count=$1, backup_state=$2, last_used_at=$3 WHERE id=$4`, signCount, backupState, usedAt.UTC().Truncate(time.Microsecond), id)
-	return err
+func (s *Store) UpdateWebAuthnSignCount(ctx context.Context, id string, expectedOldCount, newCount int64, backupState bool, usedAt time.Time) (bool, error) {
+	ts := usedAt.UTC().Truncate(time.Microsecond)
+	var (
+		res sql.Result
+		err error
+	)
+	if expectedOldCount == 0 && newCount == 0 {
+		res, err = s.db.ExecContext(ctx, `UPDATE credentials_webauthn SET sign_count=0, backup_state=$1, last_used_at=$2 WHERE id=$3 AND sign_count=0`, backupState, ts, id)
+	} else {
+		res, err = s.db.ExecContext(ctx, `UPDATE credentials_webauthn SET sign_count=$1, backup_state=$2, last_used_at=$3 WHERE id=$4 AND sign_count=$5 AND $1 > sign_count`, newCount, backupState, ts, id, expectedOldCount)
+	}
+	if err != nil {
+		return false, err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return false, err
+	}
+	return n == 1, nil
 }
 
 func (s *Store) DeleteWebAuthnCredential(ctx context.Context, principalID, credID, actorID, clientIP string) error {
@@ -535,6 +614,9 @@ func (s *Store) DeleteWebAuthnCredential(ctx context.Context, principalID, credI
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM credentials_webauthn WHERE id=$1 AND principal_id=$2`, credID, principalID)
 	if err != nil {
 		return err
@@ -559,6 +641,9 @@ func (s *Store) SetTOTPCredential(ctx context.Context, cred storage.TOTPCredenti
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO credentials_totp (principal_id, secret_ciphertext, digits, period, verified_at, last_used_step) VALUES ($1,$2,$3,$4,$5,0) ON CONFLICT (principal_id) DO UPDATE SET secret_ciphertext=EXCLUDED.secret_ciphertext, digits=EXCLUDED.digits, period=EXCLUDED.period, verified_at=EXCLUDED.verified_at, last_used_step=0`,
 		cred.PrincipalID, cred.SecretCiphertext, cred.Digits, cred.Period, nullTime(cred.VerifiedAt)); err != nil {
 		return err
@@ -603,6 +688,9 @@ func (s *Store) DeleteTOTPCredential(ctx context.Context, principalID, actorID, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM credentials_totp WHERE principal_id=$1`, principalID); err != nil {
 		return err
 	}
@@ -623,6 +711,9 @@ func (s *Store) ReplaceRecoveryCodes(ctx context.Context, principalID string, co
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM credentials_recovery_codes WHERE principal_id=$1`, principalID); err != nil {
 		return err
 	}
@@ -652,6 +743,9 @@ func (s *Store) ConsumeRecoveryCode(ctx context.Context, principalID string, cod
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE credentials_recovery_codes SET consumed_at=$1 WHERE principal_id=$2 AND code_sha256=$3 AND consumed_at IS NULL`, now, principalID, codeSHA256)
 	if err != nil {
 		return err
@@ -983,6 +1077,9 @@ func (s *Store) UpdateApplication(ctx context.Context, app storage.Application, 
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `UPDATE applications SET slug=$1, display_name=$2, category=$3, icon=$4, launch_url=$5, show_in_portal=$6, mode=$7, preset=$8, assurance_policy=$9, max_auth_age_seconds=$10, allowed_principal_kinds=$11, allowed_auth_sources=$12, enabled=$13, updated_at=$14 WHERE id=$15`,
 		app.Slug, app.DisplayName, app.Category, app.Icon, app.LaunchURL, app.ShowInPortal, app.Mode, app.Preset, app.AssurancePolicy, nullInt(app.MaxAuthAgeSeconds), mustJSON(app.AllowedPrincipalKinds, `["human"]`), mustJSON(app.AllowedAuthSources, `["local"]`), app.Enabled, now, app.ID)
 	if err != nil {
@@ -1024,6 +1121,9 @@ func (s *Store) DeleteApplication(ctx context.Context, id, actorID, clientIP str
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `DELETE FROM oidc_refresh_token_history WHERE application_id=$1`, id); err != nil {
 		return err
 	}
@@ -1054,6 +1154,9 @@ func (s *Store) UpsertApplicationGrant(ctx context.Context, grant storage.Applic
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO application_grants (id, application_id, group_id, principal_id, app_roles) VALUES ($1,$2,$3,$4,$5) ON CONFLICT (id) DO UPDATE SET app_roles=EXCLUDED.app_roles`,
 		grant.ID, grant.ApplicationID, nullString(grant.GroupID), nullString(grant.PrincipalID), mustJSON(grant.AppRoles, "[]")); err != nil {
 		return err
@@ -1075,6 +1178,9 @@ func (s *Store) DeleteApplicationGrant(ctx context.Context, id, actorID, clientI
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	res, err := tx.ExecContext(ctx, `DELETE FROM application_grants WHERE id=$1`, id)
 	if err != nil {
 		return err
@@ -1157,21 +1263,96 @@ func (s *Store) ListAuthorizedApplications(ctx context.Context, principalID, aut
 
 // --- Browser Sessions ---
 
+func assertNotLockedDownTx(ctx context.Context, tx *sql.Tx, allowFreeze bool) error {
+	if _, err := tx.ExecContext(ctx, `SELECT pg_advisory_xact_lock_shared(hashtext('lockpin_lockdown'))`); err != nil {
+		return err
+	}
+	var mode string
+	err := tx.QueryRowContext(ctx, `SELECT mode FROM system_lockdown WHERE id = 1`).Scan(&mode)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if mode == storage.LockdownEvacuate || (mode == storage.LockdownFreeze && !allowFreeze) {
+		return storage.ErrLockdownActive
+	}
+	return nil
+}
+
 func (s *Store) CreateSession(ctx context.Context, bs storage.BrowserSession) error {
 	if bs.ID == "" {
 		bs.ID = crypto.NewUUIDv7()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO browser_sessions (id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, expires_at, ip_addr, user_agent, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)`,
-		bs.ID, bs.TokenSHA256, bs.SubjectPrincipalID, bs.ActorPrincipalID, bs.AuthSource, mustJSON(bs.AMR, "[]"), nullTime(bs.LastPasswordAt), nullTime(bs.LastMFAAt), nullTime(bs.LastWebAuthnAt), bs.LastSeenAt.UTC().Truncate(time.Microsecond), bs.ExpiresAt.UTC().Truncate(time.Microsecond), bs.IPAddr, bs.UserAgent)
-	return err
+	lastSeen := bs.LastSeenAt.UTC().Truncate(time.Microsecond)
+	createdAt := bs.CreatedAt.UTC().Truncate(time.Microsecond)
+	if bs.CreatedAt.IsZero() {
+		createdAt = lastSeen
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO browser_sessions (id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, created_at, expires_at, ip_addr, user_agent, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL)`,
+		bs.ID, bs.TokenSHA256, bs.SubjectPrincipalID, bs.ActorPrincipalID, bs.AuthSource, mustJSON(bs.AMR, "[]"), nullTime(bs.LastPasswordAt), nullTime(bs.LastMFAAt), nullTime(bs.LastWebAuthnAt), lastSeen, createdAt, bs.ExpiresAt.UTC().Truncate(time.Microsecond), bs.IPAddr, bs.UserAgent); err != nil {
+		return err
+	}
+	return tx.Commit()
+}
+
+func (s *Store) RotateSession(ctx context.Context, oldSessionID string, bs storage.BrowserSession, now time.Time) error {
+	now = now.UTC().Truncate(time.Microsecond)
+	if bs.ID == "" {
+		bs.ID = crypto.NewUUIDv7()
+	}
+	lastSeen := bs.LastSeenAt.UTC().Truncate(time.Microsecond)
+	createdAt := bs.CreatedAt.UTC().Truncate(time.Microsecond)
+	if bs.CreatedAt.IsZero() {
+		createdAt = lastSeen
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
+	if oldSessionID != "" {
+		res, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE id=$2 AND revoked_at IS NULL`, now, oldSessionID)
+		if err != nil {
+			return err
+		}
+		if n, _ := res.RowsAffected(); n != 1 {
+			return storage.ErrNotFound
+		}
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO browser_sessions (id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, created_at, expires_at, ip_addr, user_agent, revoked_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL)`,
+		bs.ID, bs.TokenSHA256, bs.SubjectPrincipalID, bs.ActorPrincipalID, bs.AuthSource, mustJSON(bs.AMR, "[]"), nullTime(bs.LastPasswordAt), nullTime(bs.LastMFAAt), nullTime(bs.LastWebAuthnAt), lastSeen, createdAt, bs.ExpiresAt.UTC().Truncate(time.Microsecond), bs.IPAddr, bs.UserAgent); err != nil {
+		return err
+	}
+	if oldSessionID != "" {
+		if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET session_id=$1 WHERE session_id=$2 AND revoked_at IS NULL`, bs.ID, oldSessionID); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE oidc_auth_codes SET session_id=$1 WHERE session_id=$2 AND consumed_at IS NULL`, bs.ID, oldSessionID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenSHA256 []byte, now time.Time) (storage.BrowserSession, error) {
 	var bs storage.BrowserSession
 	var amr, status string
 	var lp, lm, lw, rev sql.NullTime
-	err := s.db.QueryRowContext(ctx, `SELECT s.id, s.token_sha256, s.subject_principal_id, s.actor_principal_id, s.auth_source, s.amr, s.last_password_at, s.last_mfa_at, s.last_webauthn_at, s.last_seen_at, s.expires_at, s.ip_addr, s.user_agent, s.revoked_at, p.status FROM browser_sessions s JOIN principals p ON p.id=s.subject_principal_id WHERE s.token_sha256=$1`, tokenSHA256).Scan(
-		&bs.ID, &bs.TokenSHA256, &bs.SubjectPrincipalID, &bs.ActorPrincipalID, &bs.AuthSource, &amr, &lp, &lm, &lw, &bs.LastSeenAt, &bs.ExpiresAt, &bs.IPAddr, &bs.UserAgent, &rev, &status)
+	err := s.db.QueryRowContext(ctx, `SELECT s.id, s.token_sha256, s.subject_principal_id, s.actor_principal_id, s.auth_source, s.amr, s.last_password_at, s.last_mfa_at, s.last_webauthn_at, s.last_seen_at, COALESCE(s.created_at, s.last_seen_at), s.expires_at, s.ip_addr, s.user_agent, s.revoked_at, p.status FROM browser_sessions s JOIN principals p ON p.id=s.subject_principal_id WHERE s.token_sha256=$1`, tokenSHA256).Scan(
+		&bs.ID, &bs.TokenSHA256, &bs.SubjectPrincipalID, &bs.ActorPrincipalID, &bs.AuthSource, &amr, &lp, &lm, &lw, &bs.LastSeenAt, &bs.CreatedAt, &bs.ExpiresAt, &bs.IPAddr, &bs.UserAgent, &rev, &status)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.BrowserSession{}, storage.ErrNotFound
 	}
@@ -1190,6 +1371,7 @@ func (s *Store) GetSessionByTokenHash(ctx context.Context, tokenSHA256 []byte, n
 	bs.LastWebAuthnAt = fromNullTime(lw)
 	bs.RevokedAt = fromNullTime(rev)
 	bs.LastSeenAt = bs.LastSeenAt.UTC()
+	bs.CreatedAt = bs.CreatedAt.UTC()
 	bs.ExpiresAt = bs.ExpiresAt.UTC()
 	return bs, nil
 }
@@ -1201,8 +1383,28 @@ func (s *Store) UpdateSessionActivity(ctx context.Context, bs storage.BrowserSes
 }
 
 func (s *Store) RevokeSession(ctx context.Context, id string, now time.Time) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE id=$2 AND revoked_at IS NULL`, now.UTC().Truncate(time.Microsecond), id)
-	return err
+	ts := now.UTC().Truncate(time.Microsecond)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var subjectID string
+	subjectErr := tx.QueryRowContext(ctx, `SELECT subject_principal_id FROM browser_sessions WHERE id=$1`, id).Scan(&subjectID)
+	if subjectErr != nil && !errors.Is(subjectErr, sql.ErrNoRows) {
+		return subjectErr
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE id=$2 AND revoked_at IS NULL`, ts, id); err != nil {
+		return err
+	}
+	if subjectErr == nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='session_revoked' WHERE revoked_at IS NULL AND (session_id=$2 OR (session_id='' AND subject_principal_id=$3))`, ts, id, subjectID); err != nil {
+			return err
+		}
+	} else if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='session_revoked' WHERE session_id=$2 AND revoked_at IS NULL`, ts, id); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RevokeAllPrincipalSessions(ctx context.Context, principalID string, now time.Time) error {
@@ -1210,8 +1412,46 @@ func (s *Store) RevokeAllPrincipalSessions(ctx context.Context, principalID stri
 	return err
 }
 
+func (s *Store) RevokeAllPrincipalAccess(ctx context.Context, principalID string, now time.Time, actorID, clientIP string) (int64, int64, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return 0, 0, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	var exists string
+	if err := tx.QueryRowContext(ctx, `SELECT id FROM principals WHERE id=$1`, principalID).Scan(&exists); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return 0, 0, storage.ErrNotFound
+		}
+		return 0, 0, err
+	}
+	sr, err := tx.ExecContext(ctx, `UPDATE browser_sessions SET revoked_at=$1 WHERE subject_principal_id=$2 AND revoked_at IS NULL`, now, principalID)
+	if err != nil {
+		return 0, 0, err
+	}
+	sessionsRevoked, _ := sr.RowsAffected()
+	gr, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='admin_revoke_all' WHERE subject_principal_id=$2 AND revoked_at IS NULL`, now, principalID)
+	if err != nil {
+		return 0, 0, err
+	}
+	grantsRevoked, _ := gr.RowsAffected()
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "admin.sessions.revoke_all",
+		ActorPrincipalID: actorID, SubjectPrincipalID: principalID, IPAddr: clientIP,
+		Outcome:      storage.AuditOutcomeSuccess,
+		MetadataJSON: mustJSON(map[string]int64{"revoked_count": sessionsRevoked, "grants_revoked_count": grantsRevoked}, "{}"),
+	}); err != nil {
+		return 0, 0, err
+	}
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return sessionsRevoked, grantsRevoked, nil
+}
+
 func (s *Store) ListPrincipalSessions(ctx context.Context, principalID string, now time.Time) ([]storage.BrowserSession, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, expires_at, ip_addr, user_agent, revoked_at FROM browser_sessions WHERE subject_principal_id=$1 AND revoked_at IS NULL AND expires_at > $2 ORDER BY last_seen_at DESC`, principalID, now.UTC().Truncate(time.Microsecond))
+	rows, err := s.db.QueryContext(ctx, `SELECT id, token_sha256, subject_principal_id, actor_principal_id, auth_source, amr, last_password_at, last_mfa_at, last_webauthn_at, last_seen_at, COALESCE(created_at, last_seen_at), expires_at, ip_addr, user_agent, revoked_at FROM browser_sessions WHERE subject_principal_id=$1 AND revoked_at IS NULL AND expires_at > $2 ORDER BY last_seen_at DESC`, principalID, now.UTC().Truncate(time.Microsecond))
 	if err != nil {
 		return nil, err
 	}
@@ -1221,7 +1461,7 @@ func (s *Store) ListPrincipalSessions(ctx context.Context, principalID string, n
 		var bs storage.BrowserSession
 		var amr string
 		var lp, lm, lw, rev sql.NullTime
-		if err := rows.Scan(&bs.ID, &bs.TokenSHA256, &bs.SubjectPrincipalID, &bs.ActorPrincipalID, &bs.AuthSource, &amr, &lp, &lm, &lw, &bs.LastSeenAt, &bs.ExpiresAt, &bs.IPAddr, &bs.UserAgent, &rev); err != nil {
+		if err := rows.Scan(&bs.ID, &bs.TokenSHA256, &bs.SubjectPrincipalID, &bs.ActorPrincipalID, &bs.AuthSource, &amr, &lp, &lm, &lw, &bs.LastSeenAt, &bs.CreatedAt, &bs.ExpiresAt, &bs.IPAddr, &bs.UserAgent, &rev); err != nil {
 			return nil, err
 		}
 		_ = json.Unmarshal([]byte(amr), &bs.AMR)
@@ -1230,6 +1470,7 @@ func (s *Store) ListPrincipalSessions(ctx context.Context, principalID string, n
 		bs.LastWebAuthnAt = fromNullTime(lw)
 		bs.RevokedAt = fromNullTime(rev)
 		bs.LastSeenAt = bs.LastSeenAt.UTC()
+		bs.CreatedAt = bs.CreatedAt.UTC()
 		bs.ExpiresAt = bs.ExpiresAt.UTC()
 		out = append(out, bs)
 	}
@@ -1242,9 +1483,19 @@ func (s *Store) CreatePendingTx(ctx context.Context, txRow storage.PendingAuthTr
 	if txRow.ID == "" {
 		txRow.ID = crypto.NewUUIDv7()
 	}
-	_, err := s.db.ExecContext(ctx, `INSERT INTO pending_auth_transactions (id, tx_ref_sha256, application_id, oidc_params_json, webauthn_session_json, authenticated_principal_id, completed_amr, expires_at, consumed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)`,
-		txRow.ID, txRow.TxRefSHA256, nullString(txRow.ApplicationID), txRow.OIDCParamsJSON, nullString(txRow.WebAuthnSessionJSON), nullString(txRow.AuthenticatedPrincipalID), mustJSON(txRow.CompletedAMR, "[]"), txRow.ExpiresAt.UTC().Truncate(time.Microsecond))
-	return err
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO pending_auth_transactions (id, tx_ref_sha256, application_id, oidc_params_json, webauthn_session_json, authenticated_principal_id, completed_amr, expires_at, consumed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,NULL)`,
+		txRow.ID, txRow.TxRefSHA256, nullString(txRow.ApplicationID), txRow.OIDCParamsJSON, nullString(txRow.WebAuthnSessionJSON), nullString(txRow.AuthenticatedPrincipalID), mustJSON(txRow.CompletedAMR, "[]"), txRow.ExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) GetPendingTxByRefHash(ctx context.Context, refSHA256 []byte, now time.Time) (storage.PendingAuthTransaction, error) {
@@ -1308,8 +1559,11 @@ func (s *Store) CreateAuthCode(ctx context.Context, params storage.CreateAuthCod
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
-	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_auth_codes (code_sha256, application_id, subject_principal_id, actor_principal_id, auth_source, redirect_uri, scopes, nonce, amr, auth_time, code_challenge, code_challenge_method, expires_at, consumed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,NULL)`,
-		c.CodeSHA256, c.ApplicationID, c.SubjectPrincipalID, c.ActorPrincipalID, c.AuthSource, c.RedirectURI, mustJSON(c.Scopes, "[]"), c.Nonce, mustJSON(c.AMR, "[]"), c.AuthTime.UTC().Truncate(time.Microsecond), c.CodeChallenge, c.CodeChallengeMethod, c.ExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_auth_codes (code_sha256, application_id, subject_principal_id, actor_principal_id, session_id, auth_source, redirect_uri, scopes, nonce, amr, auth_time, code_challenge, code_challenge_method, expires_at, consumed_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,NULL)`,
+		c.CodeSHA256, c.ApplicationID, c.SubjectPrincipalID, c.ActorPrincipalID, c.SessionID, c.AuthSource, c.RedirectURI, mustJSON(c.Scopes, "[]"), c.Nonce, mustJSON(c.AMR, "[]"), c.AuthTime.UTC().Truncate(time.Microsecond), c.CodeChallenge, c.CodeChallengeMethod, c.ExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
 		return err
 	}
 	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
@@ -1330,13 +1584,16 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 		return storage.RedeemedGrant{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return storage.RedeemedGrant{}, err
+	}
 
 	var c storage.OIDCAuthCode
 	var clientID, scopesJSON, amrJSON, principalStatus string
 	var consumed sql.NullTime
 	var grantedFamily sql.NullString
-	err = tx.QueryRowContext(ctx, `SELECT ac.application_id, oc.client_id, ac.subject_principal_id, ac.actor_principal_id, ac.auth_source, ac.redirect_uri, ac.scopes, ac.nonce, ac.amr, ac.auth_time, ac.code_challenge, ac.code_challenge_method, ac.expires_at, ac.consumed_at, ac.granted_family_id, p.status FROM oidc_auth_codes ac JOIN oidc_clients oc ON oc.application_id=ac.application_id JOIN principals p ON p.id=ac.subject_principal_id WHERE ac.code_sha256=$1 FOR UPDATE OF ac`, params.CodeSHA256).Scan(
-		&c.ApplicationID, &clientID, &c.SubjectPrincipalID, &c.ActorPrincipalID, &c.AuthSource, &c.RedirectURI, &scopesJSON, &c.Nonce, &amrJSON, &c.AuthTime, &c.CodeChallenge, &c.CodeChallengeMethod, &c.ExpiresAt, &consumed, &grantedFamily, &principalStatus)
+	err = tx.QueryRowContext(ctx, `SELECT ac.application_id, oc.client_id, ac.subject_principal_id, ac.actor_principal_id, COALESCE(ac.session_id, ''), ac.auth_source, ac.redirect_uri, ac.scopes, ac.nonce, ac.amr, ac.auth_time, ac.code_challenge, ac.code_challenge_method, ac.expires_at, ac.consumed_at, ac.granted_family_id, p.status FROM oidc_auth_codes ac JOIN oidc_clients oc ON oc.application_id=ac.application_id JOIN principals p ON p.id=ac.subject_principal_id WHERE ac.code_sha256=$1 FOR UPDATE OF ac`, params.CodeSHA256).Scan(
+		&c.ApplicationID, &clientID, &c.SubjectPrincipalID, &c.ActorPrincipalID, &c.SessionID, &c.AuthSource, &c.RedirectURI, &scopesJSON, &c.Nonce, &amrJSON, &c.AuthTime, &c.CodeChallenge, &c.CodeChallengeMethod, &c.ExpiresAt, &consumed, &grantedFamily, &principalStatus)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.RedeemedGrant{}, storage.ErrNotFound
 	}
@@ -1371,6 +1628,17 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	}
 	if principalStatus != storage.PrincipalStatusActive {
 		return storage.RedeemedGrant{}, storage.ErrPrincipalDisabled
+	}
+	if c.SessionID != "" {
+		var sessRev sql.NullTime
+		var sessExp time.Time
+		sErr := tx.QueryRowContext(ctx, `SELECT revoked_at, expires_at FROM browser_sessions WHERE id=$1`, c.SessionID).Scan(&sessRev, &sessExp)
+		if errors.Is(sErr, sql.ErrNoRows) || (sErr == nil && (sessRev.Valid || !sessExp.After(now))) {
+			return storage.RedeemedGrant{}, storage.ErrRefreshRevoked
+		}
+		if sErr != nil {
+			return storage.RedeemedGrant{}, sErr
+		}
 	}
 
 	res, err := tx.ExecContext(ctx, `UPDATE oidc_auth_codes SET consumed_at=$1 WHERE code_sha256=$2 AND consumed_at IS NULL`, now, params.CodeSHA256)
@@ -1424,8 +1692,8 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 		if familyID == "" {
 			familyID = crypto.NewUUIDv7()
 		}
-		if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_grants (id, family_id, current_token_sha256, previous_token_sha256, application_id, subject_principal_id, actor_principal_id, auth_source, scopes, amr, auth_time, expires_at, revoked_at) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,$10,$11,NULL)`,
-			grantID, familyID, params.InitialRefreshHash, c.ApplicationID, c.SubjectPrincipalID, c.ActorPrincipalID, c.AuthSource, mustJSON(scopes, "[]"), mustJSON(amr, "[]"), c.AuthTime.UTC().Truncate(time.Microsecond), params.RefreshExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO oidc_grants (id, family_id, current_token_sha256, previous_token_sha256, application_id, subject_principal_id, actor_principal_id, session_id, auth_source, scopes, amr, auth_time, expires_at, revoked_at) VALUES ($1,$2,$3,NULL,$4,$5,$6,$7,$8,$9,$10,$11,$12,NULL)`,
+			grantID, familyID, params.InitialRefreshHash, c.ApplicationID, c.SubjectPrincipalID, c.ActorPrincipalID, c.SessionID, c.AuthSource, mustJSON(scopes, "[]"), mustJSON(amr, "[]"), c.AuthTime.UTC().Truncate(time.Microsecond), params.RefreshExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
 			return storage.RedeemedGrant{}, err
 		}
 		if _, err := tx.ExecContext(ctx, `UPDATE oidc_auth_codes SET granted_family_id=$1 WHERE code_sha256=$2`, familyID, params.CodeSHA256); err != nil {
@@ -1460,6 +1728,42 @@ func (s *Store) RedeemCode(ctx context.Context, params storage.RedeemCodeParams)
 	}, nil
 }
 
+func handleRefreshReplayTx(ctx context.Context, tx *sql.Tx, params storage.RotateRefreshTokenParams, now time.Time) (bool, error) {
+	var replayFamily, replayApp, replaySub, replayActor string
+	err := tx.QueryRowContext(ctx, `SELECT family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_refresh_token_history WHERE token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+		&replayFamily, &replayApp, &replaySub, &replayActor)
+	if errors.Is(err, sql.ErrNoRows) {
+		var replayID string
+		err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
+			&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if params.ExpectedApplicationID != "" && replayApp != params.ExpectedApplicationID {
+		return true, storage.ErrClientMismatch
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason='token_replay' WHERE family_id=$2 AND revoked_at IS NULL`, now, replayFamily); err != nil {
+		return true, err
+	}
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.refresh_reuse_detected",
+		ActorPrincipalID: replayActor, SubjectPrincipalID: replaySub,
+		ApplicationID: replayApp, IPAddr: params.ClientIP,
+		Outcome: storage.AuditOutcomeDenied, ReasonCode: "token_replay",
+		MetadataJSON: mustJSON(map[string]string{"family_id": replayFamily}, "{}"),
+	}); err != nil {
+		return true, err
+	}
+	if err := tx.Commit(); err != nil {
+		return true, err
+	}
+	return true, storage.ErrRefreshReuseDetected
+}
+
 func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRefreshTokenParams) (storage.RotatedRefreshToken, error) {
 	now := params.Now.UTC().Truncate(time.Microsecond)
 	tx, err := s.db.BeginTx(ctx, nil)
@@ -1467,46 +1771,26 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 		return storage.RotatedRefreshToken{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return storage.RotatedRefreshToken{}, err
+	}
 
 	// First check if presented token matches any previously rotated token (replay/theft detection).
-	var replayFamily, replayApp, replaySub, replayActor string
-	err = tx.QueryRowContext(ctx, `SELECT family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_refresh_token_history WHERE token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
-		&replayFamily, &replayApp, &replaySub, &replayActor)
-	if errors.Is(err, sql.ErrNoRows) {
-		var replayID string
-		err = tx.QueryRowContext(ctx, `SELECT id, family_id, application_id, subject_principal_id, actor_principal_id FROM oidc_grants WHERE previous_token_sha256=$1 FOR UPDATE`, params.PresentedTokenSHA256).Scan(
-			&replayID, &replayFamily, &replayApp, &replaySub, &replayActor)
-	}
-	if err == nil {
-		if params.ExpectedApplicationID != "" && replayApp != params.ExpectedApplicationID {
-			return storage.RotatedRefreshToken{}, storage.ErrClientMismatch
-		}
-		if _, err := tx.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1 WHERE family_id=$2 AND revoked_at IS NULL`, now, replayFamily); err != nil {
-			return storage.RotatedRefreshToken{}, err
-		}
-		if err := insertAuditTx(ctx, tx, storage.AuditEvent{
-			ID: crypto.NewUUIDv7(), OccurredAt: now, EventType: "oidc.refresh_reuse_detected",
-			ActorPrincipalID: replayActor, SubjectPrincipalID: replaySub,
-			ApplicationID: replayApp, IPAddr: params.ClientIP,
-			Outcome: storage.AuditOutcomeDenied, ReasonCode: "token_replay",
-			MetadataJSON: mustJSON(map[string]string{"family_id": replayFamily}, "{}"),
-		}); err != nil {
-			return storage.RotatedRefreshToken{}, err
-		}
-		if err := tx.Commit(); err != nil {
-			return storage.RotatedRefreshToken{}, err
-		}
-		return storage.RotatedRefreshToken{}, storage.ErrRefreshReuseDetected
-	} else if !errors.Is(err, sql.ErrNoRows) {
+	if handled, err := handleRefreshReplayTx(ctx, tx, params, now); handled || err != nil {
 		return storage.RotatedRefreshToken{}, err
 	}
 
 	var g storage.OIDCGrant
 	var scopesJSON, amrJSON, principalStatus string
 	var revoked sql.NullTime
-	err = tx.QueryRowContext(ctx, `SELECT g.id, g.family_id, g.application_id, g.subject_principal_id, g.actor_principal_id, g.auth_source, g.scopes, g.amr, g.auth_time, g.expires_at, g.revoked_at, p.status FROM oidc_grants g JOIN principals p ON p.id=g.subject_principal_id WHERE g.current_token_sha256=$1 FOR UPDATE OF g`, params.PresentedTokenSHA256).Scan(
-		&g.ID, &g.FamilyID, &g.ApplicationID, &g.SubjectPrincipalID, &g.ActorPrincipalID, &g.AuthSource, &scopesJSON, &amrJSON, &g.AuthTime, &g.ExpiresAt, &revoked, &principalStatus)
+	err = tx.QueryRowContext(ctx, `SELECT g.id, g.family_id, g.application_id, g.subject_principal_id, g.actor_principal_id, COALESCE(g.session_id, ''), g.auth_source, g.scopes, g.amr, g.auth_time, g.expires_at, g.revoked_at, p.status FROM oidc_grants g JOIN principals p ON p.id=g.subject_principal_id WHERE g.current_token_sha256=$1 FOR UPDATE OF g`, params.PresentedTokenSHA256).Scan(
+		&g.ID, &g.FamilyID, &g.ApplicationID, &g.SubjectPrincipalID, &g.ActorPrincipalID, &g.SessionID, &g.AuthSource, &scopesJSON, &amrJSON, &g.AuthTime, &g.ExpiresAt, &revoked, &principalStatus)
 	if errors.Is(err, sql.ErrNoRows) {
+		// Under READ COMMITTED, a concurrent rotation may have committed while this
+		// transaction waited on FOR UPDATE; re-check replay history before returning ErrNotFound.
+		if handled, rErr := handleRefreshReplayTx(ctx, tx, params, now); handled || rErr != nil {
+			return storage.RotatedRefreshToken{}, rErr
+		}
 		return storage.RotatedRefreshToken{}, storage.ErrNotFound
 	}
 	if err != nil {
@@ -1520,6 +1804,17 @@ func (s *Store) RotateRefreshToken(ctx context.Context, params storage.RotateRef
 	}
 	if revoked.Valid || !g.ExpiresAt.After(now) {
 		return storage.RotatedRefreshToken{}, storage.ErrRefreshRevoked
+	}
+	if g.SessionID != "" {
+		var sessRev sql.NullTime
+		var sessExp time.Time
+		sErr := tx.QueryRowContext(ctx, `SELECT revoked_at, expires_at FROM browser_sessions WHERE id=$1`, g.SessionID).Scan(&sessRev, &sessExp)
+		if errors.Is(sErr, sql.ErrNoRows) || (sErr == nil && (sessRev.Valid || !sessExp.After(now))) {
+			return storage.RotatedRefreshToken{}, storage.ErrRefreshRevoked
+		}
+		if sErr != nil {
+			return storage.RotatedRefreshToken{}, sErr
+		}
 	}
 
 	newExp := params.NewExpiresAt.UTC().Truncate(time.Microsecond)
@@ -1580,12 +1875,24 @@ func (s *Store) RevokeGrant(ctx context.Context, grantID string, now time.Time, 
 	return tx.Commit()
 }
 
+func (s *Store) RevokeAllPrincipalGrants(ctx context.Context, principalID, reason string, now time.Time) (int64, error) {
+	ts := now.UTC().Truncate(time.Microsecond)
+	if reason == "" {
+		reason = "credential_changed"
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE oidc_grants SET revoked_at=$1, revocation_reason=$2 WHERE subject_principal_id=$3 AND revoked_at IS NULL`, ts, reason, principalID)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
 func (s *Store) GetGrantByID(ctx context.Context, grantID string) (storage.OIDCGrant, error) {
 	var g storage.OIDCGrant
 	var scopesJSON, amrJSON string
 	var rev sql.NullTime
-	err := s.db.QueryRowContext(ctx, `SELECT id, family_id, current_token_sha256, previous_token_sha256, application_id, subject_principal_id, actor_principal_id, auth_source, scopes, amr, auth_time, expires_at, revoked_at FROM oidc_grants WHERE id=$1`, grantID).Scan(
-		&g.ID, &g.FamilyID, &g.CurrentTokenSHA256, &g.PreviousTokenSHA256, &g.ApplicationID, &g.SubjectPrincipalID, &g.ActorPrincipalID, &g.AuthSource, &scopesJSON, &amrJSON, &g.AuthTime, &g.ExpiresAt, &rev)
+	err := s.db.QueryRowContext(ctx, `SELECT id, family_id, current_token_sha256, previous_token_sha256, application_id, subject_principal_id, actor_principal_id, COALESCE(session_id, ''), auth_source, scopes, amr, auth_time, expires_at, revoked_at FROM oidc_grants WHERE id=$1`, grantID).Scan(
+		&g.ID, &g.FamilyID, &g.CurrentTokenSHA256, &g.PreviousTokenSHA256, &g.ApplicationID, &g.SubjectPrincipalID, &g.ActorPrincipalID, &g.SessionID, &g.AuthSource, &scopesJSON, &amrJSON, &g.AuthTime, &g.ExpiresAt, &rev)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.OIDCGrant{}, storage.ErrNotFound
 	}
@@ -1609,6 +1916,9 @@ func (s *Store) CreateSigningKey(ctx context.Context, k storage.SigningKey, acto
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO signing_keys (kid, alg, status, public_jwk_json, private_key_ciphertext, created_at, rotated_at, expires_at) VALUES ($1,$2,$3,$4,$5,$6,$7,$8)`,
 		k.KID, k.Alg, k.Status, k.PublicJWKJSON, k.PrivateKeyCiphertext, now, nullTime(k.RotatedAt), nullTime(k.ExpiresAt)); err != nil {
 		return err
@@ -1652,6 +1962,9 @@ func (s *Store) RotateSigningKey(ctx context.Context, alg string, newKey storage
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE signing_keys SET status='verify_only', rotated_at=$1, expires_at=$2 WHERE alg=$3 AND status='active'`, now, verifyUntil, alg); err != nil {
 		return err
 	}
@@ -1681,6 +1994,9 @@ func (s *Store) CreateInvitation(ctx context.Context, inv storage.Invitation, ou
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, true); err != nil {
+		return err
+	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO invitations (id, token_sha256, principal_id, preset_groups_json, created_by, expires_at, consumed_at) VALUES ($1,$2,$3,$4,$5,$6,NULL)`,
 		inv.ID, inv.TokenSHA256, nullString(inv.PrincipalID), mustJSON(inv.PresetGroups, "[]"), nullString(inv.CreatedBy), inv.ExpiresAt.UTC().Truncate(time.Microsecond)); err != nil {
 		return err
@@ -1757,6 +2073,9 @@ func (s *Store) ConsumeInvitation(ctx context.Context, params storage.ConsumeInv
 		return storage.ConsumeInvitationResult{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
+	if err := assertNotLockedDownTx(ctx, tx, false); err != nil {
+		return storage.ConsumeInvitationResult{}, err
+	}
 
 	var inv storage.Invitation
 	var pid, createdBy sql.NullString
@@ -1953,7 +2272,11 @@ func (s *Store) ExportAuditEvents(ctx context.Context) ([]storage.AuditEvent, er
 	return out, rows.Err()
 }
 
-func (s *Store) PurgeAuditEvents(ctx context.Context) (int64, error) {
+func (s *Store) PurgeAuditEvents(ctx context.Context, actorID, clientIP string, now time.Time) (int64, error) {
+	ts := now.UTC().Truncate(time.Microsecond)
+	if now.IsZero() {
+		ts = time.Now().UTC().Truncate(time.Microsecond)
+	}
 	tx, err := s.db.BeginTx(ctx, nil)
 	if err != nil {
 		return 0, err
@@ -1964,6 +2287,17 @@ func (s *Store) PurgeAuditEvents(ctx context.Context) (int64, error) {
 		return 0, err
 	}
 	n, _ := res.RowsAffected()
+	if err := insertAuditTx(ctx, tx, storage.AuditEvent{
+		ID:               crypto.NewUUIDv7(),
+		OccurredAt:       ts,
+		EventType:        "admin.audit_purged",
+		ActorPrincipalID: actorID,
+		IPAddr:           clientIP,
+		Outcome:          storage.AuditOutcomeSuccess,
+		MetadataJSON:     mustJSON(map[string]int64{"deleted": n}, "{}"),
+	}); err != nil {
+		return 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, err
 	}
@@ -2245,8 +2579,8 @@ func nullString(s string) sql.NullString {
 func (s *Store) GetLockdownState(ctx context.Context) (storage.LockdownState, error) {
 	var st storage.LockdownState
 	var engaged sql.NullTime
-	err := s.db.QueryRowContext(ctx, `SELECT mode, reason, actor, source, engaged_at, updated_at FROM system_lockdown WHERE id = 1`).
-		Scan(&st.Mode, &st.Reason, &st.Actor, &st.Source, &engaged, &st.UpdatedAt)
+	err := s.db.QueryRowContext(ctx, `SELECT mode, reason, actor, source, COALESCE(generation, 0), COALESCE(evacuation_epoch, 0), engaged_at, updated_at FROM system_lockdown WHERE id = 1`).
+		Scan(&st.Mode, &st.Reason, &st.Actor, &st.Source, &st.Generation, &st.EvacuationEpoch, &engaged, &st.UpdatedAt)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storage.LockdownState{Mode: storage.LockdownNormal}, nil
 	}
@@ -2295,9 +2629,15 @@ func (s *Store) SetLockdownState(ctx context.Context, params storage.SetLockdown
 	}
 
 	fromMode := storage.LockdownNormal
+	var prevGen, prevEvac int64
 	var prevEngaged sql.NullTime
-	if err := tx.QueryRowContext(ctx, `SELECT mode, engaged_at FROM system_lockdown WHERE id = 1`).Scan(&fromMode, &prevEngaged); err != nil && !errors.Is(err, sql.ErrNoRows) {
+	if err := tx.QueryRowContext(ctx, `SELECT mode, COALESCE(generation, 0), COALESCE(evacuation_epoch, 0), engaged_at FROM system_lockdown WHERE id = 1`).Scan(&fromMode, &prevGen, &prevEvac, &prevEngaged); err != nil && !errors.Is(err, sql.ErrNoRows) {
 		return storage.SetLockdownResult{}, err
+	}
+	newGen := prevGen + 1
+	newEvac := prevEvac
+	if params.Mode == storage.LockdownEvacuate {
+		newEvac++
 	}
 
 	var engagedAt *time.Time
@@ -2311,28 +2651,32 @@ func (s *Store) SetLockdownState(ctx context.Context, params storage.SetLockdown
 	}
 
 	if _, err := tx.ExecContext(ctx, `
-		INSERT INTO system_lockdown (id, mode, reason, actor, source, engaged_at, updated_at)
-		VALUES (1, $1, $2, $3, $4, $5, $6)
+		INSERT INTO system_lockdown (id, mode, reason, actor, source, generation, evacuation_epoch, engaged_at, updated_at)
+		VALUES (1, $1, $2, $3, $4, $5, $6, $7, $8)
 		ON CONFLICT (id) DO UPDATE SET
 			mode = EXCLUDED.mode,
 			reason = EXCLUDED.reason,
 			actor = EXCLUDED.actor,
 			source = EXCLUDED.source,
+			generation = EXCLUDED.generation,
+			evacuation_epoch = EXCLUDED.evacuation_epoch,
 			engaged_at = EXCLUDED.engaged_at,
 			updated_at = EXCLUDED.updated_at`,
-		params.Mode, params.Reason, params.Actor, params.Source, nullTime(engagedAt), now); err != nil {
+		params.Mode, params.Reason, params.Actor, params.Source, newGen, newEvac, nullTime(engagedAt), now); err != nil {
 		return storage.SetLockdownResult{}, err
 	}
 
 	res := storage.SetLockdownResult{
 		FromMode: fromMode,
 		State: storage.LockdownState{
-			Mode:      params.Mode,
-			Reason:    params.Reason,
-			Actor:     params.Actor,
-			Source:    params.Source,
-			EngagedAt: engagedAt,
-			UpdatedAt: now,
+			Mode:            params.Mode,
+			Reason:          params.Reason,
+			Actor:           params.Actor,
+			Source:          params.Source,
+			Generation:      newGen,
+			EvacuationEpoch: newEvac,
+			EngagedAt:       engagedAt,
+			UpdatedAt:       now,
 		},
 	}
 
@@ -2456,6 +2800,39 @@ func containsStr(slice []string, target string) bool {
 		}
 	}
 	return false
+}
+
+func (s *Store) PurgeExpiredAuthArtifacts(ctx context.Context, now time.Time, batchLimit int) (storage.PurgeResult, error) {
+	now = now.UTC().Truncate(time.Microsecond)
+	if batchLimit <= 0 {
+		batchLimit = 500
+	}
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return storage.PurgeResult{}, err
+	}
+	defer func() { _ = tx.Rollback() }()
+	pr, err := tx.ExecContext(ctx,
+		`DELETE FROM pending_auth_transactions WHERE id IN (SELECT id FROM pending_auth_transactions WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2)`,
+		now, batchLimit)
+	if err != nil {
+		return storage.PurgeResult{}, err
+	}
+	pendingDeleted, _ := pr.RowsAffected()
+	cr, err := tx.ExecContext(ctx,
+		`DELETE FROM oidc_auth_codes WHERE code_sha256 IN (SELECT code_sha256 FROM oidc_auth_codes WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2)`,
+		now, batchLimit)
+	if err != nil {
+		return storage.PurgeResult{}, err
+	}
+	codesDeleted, _ := cr.RowsAffected()
+	if err := tx.Commit(); err != nil {
+		return storage.PurgeResult{}, err
+	}
+	return storage.PurgeResult{
+		PendingTxDeleted: pendingDeleted,
+		AuthCodesDeleted: codesDeleted,
+	}, nil
 }
 
 func escapeLike(s string) string {

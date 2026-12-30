@@ -174,7 +174,10 @@ func (s *Server) handleAdminCreateInvitation(w http.ResponseWriter, r *http.Requ
 		EmailTo      string   `json:"email_to"`
 		TTLHours     int      `json:"ttl_hours"`
 	}
-	_ = decodeJSON(w, r, &req)
+	if err := decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	ttl := 24 * time.Hour
 	if req.TTLHours > 0 && req.TTLHours <= 168 {
 		ttl = time.Duration(req.TTLHours) * time.Hour
@@ -783,13 +786,13 @@ func (s *Server) handleAdminExportAudit(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleAdminPurgeAudit(w http.ResponseWriter, r *http.Request) {
 	_, actor, _ := s.currentSession(r)
-	deleted, err := s.store.PurgeAuditEvents(r.Context())
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+	deleted, err := s.store.PurgeAuditEvents(r.Context(), actor.ID, ip, now)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to purge audit events")
 		return
 	}
-	now := time.Now().UTC()
-	ip := ClientIP(r, s.cfg)
 	s.logger.Warn("admin purged audit log", "actor", actor.Username, "deleted", deleted, "ip", ip)
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
@@ -1081,48 +1084,29 @@ func (s *Server) handleAdminRevokeAllPrincipalSessions(w http.ResponseWriter, r 
 	_, actor, _ := s.currentSession(r)
 	id := chi.URLParam(r, "id")
 	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
 
-	if _, err := s.store.GetPrincipalByID(ctx, id); err != nil {
+	sessionsRevoked, grantsRevoked, err := s.store.RevokeAllPrincipalAccess(ctx, id, now, actor.ID, ip)
+	if err != nil {
 		if errors.Is(err, storage.ErrNotFound) {
 			writeAPIError(w, http.StatusNotFound, "principal not found")
 			return
 		}
-		writeAPIError(w, http.StatusInternalServerError, "failed to load principal")
+		writeAPIError(w, http.StatusInternalServerError, "failed to revoke sessions and grants")
 		return
 	}
-
-	active, err := s.store.ListPrincipalSessions(ctx, id, now)
-	if err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to list active sessions")
-		return
-	}
-	if err := s.store.RevokeAllPrincipalSessions(ctx, id, now); err != nil {
-		writeAPIError(w, http.StatusInternalServerError, "failed to revoke sessions")
-		return
-	}
-	meta, _ := json.Marshal(map[string]int{"revoked_count": len(active)})
-	ip := ClientIP(r, s.cfg)
-	_ = s.store.WriteAuditEvent(ctx, storage.AuditEvent{
-		ID:                 crypto.NewUUIDv7(),
-		OccurredAt:         now,
-		EventType:          "admin.sessions.revoke_all",
-		ActorPrincipalID:   actor.ID,
-		SubjectPrincipalID: id,
-		IPAddr:             ip,
-		Outcome:            "success",
-		MetadataJSON:       string(meta),
-	})
 	s.alerts.Notify(ctx, events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "admin.sessions.revoke_all",
 		Target:     id,
 		IPAddr:     ip,
-		Detail:     "Admin " + actor.Username + " revoked " + strconv.Itoa(len(active)) + " active session(s).",
+		Detail:     "Admin " + actor.Username + " revoked " + strconv.FormatInt(sessionsRevoked, 10) + " active session(s) and " + strconv.FormatInt(grantsRevoked, 10) + " refresh grant(s).",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{
-		"revoked_count": len(active),
-		"self_revoked":  id == actor.ID,
+		"revoked_count":        sessionsRevoked,
+		"grants_revoked_count": grantsRevoked,
+		"self_revoked":         id == actor.ID,
 	})
 }
 
@@ -1431,8 +1415,20 @@ func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
 
 	now := time.Now().UTC()
-	tmpPath := filepath.Join(os.TempDir(), "lockpin-backup-"+crypto.NewUUIDv7()+".ddb")
-	defer func() { _ = os.Remove(tmpPath) }()
+	tmpDir, err := os.MkdirTemp("", "lockpin-backup-*")
+	if err != nil {
+		s.logger.Error("create backup temp dir failed", "actor_id", actor.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to create backup")
+		return
+	}
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		s.logger.Error("chmod backup temp dir failed", "actor_id", actor.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to create backup")
+		return
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpPath := filepath.Join(tmpDir, "lockpin-backup-"+crypto.NewUUIDv7()+".ddb")
 
 	if err := s.store.Backup(ctx, tmpPath); err != nil {
 		s.logger.Error("online decentdb backup failed", "actor_id", actor.ID, "error", err)

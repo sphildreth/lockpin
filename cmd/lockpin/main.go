@@ -35,9 +35,10 @@ import (
 	"github.com/sphildreth/lockpin/internal/web"
 )
 
-var version = "1.2.0-dev"
+var version = "1.2.1-dev"
 
 func main() {
+	restrictUmask()
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		var uerr usageError
 		if errors.As(err, &uerr) {
@@ -426,6 +427,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 
 	webSrv := web.NewServer(web.ServerDeps{
 		Config:    cfg,
+		Version:   version,
 		Store:     store,
 		Directory: dirSvc,
 		Access:    accessSvc,
@@ -444,6 +446,7 @@ func cmdServe(args []string, stdout, stderr io.Writer) error {
 		return fmt.Errorf("apply lockdown boot failsafe: %w", err)
 	}
 	webSrv.Lockdown().StartPoller(ctx, time.Second)
+	webSrv.StartJanitor(ctx, time.Minute)
 
 	cleanupCTL, err := startLockdownControlSocket(ctx, cfg.EffectiveControlSocket(), store, webSrv.Lockdown(), cfg.Security.EnableLegacyRS256)
 	if err != nil {
@@ -610,6 +613,20 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	fmt.Fprintf(stdout, "[OK] master key loaded and HKDF subkeys derived\n")
 
+	if cfg.Storage.Provider == config.ProviderDecentDB {
+		dbPath := cfg.Storage.DecentDB.Path
+		dbDir := filepath.Dir(dbPath)
+		if fi, sErr := os.Stat(dbDir); sErr == nil && fi.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("[FAIL] decentdb directory %q has overly permissive mode %04o (expected 0700)", dbDir, fi.Mode().Perm())
+		}
+		for _, p := range []string{dbPath, dbPath + ".wal", dbPath + "-wal", dbPath + ".coord", dbPath + "-coord", dbPath + ".lock"} {
+			if fi, sErr := os.Stat(p); sErr == nil && fi.Mode().Perm()&0o077 != 0 {
+				return fmt.Errorf("[FAIL] decentdb file %q has overly permissive mode %04o (expected 0600)", p, fi.Mode().Perm())
+			}
+		}
+		fmt.Fprintf(stdout, "[OK] decentdb directory and file permissions restricted\n")
+	}
+
 	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 	defer cancel()
 
@@ -622,7 +639,6 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	if cfg.Storage.Provider == config.ProviderDecentDB && cfg.Storage.DecentDB.Encrypt {
 		fmt.Fprintf(stdout, "[OK] decentdb transparent data encryption enabled\n")
 	}
-
 	ver, err := store.SchemaVersion(ctx)
 	if err != nil {
 		return fmt.Errorf("[FAIL] schema version: %w", err)
@@ -653,7 +669,7 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies is empty (Security & Trust shows \"Degraded: Permissive\"; set trusted_proxies / LOCKPIN_TRUSTED_PROXIES to explicit reverse-proxy CIDRs such as 127.0.0.1/32)\n")
 	} else {
 		warnings++
-		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies contains a wildcard CIDR (0.0.0.0/0 or ::/0) (Security & Trust shows \"Degraded: Permissive\"; replace with explicit reverse-proxy CIDRs)\n")
+		fmt.Fprintf(stdout, "[WARN] proxy trust degraded: trusted_proxies contains an overly broad CIDR (require IPv4 /24-/32 or IPv6 /64-/128) (Security & Trust shows \"Degraded: Permissive\"; use explicit reverse-proxy addresses or a dedicated small CIDR)\n")
 	}
 
 	if cfg.Security.Argon2MemoryKiB >= config.MinArgon2MemoryKiB &&

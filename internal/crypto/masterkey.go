@@ -37,6 +37,8 @@ const (
 
 	// OutboxEncryptedPrefix marks an AES-256-GCM encrypted outbox payload.
 	OutboxEncryptedPrefix = "enc:v1:"
+	// PendingTOTPEncryptedPrefix marks an AES-256-GCM encrypted pending TOTP enrollment secret.
+	PendingTOTPEncryptedPrefix = "enc:v1:"
 )
 
 var (
@@ -216,6 +218,28 @@ func (e *Envelope) DecryptTOTP(principalID string, ciphertext []byte) ([]byte, e
 	return open(e.totpAEAD, totpAAD(principalID), ciphertext)
 }
 
+// EncryptPendingTOTP encrypts an in-flight TOTP enrollment secret bound to (txID, principalID).
+func (e *Envelope) EncryptPendingTOTP(txID, principalID string, plaintext []byte) (string, error) {
+	ct, err := seal(e.totpAEAD, pendingTOTPAAD(txID, principalID), plaintext)
+	if err != nil {
+		return "", err
+	}
+	return PendingTOTPEncryptedPrefix + base64.StdEncoding.EncodeToString(ct), nil
+}
+
+// DecryptPendingTOTP decrypts an in-flight TOTP enrollment secret. Plaintext values
+// without PendingTOTPEncryptedPrefix are rejected.
+func (e *Envelope) DecryptPendingTOTP(txID, principalID, stored string) ([]byte, error) {
+	if !strings.HasPrefix(stored, PendingTOTPEncryptedPrefix) {
+		return nil, ErrDecryptionFailed
+	}
+	raw, err := base64.StdEncoding.DecodeString(strings.TrimPrefix(stored, PendingTOTPEncryptedPrefix))
+	if err != nil {
+		return nil, ErrDecryptionFailed
+	}
+	return open(e.totpAEAD, pendingTOTPAAD(txID, principalID), raw)
+}
+
 // EncryptOutboxPayload encrypts an outbox message payload bound to msgID.
 func (e *Envelope) EncryptOutboxPayload(msgID string, plaintext []byte) (string, error) {
 	ct, err := seal(e.outboxAEAD, outboxAAD(msgID), plaintext)
@@ -244,6 +268,10 @@ func jwkAAD(kid, alg string) []byte {
 
 func totpAAD(principalID string) []byte {
 	return []byte("credentials_totp:secret:" + principalID)
+}
+
+func pendingTOTPAAD(txID, principalID string) []byte {
+	return []byte("pending_auth_transactions:totp_secret:" + txID + ":" + principalID)
 }
 
 func outboxAAD(msgID string) []byte {

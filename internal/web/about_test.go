@@ -124,6 +124,7 @@ func newAboutTestEnv(t *testing.T, mutateCfg func(*config.Config)) aboutTestEnv 
 
 	srv := NewServer(ServerDeps{
 		Config:    cfg,
+		Version:   "1.2.1",
 		Store:     s,
 		Directory: dir,
 		Access:    acc,
@@ -204,6 +205,9 @@ func TestAboutPublicTier1(t *testing.T) {
 	if err := json.Unmarshal(w.Body.Bytes(), &dto); err != nil {
 		t.Fatal(err)
 	}
+	if dto.Version != "1.2.1" {
+		t.Fatalf("expected version 1.2.1, got %q", dto.Version)
+	}
 	if dto.CanonicalOrigin != "https://auth.lab.example.com" {
 		t.Fatalf("expected static canonical_origin, got %q", dto.CanonicalOrigin)
 	}
@@ -212,7 +216,7 @@ func TestAboutPublicTier1(t *testing.T) {
 	}
 	for _, wantCap := range []string{
 		"OpenID Connect Core",
-		"OAuth 2.0 + Mandatory PKCE (S256)",
+		"OAuth 2.0 + S256 PKCE (Required by Default)",
 		"Phishing-Resistant WebAuthn / Passkeys",
 		"Strict Session Isolation",
 	} {
@@ -470,11 +474,11 @@ func TestAboutPostureTier2AuthenticatedAndZeroRecon(t *testing.T) {
 }
 
 func TestAboutPostureLiveDegradation(t *testing.T) {
-	// Dev-mode HTTP + permissive 0.0.0.0/0 proxy trust + legacy non-PKCE client.
+	// Dev-mode HTTP + overly broad super-net proxy trust + legacy non-PKCE client.
 	ae := newAboutTestEnv(t, func(cfg *config.Config) {
 		cfg.Issuer = "http://localhost:8080"
 		cfg.DevInsecureLocalhost = true
-		cfg.TrustedProxies = []string{"0.0.0.0/0"}
+		cfg.TrustedProxies = nil
 	})
 	ctx := context.Background()
 

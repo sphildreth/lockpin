@@ -52,7 +52,20 @@ export function LoginPage() {
     void (async () => {
       try {
         await fetchSession();
-        const state = await apiRequest<TxState>('/api/v1/auth/tx');
+        const hashParams = new URLSearchParams(window.location.hash.replace(/^#/, ''));
+        const txRef = hashParams.get('tx') || '';
+        let state: TxState;
+        try {
+          state = txRef
+            ? await apiRequest<TxState>('/api/v1/auth/tx', {
+                headers: { 'X-LockPin-Tx': txRef },
+              })
+            : await apiRequest<TxState>('/api/v1/auth/tx');
+        } finally {
+          if (txRef) {
+            window.history.replaceState(null, '', window.location.pathname + window.location.search);
+          }
+        }
         if (state.step === 'complete' && state.redirect_to) {
           handleRedirect(state.redirect_to);
           return;
@@ -183,7 +196,7 @@ export function LoginPage() {
         <Card withBorder shadow="sm" radius="md" p="xl">
           <Stack gap="md">
             <Center>
-              <LockPinLogo height={44} />
+              <LockPinLogo height={120} />
             </Center>
             <Stack gap={2} ta="center">
               <Title order={3}>
@@ -264,7 +277,7 @@ export function LoginPage() {
             {tx?.step === 'step_up_passkey' && (
               <Stack gap="sm">
                 <Text size="sm" c="dimmed">
-                  This application requires a fresh hardware-backed passkey verification.
+                  This application requires a fresh passkey verification.
                 </Text>
                 <Button
                   leftSection={<IconShieldLock size={16} />}

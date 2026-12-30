@@ -13,6 +13,7 @@ import { IconLock, IconShieldCheck, IconWorld } from '@tabler/icons-react';
 
 interface PublicAboutInfo {
   display_name: string;
+  version?: string;
   canonical_origin: string;
   capabilities: string[];
   cookie_notice: string;
@@ -21,10 +22,11 @@ interface PublicAboutInfo {
 
 const STATIC_DEFAULTS: PublicAboutInfo = {
   display_name: 'LockPin',
+  version: '',
   canonical_origin: '',
   capabilities: [
     'OpenID Connect Core',
-    'OAuth 2.0 + Mandatory PKCE (S256)',
+    'OAuth 2.0 + S256 PKCE (Required by Default)',
     'Phishing-Resistant WebAuthn / Passkeys',
     'Strict Session Isolation',
   ],
@@ -49,6 +51,7 @@ export function PublicTrustFooter() {
         if (!active || !data) return;
         setInfo({
           display_name: data.display_name || STATIC_DEFAULTS.display_name,
+          version: data.version || '',
           // Never fall back to window.location.origin; strictly display server-configured origin.
           canonical_origin: data.canonical_origin || '',
           capabilities:
@@ -72,6 +75,7 @@ export function PublicTrustFooter() {
       <Group justify="center" gap="xs" mt="xs" wrap="wrap">
         <Text size="xs" c="dimmed">
           {info.display_name}
+          {info.version ? ` v${info.version.replace(/^v/, '')}` : ''}
         </Text>
         <Text size="xs" c="dimmed" aria-hidden="true">
           ·
