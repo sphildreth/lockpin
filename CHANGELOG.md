@@ -20,8 +20,10 @@ date or duration estimates.
 
 ### Changed
 
-- **Larger login logo**: Increased the LockPin SVG logo height on `/login` from
-  `44px` to `120px` so the emblem and wordmark render clearly.
+- **Larger login logo & emblem-only app header icon**: Increased the LockPin
+  SVG logo height on `/login` from `44px` to `120px`, and switched the
+  authenticated app header logo (Account, Admin, Principal Detail, and About
+  pages) to the text-free `/icon-192x192.png` emblem at `38px` for clarity.
 
 ### Security
 
