@@ -2934,20 +2934,69 @@ func (s *Store) PurgeExpiredAuthArtifacts(ctx context.Context, now time.Time, ba
 		return storage.PurgeResult{}, err
 	}
 	defer func() { _ = tx.Rollback() }()
-	pr, err := tx.ExecContext(ctx,
-		`DELETE FROM pending_auth_transactions WHERE id IN (SELECT id FROM pending_auth_transactions WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2)`,
+
+	txRows, err := tx.QueryContext(ctx,
+		`SELECT id FROM pending_auth_transactions WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2`,
 		now, batchLimit)
 	if err != nil {
 		return storage.PurgeResult{}, err
 	}
-	pendingDeleted, _ := pr.RowsAffected()
-	cr, err := tx.ExecContext(ctx,
-		`DELETE FROM oidc_auth_codes WHERE code_sha256 IN (SELECT code_sha256 FROM oidc_auth_codes WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2)`,
+	var txIDs []string
+	for txRows.Next() {
+		var id string
+		if err := txRows.Scan(&id); err != nil {
+			_ = txRows.Close()
+			return storage.PurgeResult{}, err
+		}
+		txIDs = append(txIDs, id)
+	}
+	if err := txRows.Err(); err != nil {
+		_ = txRows.Close()
+		return storage.PurgeResult{}, err
+	}
+	_ = txRows.Close()
+
+	var pendingDeleted int64
+	for _, id := range txIDs {
+		res, err := tx.ExecContext(ctx, `DELETE FROM pending_auth_transactions WHERE id=$1`, id)
+		if err != nil {
+			return storage.PurgeResult{}, err
+		}
+		n, _ := res.RowsAffected()
+		pendingDeleted += n
+	}
+
+	codeRows, err := tx.QueryContext(ctx,
+		`SELECT code_sha256 FROM oidc_auth_codes WHERE expires_at <= $1 OR consumed_at IS NOT NULL LIMIT $2`,
 		now, batchLimit)
 	if err != nil {
 		return storage.PurgeResult{}, err
 	}
-	codesDeleted, _ := cr.RowsAffected()
+	var codeHashes [][]byte
+	for codeRows.Next() {
+		var h []byte
+		if err := codeRows.Scan(&h); err != nil {
+			_ = codeRows.Close()
+			return storage.PurgeResult{}, err
+		}
+		codeHashes = append(codeHashes, h)
+	}
+	if err := codeRows.Err(); err != nil {
+		_ = codeRows.Close()
+		return storage.PurgeResult{}, err
+	}
+	_ = codeRows.Close()
+
+	var codesDeleted int64
+	for _, h := range codeHashes {
+		res, err := tx.ExecContext(ctx, `DELETE FROM oidc_auth_codes WHERE code_sha256=$1`, h)
+		if err != nil {
+			return storage.PurgeResult{}, err
+		}
+		n, _ := res.RowsAffected()
+		codesDeleted += n
+	}
+
 	if err := tx.Commit(); err != nil {
 		return storage.PurgeResult{}, err
 	}

@@ -1711,13 +1711,20 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 		t.Fatalf("expected redirect to /login?tx=, got %d %q", faW.Code, faW.Header().Get("Location"))
 	}
 	var faTxCookie *http.Cookie
+	var faStateCookie *http.Cookie
 	for _, c := range faW.Result().Cookies() {
 		if strings.Contains(c.Name, "lockpin_tx") {
 			faTxCookie = c
 		}
+		if strings.Contains(c.Name, "lockpin_fa_state_dash") {
+			faStateCookie = c
+		}
 	}
 	if faTxCookie == nil {
 		t.Fatal("expected tx cookie from /auth/forward")
+	}
+	if faStateCookie == nil {
+		t.Fatal("expected pre-auth state cookie from /auth/forward")
 	}
 
 	// Complete login on auth host -> password step stops at MFA (C1 regression check!).
@@ -1757,6 +1764,7 @@ func TestAdminMFAAndAccountReauthEnforcement(t *testing.T) {
 	// Exchange handoff token on app host -> sets app-scoped cookie & redirects cleanly without token.
 	exchReq := httptest.NewRequest(http.MethodGet, "/auth/forward?app=dash", nil)
 	exchReq.Header.Set("Accept", "text/html")
+	exchReq.AddCookie(faStateCookie)
 	exchReq.URL.RawQuery = "app=dash&__lockpin_fa=" + strings.SplitN(faState.RedirectTo, "__lockpin_fa=", 2)[1]
 	exchW := httptest.NewRecorder()
 	h.ServeHTTP(exchW, exchReq)
