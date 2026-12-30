@@ -13,6 +13,8 @@
 </p>
 
 <p align="center">
+  <a href="https://github.com/sphildreth/lockpin/actions/workflows/release.yml"><img src="https://github.com/sphildreth/lockpin/actions/workflows/release.yml/badge.svg" alt="Release workflow status" /></a>
+  <a href="https://github.com/sphildreth/lockpin/releases"><img src="https://img.shields.io/github/v/release/sphildreth/lockpin" alt="Latest release" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-1E5AA8.svg" alt="License: Apache-2.0" /></a>
   <a href="go.mod"><img src="https://img.shields.io/badge/Go-1.27.2-00ADD8.svg" alt="Go 1.27.2" /></a>
   <a href="ui/package.json"><img src="https://img.shields.io/badge/UI-React%2018%20%C2%B7%20Mantine%207-339AF0.svg" alt="UI: React 18 and Mantine 7" /></a>
@@ -53,9 +55,9 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
   - WebAuthn / FIDO2 passkeys and hardware security keys (`go-webauthn/webauthn`) with strict `RPID`/`Origin` alignment and `sign_count` clone detection.
   - RFC 6238 TOTP (`pquerna/otp`) with locally rendered PNG QR codes (no external QR API calls) and single-use hashed recovery codes.
   - Server-bound transaction state machine driving password, passkey, TOTP, recovery code, and step-up MFA flows.
-- **OpenID Connect 1.0 Provider (`internal/oidc`):** Discovery (`/.well-known/openid-configuration`), JWKS (`/oidc/jwks`), Authorization Code flow with mandatory `S256` PKCE by default (per-client opt-out for legacy apps), `RS256` and `EdDSA` signing with key rotation, Refresh Token rotation with family replay revocation, Client Credentials grant, UserInfo, and RP-Initiated Logout.
+- **OpenID Connect 1.0 Provider (`internal/oidc`):** Discovery (`/.well-known/openid-configuration`), JWKS (`/oidc/jwks`), Authorization Code flow with mandatory `S256` PKCE for public clients and by default for confidential clients (per-client opt-out only for legacy confidential apps; verified atomically inside `RedeemCode` before grant creation, burning codes on failure), `prompt=login`, `prompt=none`, and `max_age` handling, `RS256` and `EdDSA` signing with multi-replica key cache refresh and rotation, Refresh Token rotation with family replay revocation, Client Credentials grant, UserInfo, and RP-Initiated Logout.
 - **Application Presets & Access Control (`internal/access`):** Deny-by-default group/principal grants, per-application assurance tiers (`standard`, `mfa_required`, `passkey_required`) with `max_auth_age_seconds` step-up windows, validated **Branding Image URLs** (`icon`, allowing empty, root-relative `/...`, or `http(s)://` URLs; unsafe schemes rejected), and built-in presets for **Proxmox VE/PBS**, **Vaultwarden**, **Jellyfin**, **Grafana**, **pgAdmin**, and **`entra_compat`** (`oid`, `tid`, `roles`, `scp`, UPN `preferred_username`).
-- **Reverse-Proxy Forward Auth (`GET /auth/forward`):** Built-in subrequest endpoint for Caddy, Traefik, and Nginx enforcing group and assurance policies, stripping spoofed `X-LockPin-*` headers, restricting redirects to registered app hosts, and honoring `X-Forwarded-*` only from `trusted_proxies` CIDRs.
+- **Reverse-Proxy Forward Auth (`GET /auth/forward`):** Built-in subrequest endpoint for Caddy, Traefik, and Nginx enforcing group and assurance policies, stripping spoofed `X-LockPin-*` headers, restricting redirects to registered app hosts, performing single-use cross-host handoffs (`__lockpin_fa` under a dedicated `forward_auth_handoff` transaction kind) that mint app-scoped cookies (`__Host-lockpin_fa_<slug>`, rejected on IdP and `/api/v1/*` routes), and honoring `X-Forwarded-*` only from `trusted_proxies` CIDRs.
 - **Unified Portal & Lazy-Loaded Admin SPA (`ui/`):**
   - **User Account Overview & Security (`/account`, `/account/security`):** Application launcher displaying app branding icons, overview dashboard (`GET /api/v1/account/overview`) with last authenticated time, current vs. previous sign-in IP change alerts, MFA/recovery/session concerns, Recent Activity table, and self-service passkey, TOTP, password, and session management (requiring fresh re-authentication via `POST /api/v1/account/reauth` and revoking other sessions on credential changes).
   - **Lazy-Loaded Admin Console (`/admin/*`):**
@@ -63,7 +65,7 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
     - **Principals & Invites:** create, edit, enable, and disable users (with self-demote and self-disable lockout guards), plus a dedicated **User Profile Detail** view (`/admin/principals/:id` via `GET /api/v1/admin/principals/:id`) showing stats, application grants, credentials, recent audit events, and immediate revoke-all-sessions.
     - **Groups & Applications:** create, delete, and manage group memberships; create, edit (including Branding Image URL with live preview thumbnail), and delete applications; rotate OIDC client secrets; manage group/principal access grants; and copy a ready-to-use Caddy `forward_auth` snippet for forward-auth apps.
     - **Operations:** active `RS256` / `EdDSA` signing key rotation and server-backed sortable/filterable **Audit Log** (`GET /api/v1/admin/audit` with free-text `q` search, `outcome`, `actor_id`, `subject_id`, `application_id`, allowlisted `sort_by`/`sort_dir`, and Subject profile links).
-- **Security & Operations:** HKDF-SHA256 + AES-256-GCM envelope encryption with row-bound AAD for stored JWK private keys, TOTP secrets, and encrypted outbox payloads (purged to `{}` immediately on delivery); strict startup `master_key_file` permission enforcement (`0600`/`0400`); `__Host-` `HttpOnly` `SameSite=Lax` cookies; CSRF (`Sec-Fetch-Site` + `X-LockPin-CSRF`); right-to-left `X-Forwarded-For` parsing for `trusted_proxies`; CSP `img-src` scoped to `'self' data: https:` (plus `http:` only in non-HTTPS dev mode); bounded request bodies (`64 KiB`) on `/oidc/token` and WebAuthn finish endpoints; real WebAuthn User Verification (`UV`) tracking in `amr`; dummy Argon2id timing equalization and generic login errors to prevent username enumeration; admin MFA & freshness policies (`security.admin_require_mfa`, `security.admin_mfa_max_age`, `security.admin_sensitive_mfa_max_age`) and account credential re-auth (`security.account_reauth_window`); strict service-layer enum validation with fail-closed assurance evaluation; configuration-driven brute-force protection (`security.rate_limit`: tiered per-IP rate limiting, DB-backed per-`(account, IP)` exponential cooldown lockouts, `Retry-After` headers, and `auth.rate_limited` audit events); persistent TOTP step replay prevention (`credentials_totp.last_used_step`); HKDF-keyed HMAC-SHA256 recovery codes bound to `principal_id` (with legacy SHA-256 fallback); transactional audit + outbox worker (`internal/events`) with zero network I/O inside DB transactions delivering optional SMTP emails (`email.*`) and Telegram security alerts (`notifications.telegram` / `alert.security`, `alert.test` with HTML escaping, token redaction, and per-`(event, target, ip)` deduplication); and exclusive `flock` volume locking for DecentDB.
+- **Security & Operations:** HKDF-SHA256 + AES-256-GCM envelope encryption with row-bound AAD for stored JWK private keys, TOTP secrets, and encrypted outbox payloads (purged to `{}` immediately on delivery); strict startup `master_key_file` permission enforcement (`0600`/`0400`); `__Host-` `HttpOnly` `SameSite=Lax` cookies; deterministic HKDF-derived CSRF HMAC key (`lockpin-csrf-v1`) with `Sec-Fetch-Site` + `X-LockPin-CSRF`; atomic single-use `ConsumePendingTx`; ordered Schema v2 migrations (`lockpin migrate`); right-to-left `X-Forwarded-For` parsing for `trusted_proxies`; CSP `img-src` scoped to `'self' data: https:` (plus `http:` only in non-HTTPS dev mode); bounded request bodies (`64 KiB`) on `/oidc/token` and WebAuthn finish endpoints; real WebAuthn User Verification (`UV`) tracking in `amr`; dummy Argon2id timing equalization and generic login errors to prevent username enumeration; admin MFA & freshness policies (`security.admin_require_mfa`, `security.admin_mfa_max_age`, `security.admin_sensitive_mfa_max_age`) and account credential re-auth (`security.account_reauth_window`); strict service-layer enum validation with fail-closed assurance evaluation; configuration-driven brute-force protection (`security.rate_limit`: tiered per-IP rate limiting, DB-backed per-`(account, IP)` exponential cooldown lockouts, `Retry-After` headers, and `auth.rate_limited` audit events); persistent TOTP step replay prevention (`credentials_totp.last_used_step`); HKDF-keyed HMAC-SHA256 recovery codes bound to `principal_id` (with legacy SHA-256 fallback); transactional audit + outbox worker (`internal/events`) with zero network I/O inside DB transactions delivering optional SMTP emails (`email.*`) and Telegram security alerts (`notifications.telegram` / `alert.security`, `alert.test` with HTML escaping, token redaction, and per-`(event, target, ip)` deduplication); and exclusive `flock` volume locking for DecentDB.
 
 ### Planned for v2 (Not Yet Implemented)
 
@@ -75,11 +77,19 @@ LockPin replaces heavyweight multi-container IAM stacks and hand-stitched YAML a
 
 ## Installation
 
-### Prerequisites
+### Prebuilt Releases & GHCR Container Image
+
+Download signed-checksum tarballs (`linux/amd64` and `linux/arm64`, both dual-engine and pure-Go `postgres-only`) from [GitHub Releases](https://github.com/sphildreth/lockpin/releases), or pull the multi-arch dual-engine container image from GHCR:
+
+```sh
+docker pull ghcr.io/sphildreth/lockpin:latest
+```
+
+### Prerequisites (Source Builds)
 
 - **Go 1.27.2+** (per [`go.mod`](go.mod), for source builds)
 - **Node.js 24+** and `npm` (only when rebuilding the embedded frontend in `ui/`)
-- **C toolchain + `libdecentdb.so`** for the default dual-engine build (`decentdb` + `postgres`); if `libdecentdb.so` is not installed in `/usr/local/lib`, pass `DECENTDB_LIB_DIR=/path/to/dir` (or `CGO_LDFLAGS`) — or build with `-tags nodecentdb` (`CGO_ENABLED=0`) for a pure-Go PostgreSQL-only binary (no sibling `decentdb` Go checkout required; `decentdb-go` is pinned in `go.mod`).
+- **C toolchain + `libdecentdb.so`** (`v3.3.0`) for the default dual-engine build (`decentdb` + `postgres`); if `libdecentdb.so` is not installed in `/usr/local/lib`, pass `DECENTDB_LIB_DIR=/path/to/dir` (or `CGO_LDFLAGS`) — or build with `-tags nodecentdb` (`CGO_ENABLED=0`) for a pure-Go PostgreSQL-only binary (no sibling `decentdb` Go checkout required; `decentdb-go/v3` `v3.3.0` is pinned in `go.mod`).
 
 ### Build from Source
 
@@ -91,7 +101,7 @@ make build
 make build-postgres-only
 ```
 
-### Container Build & GHCR Releases
+### Local Container Build & CI/Release Pipelines
 
 For local builds, [`Dockerfile`](Dockerfile) builds a multi-stage non-root image on `gcr.io/distroless/base-debian12:nonroot`:
 
@@ -100,6 +110,8 @@ docker build -t lockpin:local .
 ```
 
 *(The default `Dockerfile` build args use `BUILD_TAGS=nodecentdb` and `CGO_ENABLED=0` for a self-contained PostgreSQL-only image.)*
+
+CI ([`.github/workflows/ci.yml`](.github/workflows/ci.yml)) runs on pushes to `main` and pull requests, executing `npm --prefix ui audit --omit=dev`, `./scripts/do-prechecks.py --postgres` against PostgreSQL 18, `govulncheck`, the embedded `internal/web/dist` sync check, and a standalone `Dockerfile` smoke build.
 
 Automated releases are defined in [`.github/workflows/release.yml`](.github/workflows/release.yml) (triggered on `v*` tag pushes, or `workflow_dispatch` for dry-run verification). Each release:
 
@@ -150,7 +162,7 @@ dashboard.lab.example.com {
 }
 ```
 
-Ensure your reverse proxy peer IP/CIDR is listed in `trusted_proxies`; requests from untrusted peers are rejected with `403 Forbidden`, and spoofed client `X-LockPin-*` headers are always stripped.
+Ensure your reverse proxy peer IP/CIDR is listed in `trusted_proxies`; requests from untrusted peers are rejected with `403 Forbidden`, and spoofed client `X-LockPin-*` headers are always stripped. Cross-host authentication completes via a single-use `__lockpin_fa` handoff token that mints an app-scoped `__Host-lockpin_fa_<slug>` cookie (rejected on IdP and `/api/v1/*` routes). Strip LockPin cookies before forwarding to upstream apps that do not need them.
 
 ## CLI Reference
 
@@ -186,13 +198,13 @@ Copy [`lockpin.example.yaml`](lockpin.example.yaml) to `lockpin.yaml` and supply
 | `security.admin_require_mfa` | `LOCKPIN_ADMIN_REQUIRE_MFA` | `true` | Require MFA verification for all `/api/v1/admin/*` endpoints. |
 | `security.admin_mfa_max_age` | `LOCKPIN_ADMIN_MFA_MAX_AGE` | `1h` | Maximum MFA age for general admin API requests. |
 | `security.admin_sensitive_mfa_max_age` | `LOCKPIN_ADMIN_SENSITIVE_MFA_MAX_AGE` | `15m` | Tighter MFA age for key rotation, online backup, admin/user edits, and app/grant mutations. |
-| `security.account_reauth_window` | `LOCKPIN_ACCOUNT_REAUTH_WINDOW` | `10m` | Required fresh auth window before modifying TOTP, passkeys, or recovery codes (`POST /api/v1/account/reauth`). |
+| `security.account_reauth_window` | `LOCKPIN_ACCOUNT_REAUTH_WINDOW` | `10m` | Required fresh auth window before changing passwords (`POST /api/v1/account/password`) or modifying TOTP, passkeys, or recovery codes (`POST /api/v1/account/reauth`). |
 | `security.personas_enabled` | `LOCKPIN_PERSONAS_ENABLED` | `false` | Hard v1 kill-switch keeping `synthetic` principals disabled. |
 | `security.rate_limit.general_requests_per_window` | `LOCKPIN_RATE_LIMIT_GENERAL_REQUESTS` | `60` | Process-local per-IP limit for `/oidc/token`, `/api/v1/auth/tx`, and `/api/v1/auth/webauthn/*`. |
 | `security.rate_limit.credential_requests_per_window` | `LOCKPIN_RATE_LIMIT_CREDENTIAL_REQUESTS` | `10` | Process-local per-IP limit for `/password`, `/totp`, `/recovery`, `/enroll`, `/account/password`, and `/account/reauth`. |
 | `security.rate_limit.window` | `LOCKPIN_RATE_LIMIT_WINDOW` | `1m` | Window length for per-IP rate limiters. |
-| `security.rate_limit.max_tracked_keys` | `LOCKPIN_RATE_LIMIT_MAX_TRACKED_KEYS` | `4096` | Bound on in-memory IP and account lockout entries. |
-| `security.rate_limit.account_lockout_threshold` | `LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD` | `5` | Consecutive failures per account/factor before exponential lockout. |
+| `security.rate_limit.max_tracked_keys` | `LOCKPIN_RATE_LIMIT_MAX_TRACKED_KEYS` | `4096` | Bound on in-memory per-IP rate-limiter entries (and in-memory lockout fallback). |
+| `security.rate_limit.account_lockout_threshold` | `LOCKPIN_ACCOUNT_LOCKOUT_THRESHOLD` | `5` | Consecutive failures per `(account, IP)` pair before exponential lockout (persisted in `auth_lockouts` across restarts and PostgreSQL replicas). |
 | `security.rate_limit.account_lockout_window` | `LOCKPIN_ACCOUNT_LOCKOUT_WINDOW` | `15m` | Failure counting window for account lockout. |
 | `security.rate_limit.account_lockout_base_duration` | `LOCKPIN_ACCOUNT_LOCKOUT_BASE_DURATION` | `1m` | Initial cooldown duration on lockout (doubles per repeat lockout). |
 | `security.rate_limit.account_lockout_max_duration` | `LOCKPIN_ACCOUNT_LOCKOUT_MAX_DURATION` | `15m` | Maximum cooldown duration on repeated lockouts. |
@@ -246,8 +258,8 @@ flowchart TD
 | WebAuthn / Passkeys | `github.com/go-webauthn/webauthn` | BSD-3-Clause |
 | TOTP | `github.com/pquerna/otp` | Apache-2.0 |
 | Cryptography | `golang.org/x/crypto` (Argon2id) + Go stdlib (HKDF, AES-256-GCM, RSA, Ed25519) | BSD-3-Clause |
-| Storage | DecentDB (`decentdb-go`), PostgreSQL (`github.com/jackc/pgx/v5`) | Apache-2.0 / MIT |
-| Frontend | React 18, TypeScript, Vite 6, Mantine 7, Tabler Icons | MIT / Apache-2.0 |
+| Storage | DecentDB (`decentdb-go/v3` `v3.3.0`), PostgreSQL (`github.com/jackc/pgx/v5`) | Apache-2.0 / MIT |
+| Frontend | React 18, React Router 7, TypeScript, Vite 6, Mantine 7, Tabler Icons | MIT / Apache-2.0 |
 
 ## Development
 
@@ -292,7 +304,8 @@ Key repository paths:
 - [`AGENTS.md`](AGENTS.md) — Contributor and coding-agent rules, build prerequisites, and quality gates
 - [`CHANGELOG.md`](CHANGELOG.md) — Release and capability history (Keep a Changelog / SemVer 2.0.0)
 - [`design/PROD.md`](design/PROD.md) — Product Requirements Document (`FR-01`–`FR-22`)
-- [`design/SPEC.md`](design/SPEC.md) — Technical Architecture, 16-table schema, and test matrix (`T01`–`T24`)
+- [`design/SPEC.md`](design/SPEC.md) — Technical Architecture, Schema v2, and test matrix (`T01`–`T24`)
+- [`.github/workflows/ci.yml`](.github/workflows/ci.yml) — Push/PR CI (`--postgres`, `npm audit`, `govulncheck`, `dist` sync, Docker smoke build)
 - [`.github/workflows/release.yml`](.github/workflows/release.yml) — Automated multi-arch release and GHCR publishing workflow
 - [`Dockerfile.release`](Dockerfile.release) — Multi-arch dual-engine release container image (`gcr.io/distroless/cc-debian13:nonroot`)
 - [`assets/README.md`](assets/README.md) — Brand kit, SVGs, favicons, and design tokens
