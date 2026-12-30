@@ -44,13 +44,14 @@ type SessionResolver struct {
 
 // Provider exposes LockPin's OpenID Connect endpoints using zitadel/oidc wire schemas.
 type Provider struct {
-	cfg      *config.Config
-	store    storage.Provider
-	access   *access.Service
-	login    *login.Service
-	keys     *KeyManager
-	sessions SessionResolver
-	alerts   *events.AlertEnqueuer
+	cfg             *config.Config
+	store           storage.Provider
+	access          *access.Service
+	login           *login.Service
+	keys            *KeyManager
+	sessions        SessionResolver
+	alerts          *events.AlertEnqueuer
+	dummySecretHash string
 }
 
 // SetAlerts attaches an optional AlertEnqueuer for high-priority OIDC security alerts.
@@ -67,13 +68,23 @@ func NewProvider(
 	keys *KeyManager,
 	sessions SessionResolver,
 ) *Provider {
+	argon := lockcrypto.Argon2Params{
+		MemoryKiB:   cfg.Security.Argon2MemoryKiB,
+		Iterations:  cfg.Security.Argon2Iterations,
+		Parallelism: cfg.Security.Argon2Parallelism,
+	}
+	if argon.MemoryKiB == 0 {
+		argon = lockcrypto.DefaultArgon2Params()
+	}
+	dummy, _ := lockcrypto.HashPassword("lockpin-dummy-client-secret-timing-equalizer", argon)
 	return &Provider{
-		cfg:      cfg,
-		store:    store,
-		access:   accessSvc,
-		login:    loginSvc,
-		keys:     keys,
-		sessions: sessions,
+		cfg:             cfg,
+		store:           store,
+		access:          accessSvc,
+		login:           loginSvc,
+		keys:            keys,
+		sessions:        sessions,
+		dummySecretHash: dummy,
 	}
 }
 
@@ -110,7 +121,7 @@ func (p *Provider) HandleJWKS(w http.ResponseWriter, r *http.Request) {
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to load signing keys")
 		return
 	}
-	w.Header().Set("Cache-Control", "public, max-age=300")
+	w.Header().Set("Cache-Control", "public, max-age=30, must-revalidate")
 	writeJSON(w, http.StatusOK, map[string]any{"keys": keys})
 }
 
@@ -354,6 +365,7 @@ func (p *Provider) issueCodeRedirect(
 			ApplicationID:       app.ID,
 			SubjectPrincipalID:  principal.ID,
 			ActorPrincipalID:    sess.ActorPrincipalID,
+			SessionID:           sess.ID,
 			AuthSource:          sess.AuthSource,
 			RedirectURI:         redirectURI,
 			Scopes:              scopes,
@@ -366,6 +378,10 @@ func (p *Provider) issueCodeRedirect(
 		},
 		ClientIP: clientIP,
 	}); err != nil {
+		if errors.Is(err, storage.ErrLockdownActive) {
+			writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
+			return
+		}
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to persist authorization code")
 		return
 	}
@@ -400,6 +416,9 @@ func (p *Provider) HandleToken(w http.ResponseWriter, r *http.Request) {
 	ctx := r.Context()
 	app, client, err := p.access.GetApplicationByClientID(ctx, clientID)
 	if err != nil || !app.Enabled || app.Mode != storage.AppModeOIDC {
+		if clientSecret != "" && p.dummySecretHash != "" {
+			_, _ = lockcrypto.VerifyPassword(clientSecret, p.dummySecretHash)
+		}
 		writeOIDCError(w, http.StatusUnauthorized, "invalid_client", "unknown or disabled client")
 		return
 	}
@@ -482,11 +501,15 @@ func (p *Provider) handleAuthCodeGrant(w http.ResponseWriter, r *http.Request, a
 				OccurredAt: now,
 			})
 		}
+		if errors.Is(err, storage.ErrLockdownActive) {
+			writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
+			return
+		}
 		if errors.Is(err, storage.ErrPKCEFailed) {
 			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", "PKCE verification failed")
 			return
 		}
-		if errors.Is(err, storage.ErrCodeAlreadyUsed) || errors.Is(err, storage.ErrCodeExpired) || errors.Is(err, storage.ErrCodeMismatch) || errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrPrincipalDisabled) {
+		if errors.Is(err, storage.ErrCodeAlreadyUsed) || errors.Is(err, storage.ErrCodeExpired) || errors.Is(err, storage.ErrCodeMismatch) || errors.Is(err, storage.ErrNotFound) || errors.Is(err, storage.ErrPrincipalDisabled) || errors.Is(err, storage.ErrRefreshRevoked) {
 			writeOIDCError(w, http.StatusBadRequest, "invalid_grant", err.Error())
 			return
 		}
@@ -527,6 +550,10 @@ func (p *Provider) handleRefreshGrant(w http.ResponseWriter, r *http.Request, ap
 		ExpectedApplicationID: app.ID,
 	})
 	if err != nil {
+		if errors.Is(err, storage.ErrLockdownActive) {
+			writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
+			return
+		}
 		if errors.Is(err, storage.ErrRefreshReuseDetected) && p.alerts != nil {
 			p.alerts.Notify(ctx, events.AlertPayload{
 				Severity:   "critical",
@@ -566,6 +593,10 @@ func (p *Provider) handleClientCredentialsGrant(w http.ResponseWriter, r *http.R
 		"iat":       now.Unix(),
 		"exp":       now.Add(ttl).Unix(),
 		"jti":       lockcrypto.NewUUIDv7(),
+	}
+	if st, sErr := p.store.GetLockdownState(r.Context()); sErr == nil && (st.Mode != storage.LockdownNormal || st.EvacuationEpoch != p.keys.EvacuationEpoch()) {
+		writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
+		return
 	}
 	at, err := p.keys.SignJWT(client.SigningAlg, claims)
 	if err != nil {
@@ -642,6 +673,10 @@ func (p *Provider) issueTokenResponse(
 	atClaims["jti"] = lockcrypto.NewUUIDv7()
 	atClaims["scope"] = strings.Join(scopes, " ")
 
+	if st, sErr := p.store.GetLockdownState(ctx); sErr == nil && (st.Mode != storage.LockdownNormal || st.EvacuationEpoch != p.keys.EvacuationEpoch()) {
+		writeOIDCError(w, http.StatusServiceUnavailable, "temporarily_unavailable", "authentication services are temporarily unavailable")
+		return
+	}
 	idToken, err := p.keys.SignJWT(client.SigningAlg, idClaims)
 	if err != nil {
 		writeOIDCError(w, http.StatusInternalServerError, "server_error", "failed to sign id_token")
@@ -729,7 +764,33 @@ func (p *Provider) HandleUserInfo(w http.ResponseWriter, r *http.Request) {
 }
 
 // HandleEndSession serves RP-Initiated Logout (/oidc/end_session).
+// Post-logout redirect parameters are validated before mutating session state
+// so malformed or unregistered logout redirects cannot force-logout a caller.
 func (p *Provider) HandleEndSession(w http.ResponseWriter, r *http.Request) {
+	postLogout := strings.TrimSpace(r.URL.Query().Get("post_logout_redirect_uri"))
+	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
+	var target string
+	if postLogout != "" {
+		if clientID == "" {
+			writeOIDCError(w, http.StatusBadRequest, "invalid_request", "client_id required for post_logout_redirect_uri")
+			return
+		}
+		_, client, err := p.access.GetApplicationByClientID(r.Context(), clientID)
+		if err != nil || !exactMatch(client.PostLogoutRedirectURIs, postLogout) {
+			writeOIDCError(w, http.StatusBadRequest, "invalid_request", "unregistered post_logout_redirect_uri")
+			return
+		}
+		target = postLogout
+		if state := r.URL.Query().Get("state"); state != "" {
+			if u, err := url.Parse(postLogout); err == nil {
+				q := u.Query()
+				q.Set("state", state)
+				u.RawQuery = q.Encode()
+				target = u.String()
+			}
+		}
+	}
+
 	now := time.Now().UTC()
 	sessToken := readCookie(r, p.sessions.SessionCookieName)
 	if sessToken != "" {
@@ -742,32 +803,12 @@ func (p *Provider) HandleEndSession(w http.ResponseWriter, r *http.Request) {
 		HttpOnly: true, Secure: p.cfg.IsHTTPS(), SameSite: http.SameSiteLaxMode,
 	})
 
-	postLogout := strings.TrimSpace(r.URL.Query().Get("post_logout_redirect_uri"))
-	if postLogout == "" {
+	if target == "" {
 		w.WriteHeader(http.StatusOK)
 		_, _ = w.Write([]byte("logged out"))
 		return
 	}
-	clientID := strings.TrimSpace(r.URL.Query().Get("client_id"))
-	if clientID != "" {
-		_, client, err := p.access.GetApplicationByClientID(r.Context(), clientID)
-		if err != nil || !exactMatch(client.PostLogoutRedirectURIs, postLogout) {
-			writeOIDCError(w, http.StatusBadRequest, "invalid_request", "unregistered post_logout_redirect_uri")
-			return
-		}
-		target := postLogout
-		if state := r.URL.Query().Get("state"); state != "" {
-			if u, err := url.Parse(postLogout); err == nil {
-				q := u.Query()
-				q.Set("state", state)
-				u.RawQuery = q.Encode()
-				target = u.String()
-			}
-		}
-		http.Redirect(w, r, target, http.StatusFound)
-		return
-	}
-	writeOIDCError(w, http.StatusBadRequest, "invalid_request", "client_id required for post_logout_redirect_uri")
+	http.Redirect(w, r, target, http.StatusFound)
 }
 
 func (p *Provider) clientIP(r *http.Request) string {

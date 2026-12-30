@@ -112,10 +112,14 @@ func TestEvaluateAssuranceStepUp_T15(t *testing.T) {
 	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
 		t.Fatalf("expected step_up_passkey when WebAuthn stale, got %+v", res)
 	}
-	// Non-UV standalone passkey (missing "user" and "pwd") must NOT satisfy passkey_required.
+	// Non-UV passkey (even with "pwd" in AMR) must NOT satisfy passkey_required.
 	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"hwk"}}, now)
 	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
-		t.Fatalf("expected step_up_passkey when WebAuthn lacks UV/pwd, got %+v", res)
+		t.Fatalf("expected step_up_passkey when WebAuthn lacks UV, got %+v", res)
+	}
+	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"pwd", "hwk"}}, now)
+	if res.Satisfied || res.RequiredStep != "step_up_passkey" {
+		t.Fatalf("expected step_up_passkey when password + UP-only WebAuthn lacks UV, got %+v", res)
 	}
 	res = EvaluateAssurance(app, storage.BrowserSession{LastWebAuthnAt: &fresh, AMR: []string{"hwk", "user"}}, now)
 	if !res.Satisfied {

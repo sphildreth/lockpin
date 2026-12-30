@@ -249,6 +249,7 @@ func (o *fakeOIDC) InvalidateKeys() {
 	o.invalidated++
 	o.mu.Unlock()
 }
+func (o *fakeOIDC) SetEvacuationEpoch(int64) {}
 
 func newTestSecurityConfig(rateLimit int) *config.Config {
 	return &config.Config{

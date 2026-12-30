@@ -417,3 +417,51 @@ func TestDecentDBEncryptConfig(t *testing.T) {
 		t.Fatal("expected storage.decentdb.encrypt to be true")
 	}
 }
+
+func TestTrustedProxyWildcardAndSupernetValidation_MEDIUM04(t *testing.T) {
+	base := func(proxies ...string) *Config {
+		return &Config{
+			Issuer:         "https://auth.example.com",
+			ListenAddr:     ":8080",
+			TrustedProxies: proxies,
+			Security: SecurityConfig{
+				MasterKey:          strings.Repeat("ab", 32),
+				SessionIdleTimeout: Duration(time.Hour),
+				SessionMaxLifetime: Duration(24 * time.Hour),
+				PasswordMinLength:  MinPasswordMinLength,
+				Argon2MemoryKiB:    MinArgon2MemoryKiB,
+				Argon2Iterations:   MinArgon2Iterations,
+				Argon2Parallelism:  MinArgon2Parallelism,
+			},
+			Storage: StorageConfig{
+				Provider: ProviderDecentDB,
+				DecentDB: DecentDBConfig{Path: "/tmp/lockpin.ddb"},
+			},
+			Logging: LoggingConfig{Level: "info", Format: "json"},
+		}
+	}
+
+	for _, bad := range []string{"0.0.0.0/0", "::/0"} {
+		if err := base(bad).Validate(); err == nil {
+			t.Fatalf("expected wildcard CIDR %q to fail Validate()", bad)
+		}
+	}
+	for _, broad := range []string{"0.0.0.0/1", "10.0.0.0/4", "::/8"} {
+		cfg := base(broad)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected validation error for %q: %v", broad, err)
+		}
+		if cfg.HasExplicitProxyAllowlist() {
+			t.Fatalf("expected HasExplicitProxyAllowlist() false for super-net %q", broad)
+		}
+	}
+	for _, explicit := range []string{"127.0.0.1/32", "10.0.0.0/8", "172.16.0.0/12", "fd00::/48"} {
+		cfg := base(explicit)
+		if err := cfg.Validate(); err != nil {
+			t.Fatalf("unexpected validation error for %q: %v", explicit, err)
+		}
+		if !cfg.HasExplicitProxyAllowlist() {
+			t.Fatalf("expected HasExplicitProxyAllowlist() true for explicit CIDR %q", explicit)
+		}
+	}
+}

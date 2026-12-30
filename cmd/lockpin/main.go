@@ -38,6 +38,7 @@ import (
 var version = "1.2.0-dev"
 
 func main() {
+	restrictUmask()
 	if err := run(os.Args[1:], os.Stdout, os.Stderr); err != nil {
 		var uerr usageError
 		if errors.As(err, &uerr) {
@@ -620,8 +621,21 @@ func cmdDoctor(args []string, stdout, stderr io.Writer) error {
 	}
 	defer store.Close()
 
-	if cfg.Storage.Provider == config.ProviderDecentDB && cfg.Storage.DecentDB.Encrypt {
-		fmt.Fprintf(stdout, "[OK] decentdb transparent data encryption enabled\n")
+	if cfg.Storage.Provider == config.ProviderDecentDB {
+		dbPath := cfg.Storage.DecentDB.Path
+		dbDir := filepath.Dir(dbPath)
+		if fi, sErr := os.Stat(dbDir); sErr == nil && fi.Mode().Perm()&0o077 != 0 {
+			return fmt.Errorf("[FAIL] decentdb directory %q has overly permissive mode %04o (expected 0700)", dbDir, fi.Mode().Perm())
+		}
+		for _, p := range []string{dbPath, dbPath + ".wal", dbPath + "-wal", dbPath + ".coord", dbPath + "-coord", dbPath + ".lock"} {
+			if fi, sErr := os.Stat(p); sErr == nil && fi.Mode().Perm()&0o077 != 0 {
+				return fmt.Errorf("[FAIL] decentdb file %q has overly permissive mode %04o (expected 0600)", p, fi.Mode().Perm())
+			}
+		}
+		fmt.Fprintf(stdout, "[OK] decentdb directory and file permissions restricted\n")
+		if cfg.Storage.DecentDB.Encrypt {
+			fmt.Fprintf(stdout, "[OK] decentdb transparent data encryption enabled\n")
+		}
 	}
 
 	ver, err := store.SchemaVersion(ctx)

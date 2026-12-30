@@ -139,7 +139,10 @@ func (s *Server) handleAboutPosture(w http.ResponseWriter, r *http.Request) {
 
 func buildSessionPosture(sess storage.BrowserSession, cfg *config.Config, now time.Time) sessionPostureDTO {
 	maxLifetime := cfg.Security.SessionMaxLifetime.Std()
-	createdAt := sess.ExpiresAt.Add(-maxLifetime)
+	createdAt := sess.CreatedAt
+	if createdAt.IsZero() {
+		createdAt = sess.ExpiresAt.Add(-maxLifetime)
+	}
 	if createdAt.After(now) {
 		createdAt = now
 	}
@@ -301,7 +304,7 @@ func (s *Server) buildAttestationGroups(ctx context.Context) []postureGroupDTO {
 		ID:     "jwks_rotation",
 		Label:  "JWKS Multi-Key Rotation",
 		Status: postureEnforced,
-		Detail: "Active and verify-only key overlap supported for seamless rotation",
+		Detail: "Active and verify-only key overlap supported for LockPin verification (external RPs caching JWKS observe token TTL / cache max-age)",
 	}
 	if s.lockdown != nil && s.lockdown.KeyringDirty() {
 		jwksCheck.Status = postureDegraded
@@ -379,9 +382,27 @@ func (s *Server) buildAttestationGroups(ctx context.Context) []postureGroupDTO {
 			ID:     "forward_auth_header_stripping",
 			Label:  "Forward-Auth Header Stripping",
 			Status: postureEnforced,
-			Detail: "Inbound client identity headers stripped before evaluation",
+			Detail: "Inbound client identity headers stripped by /auth/forward before evaluation (upstream proxies must also strip headers forwarded to apps)",
 		},
 		proxyCheck,
+	}
+	if s.lockdown != nil {
+		mode := s.lockdown.State().Mode
+		if mode == storage.LockdownFreeze || mode == storage.LockdownEvacuate {
+			credChecks = append(credChecks, postureCheckDTO{
+				ID:     "emergency_lockdown",
+				Label:  "Emergency Lockdown State",
+				Status: postureDegraded,
+				Detail: "Degraded: Emergency Lockdown is active (authentication endpoints suspended)",
+			})
+		} else {
+			credChecks = append(credChecks, postureCheckDTO{
+				ID:     "emergency_lockdown",
+				Label:  "Emergency Lockdown State",
+				Status: postureEnforced,
+				Detail: "Normal operating mode",
+			})
+		}
 	}
 	if s.lockdown != nil && s.lockdown.BootOverrideActive() {
 		credChecks = append(credChecks, postureCheckDTO{
@@ -430,23 +451,31 @@ func (s *Server) evaluateRedirectURIPosture(ctx context.Context) postureCheckDTO
 		if _, ok := enabledOIDC[cl.ApplicationID]; !ok {
 			continue
 		}
+		if len(cl.RedirectURIs) == 0 {
+			return postureCheckDTO{
+				ID:     "exact_redirect_uri",
+				Label:  "Exact Redirect URI Matching",
+				Status: postureDegraded,
+				Detail: "Degraded: one or more enabled clients have no registered redirect URIs",
+			}
+		}
 		for _, uri := range cl.RedirectURIs {
-			if !access.IsSecureRedirectURI(uri) {
+			if err := access.ValidateRedirectURI(uri); err != nil {
 				return postureCheckDTO{
 					ID:     "exact_redirect_uri",
 					Label:  "Exact Redirect URI Matching",
 					Status: postureDegraded,
-					Detail: "Degraded: one or more enabled clients use non-loopback HTTP or insecure redirect URIs",
+					Detail: "Degraded: one or more enabled clients use non-loopback HTTP, wildcards, fragments, or insecure redirect URIs",
 				}
 			}
 		}
 		for _, uri := range cl.PostLogoutRedirectURIs {
-			if !access.IsSecureRedirectURI(uri) {
+			if err := access.ValidateRedirectURI(uri); err != nil {
 				return postureCheckDTO{
 					ID:     "exact_redirect_uri",
 					Label:  "Exact Redirect URI Matching",
 					Status: postureDegraded,
-					Detail: "Degraded: one or more enabled clients use non-loopback HTTP or insecure post-logout redirect URIs",
+					Detail: "Degraded: one or more enabled clients use non-loopback HTTP, wildcards, fragments, or insecure post-logout redirect URIs",
 				}
 			}
 		}
@@ -553,6 +582,28 @@ func (s *Server) evaluateSigningAlgPosture(ctx context.Context) postureCheckDTO 
 			Label:  "Asymmetric Signing Algorithms",
 			Status: postureDegraded,
 			Detail: "Degraded: no active asymmetric signing family detected",
+		}
+	}
+	if !s.cfg.Security.EnableLegacyRS256 {
+		if apps, err := s.store.ListApplications(ctx); err == nil {
+			if clients, cErr := s.store.ListOIDCClients(ctx); cErr == nil {
+				enabledOIDC := make(map[string]struct{}, len(apps))
+				for _, app := range apps {
+					if app.Enabled && app.Mode == storage.AppModeOIDC {
+						enabledOIDC[app.ID] = struct{}{}
+					}
+				}
+				for _, cl := range clients {
+					if _, ok := enabledOIDC[cl.ApplicationID]; ok && cl.SigningAlg == "RS256" {
+						return postureCheckDTO{
+							ID:     "signing_alg_family",
+							Label:  "Asymmetric Signing Algorithms",
+							Status: postureDegraded,
+							Detail: "Degraded: one or more enabled clients request RS256 while legacy RS256 is disabled",
+						}
+					}
+				}
+			}
 		}
 	}
 

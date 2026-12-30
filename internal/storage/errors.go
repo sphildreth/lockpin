@@ -48,4 +48,6 @@ var (
 	ErrRecoveryCodeConsumed = errors.New("recovery code already consumed")
 	// ErrDecentDBDisabled indicates the binary was built with -tags nodecentdb.
 	ErrDecentDBDisabled = errors.New("decentdb storage provider is disabled in this build")
+	// ErrLockdownActive indicates an authentication mutation was rejected because emergency lockdown is active.
+	ErrLockdownActive = errors.New("authentication is locked down")
 )

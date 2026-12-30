@@ -408,18 +408,23 @@ func TestCLIDoctorSecurityPostureChecks(t *testing.T) {
 		t.Fatal("expected doctor --strict to fail with empty trusted_proxies")
 	}
 
-	// 3. Wildcard CIDR in trusted_proxies => WARN, strict fails.
+	// 3. Wildcard CIDR in trusted_proxies => rejected by config validation; overly broad super-net => WARN, strict fails.
 	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "0.0.0.0/0")
 	out.Reset()
+	if err := run([]string{"doctor"}, &out, &errBuf); err == nil {
+		t.Fatal("expected doctor to reject wildcard 0.0.0.0/0 in trusted_proxies")
+	}
+	t.Setenv("LOCKPIN_TRUSTED_PROXIES", "10.0.0.0/4")
+	out.Reset()
 	if err := run([]string{"doctor"}, &out, &errBuf); err != nil {
-		t.Fatalf("expected non-strict doctor to exit 0, got %v", err)
+		t.Fatalf("expected non-strict doctor to exit 0 for super-net, got %v", err)
 	}
 	if !strings.Contains(out.String(), "[WARN] proxy trust degraded: trusted_proxies contains a wildcard CIDR") {
-		t.Fatalf("expected wildcard CIDR warning, got:\n%s", out.String())
+		t.Fatalf("expected proxy trust warning, got:\n%s", out.String())
 	}
 	out.Reset()
 	if err := run([]string{"doctor", "--strict"}, &out, &errBuf); err == nil {
-		t.Fatal("expected doctor --strict to fail with wildcard trusted_proxies")
+		t.Fatal("expected doctor --strict to fail with overly broad trusted_proxies")
 	}
 
 	// 4. Dev-mode HTTP (--dev-insecure-localhost) => transport/cookies/WebAuthn WARN, strict fails.

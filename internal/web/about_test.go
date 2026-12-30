@@ -470,11 +470,11 @@ func TestAboutPostureTier2AuthenticatedAndZeroRecon(t *testing.T) {
 }
 
 func TestAboutPostureLiveDegradation(t *testing.T) {
-	// Dev-mode HTTP + permissive 0.0.0.0/0 proxy trust + legacy non-PKCE client.
+	// Dev-mode HTTP + overly broad super-net proxy trust + legacy non-PKCE client.
 	ae := newAboutTestEnv(t, func(cfg *config.Config) {
 		cfg.Issuer = "http://localhost:8080"
 		cfg.DevInsecureLocalhost = true
-		cfg.TrustedProxies = []string{"0.0.0.0/0"}
+		cfg.TrustedProxies = []string{"0.0.0.0/1"}
 	})
 	ctx := context.Background()
 

@@ -9,7 +9,7 @@ import (
 
 // LatestSchemaVersion is the canonical schema version implemented by both
 // storage providers.
-const LatestSchemaVersion = 4
+const LatestSchemaVersion = 5
 
 // Provider exposes LockPin's outcome-oriented persistence operations.
 // Implementations MUST keep all database/sql and driver imports private,
@@ -101,6 +101,7 @@ type Provider interface {
 	RedeemCode(ctx context.Context, params RedeemCodeParams) (RedeemedGrant, error)
 	RotateRefreshToken(ctx context.Context, params RotateRefreshTokenParams) (RotatedRefreshToken, error)
 	RevokeGrant(ctx context.Context, grantID string, now time.Time, actorID, clientIP string) error
+	RevokeAllPrincipalGrants(ctx context.Context, principalID, reason string, now time.Time) (int64, error)
 	GetGrantByID(ctx context.Context, grantID string) (OIDCGrant, error)
 
 	// Signing Keys
@@ -118,7 +119,7 @@ type Provider interface {
 	WriteAuditEvent(ctx context.Context, ev AuditEvent) error
 	ListAuditEvents(ctx context.Context, filter AuditFilter) ([]AuditEvent, error)
 	ExportAuditEvents(ctx context.Context) ([]AuditEvent, error)
-	PurgeAuditEvents(ctx context.Context) (int64, error)
+	PurgeAuditEvents(ctx context.Context, actorID, clientIP string, now time.Time) (int64, error)
 	EnqueueOutbox(ctx context.Context, msg OutboxMessage) error
 	ClaimOutboxMessages(ctx context.Context, limit int, now, lockUntil time.Time) ([]OutboxMessage, error)
 	MarkOutboxDelivered(ctx context.Context, id string, deliveredAt time.Time) error

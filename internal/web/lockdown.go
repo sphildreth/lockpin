@@ -129,7 +129,11 @@ func (m *LockdownManager) Refresh(ctx context.Context) error {
 	}
 	prev := m.State()
 	m.state.Store(&st)
+	if m.oidc != nil {
+		m.oidc.SetEvacuationEpoch(st.EvacuationEpoch)
+	}
 	needsReload := m.keyringDirty.Load() ||
+		st.EvacuationEpoch != prev.EvacuationEpoch ||
 		(prev.Mode != st.Mode && (st.Mode == storage.LockdownEvacuate || prev.Mode == storage.LockdownEvacuate)) ||
 		(st.Mode == storage.LockdownEvacuate && !st.UpdatedAt.Equal(prev.UpdatedAt))
 	if needsReload && m.oidc != nil {
@@ -255,6 +259,9 @@ func (m *LockdownManager) Transition(ctx context.Context, req LockdownTransition
 
 	st := res.State
 	m.state.Store(&st)
+	if m.oidc != nil {
+		m.oidc.SetEvacuationEpoch(st.EvacuationEpoch)
+	}
 
 	needsReload := req.Mode == storage.LockdownEvacuate ||
 		(req.Mode == storage.LockdownNormal && (res.FromMode == storage.LockdownEvacuate || m.keyringDirty.Load()))
@@ -411,13 +418,7 @@ func (s *Server) LockdownMiddleware(next http.Handler) http.Handler {
 
 		// Strip client identity headers on forward_auth and fail closed (503).
 		if p == "/auth/forward" {
-			for k := range r.Header {
-				lk := strings.ToLower(k)
-				if strings.HasPrefix(lk, "x-lockpin-") ||
-					lk == "remote-user" || lk == "remote-email" || lk == "remote-name" || lk == "remote-groups" {
-					r.Header.Del(k)
-				}
-			}
+			stripInboundIdentityHeaders(r.Header)
 			writeLockdownAPIError(w, http.StatusServiceUnavailable)
 			return
 		}

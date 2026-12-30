@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"io"
 	"net/http"
 	"strings"
 	"time"
@@ -634,7 +635,7 @@ func (s *Server) handleAccountReauthWebAuthnBegin(w http.ResponseWriter, r *http
 	}
 	ctx := r.Context()
 	_, p, _ := s.currentSession(r)
-	assertion, sessJSON, err := s.webauthn.BeginLogin(ctx, p)
+	assertion, sessJSON, err := s.webauthn.BeginLoginWithOptions(ctx, p, true)
 	if err != nil {
 		writeAPIError(w, http.StatusBadRequest, err.Error())
 		return
@@ -766,9 +767,11 @@ func (s *Server) handleAccountReauthWebAuthnFinish(w http.ResponseWriter, r *htt
 		sess.AMR = append(sess.AMR, "user")
 	}
 	sess.LastWebAuthnAt = &now
-	if userVerified || sessionContainsAMR(sess.AMR, "pwd") {
-		sess.LastMFAAt = &now
+	if !userVerified {
+		writeAPIError(w, http.StatusUnauthorized, methods.ErrUserVerificationRequired.Error())
+		return
 	}
+	sess.LastMFAAt = &now
 	sess.LastSeenAt = now
 	newRaw, _, err := s.login.RotateSession(ctx, sess, ip, r.UserAgent(), now)
 	if err != nil {
@@ -795,20 +798,40 @@ func (s *Server) handleAccountTOTPBegin(w http.ResponseWriter, r *http.Request) 
 		writeAPIError(w, http.StatusInternalServerError, "failed to generate TOTP setup")
 		return
 	}
+	if s.envelope == nil {
+		writeAPIError(w, http.StatusInternalServerError, "encryption envelope unavailable")
+		return
+	}
 	rawTx, err := s.ensureTxCookie(w, r, now)
-	if err == nil && rawTx != "" {
-		if tx, gErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now); gErr == nil {
-			var payload login.TxPayload
-			if tx.OIDCParamsJSON != "" {
-				_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
-			}
-			payload.PendingTOTPSecret = enroll.Secret
-			if b, mErr := json.Marshal(payload); mErr == nil {
-				tx.AuthenticatedPrincipalID = p.ID
-				tx.OIDCParamsJSON = string(b)
-				_ = s.store.UpdatePendingTx(r.Context(), tx)
-			}
-		}
+	if err != nil || rawTx == "" {
+		writeAPIError(w, http.StatusInternalServerError, "failed to initialize TOTP enrollment transaction")
+		return
+	}
+	tx, gErr := s.store.GetPendingTxByRefHash(r.Context(), hashToken(rawTx), now)
+	if gErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to load TOTP enrollment transaction")
+		return
+	}
+	encSecret, encErr := s.envelope.EncryptPendingTOTP(tx.ID, p.ID, []byte(enroll.Secret))
+	if encErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to protect TOTP enrollment secret")
+		return
+	}
+	var payload login.TxPayload
+	if tx.OIDCParamsJSON != "" {
+		_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
+	}
+	payload.PendingTOTPSecret = encSecret
+	b, mErr := json.Marshal(payload)
+	if mErr != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to save TOTP enrollment state")
+		return
+	}
+	tx.AuthenticatedPrincipalID = p.ID
+	tx.OIDCParamsJSON = string(b)
+	if err := s.store.UpdatePendingTx(r.Context(), tx); err != nil {
+		writeAPIError(w, http.StatusInternalServerError, "failed to persist TOTP enrollment state")
+		return
 	}
 	writeJSON(w, http.StatusOK, map[string]string{
 		"secret":        enroll.Secret,
@@ -843,11 +866,26 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 			_ = json.Unmarshal([]byte(tx.OIDCParamsJSON), &payload)
 		}
 		if payload.PendingTOTPSecret != "" {
-			if req.Secret != "" && subtle.ConstantTimeCompare([]byte(req.Secret), []byte(payload.PendingTOTPSecret)) != 1 {
+			if s.envelope == nil {
+				writeAPIError(w, http.StatusInternalServerError, "encryption envelope unavailable")
+				return
+			}
+			plainBytes, decErr := s.envelope.DecryptPendingTOTP(tx.ID, p.ID, payload.PendingTOTPSecret)
+			if decErr != nil {
+				writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction invalid")
+				return
+			}
+			plainSecret := string(plainBytes)
+			if req.Secret != "" && subtle.ConstantTimeCompare([]byte(req.Secret), []byte(plainSecret)) != 1 {
 				writeAPIError(w, http.StatusBadRequest, "TOTP secret does not match enrollment session")
 				return
 			}
-			secret = payload.PendingTOTPSecret
+			secret = plainSecret
+			payload.PendingTOTPSecret = ""
+			if b, mErr := json.Marshal(payload); mErr == nil {
+				tx.OIDCParamsJSON = string(b)
+				_ = s.store.UpdatePendingTx(r.Context(), tx)
+			}
 		}
 		if err := s.store.ConsumePendingTx(r.Context(), tx.ID, now); err != nil {
 			writeAPIError(w, http.StatusBadRequest, "TOTP enrollment transaction already used")
@@ -873,12 +911,15 @@ func (s *Server) handleAccountTOTPConfirm(w http.ResponseWriter, r *http.Request
 	}
 	SetSessionCookie(w, s.cfg.IsHTTPS(), newRaw, int(s.cfg.Security.SessionMaxLifetime.Std().Seconds()))
 	s.revokeOtherSessions(r, p.ID, newSess.ID, now)
+	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
+		s.logger.Error("failed to revoke OIDC grants after TOTP confirmation", "principal_id", p.ID, "error", gErr)
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "TOTP authenticator enrolled or replaced; other sessions revoked.",
+		Detail:     "TOTP authenticator enrolled or replaced; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
@@ -897,12 +938,15 @@ func (s *Server) handleAccountRegenerateRecoveryCodes(w http.ResponseWriter, r *
 		return
 	}
 	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
+		s.logger.Error("failed to revoke OIDC grants after recovery code regeneration", "principal_id", p.ID, "error", gErr)
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "Recovery codes regenerated; other sessions revoked.",
+		Detail:     "Recovery codes regenerated; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusOK, map[string]any{"recovery_codes": codes})
@@ -920,7 +964,13 @@ func (s *Server) handleAccountWebAuthnBegin(w http.ResponseWriter, r *http.Reque
 	var req struct {
 		Discoverable bool `json:"discoverable"`
 	}
-	_ = json.NewDecoder(r.Body).Decode(&req)
+	r.Body = http.MaxBytesReader(w, r.Body, 8<<10)
+	dec := json.NewDecoder(r.Body)
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&req); err != nil && !errors.Is(err, io.EOF) {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	creation, sessJSON, err := s.webauthn.BeginRegistration(r.Context(), p, req.Discoverable)
 	if err != nil {
 		s.logger.Warn("webauthn begin registration failed", "principal_id", p.ID, "error", err)
@@ -1006,12 +1056,15 @@ func (s *Server) handleAccountWebAuthnFinish(w http.ResponseWriter, r *http.Requ
 	}
 	ClearTxCookie(w, s.cfg.IsHTTPS())
 	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
+		s.logger.Error("failed to revoke OIDC grants after passkey registration", "principal_id", p.ID, "error", gErr)
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "New passkey registered; other sessions revoked.",
+		Detail:     "New passkey registered; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	writeJSON(w, http.StatusCreated, map[string]any{
@@ -1038,12 +1091,15 @@ func (s *Server) handleAccountWebAuthnDelete(w http.ResponseWriter, r *http.Requ
 		return
 	}
 	s.revokeOtherSessions(r, p.ID, sess.ID, now)
+	if _, gErr := s.store.RevokeAllPrincipalGrants(r.Context(), p.ID, "credential_changed", now); gErr != nil {
+		s.logger.Error("failed to revoke OIDC grants after passkey removal", "principal_id", p.ID, "error", gErr)
+	}
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
 		EventType:  "credential.changed",
 		Target:     p.Username,
 		IPAddr:     ip,
-		Detail:     "Passkey removed; other sessions revoked.",
+		Detail:     "Passkey removed; other sessions and grants revoked.",
 		OccurredAt: now,
 	})
 	w.WriteHeader(http.StatusNoContent)

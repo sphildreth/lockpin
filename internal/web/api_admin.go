@@ -174,7 +174,10 @@ func (s *Server) handleAdminCreateInvitation(w http.ResponseWriter, r *http.Requ
 		EmailTo      string   `json:"email_to"`
 		TTLHours     int      `json:"ttl_hours"`
 	}
-	_ = decodeJSON(w, r, &req)
+	if err := decodeJSON(w, r, &req); err != nil && !errors.Is(err, io.EOF) {
+		writeAPIError(w, http.StatusBadRequest, "invalid request body")
+		return
+	}
 	ttl := 24 * time.Hour
 	if req.TTLHours > 0 && req.TTLHours <= 168 {
 		ttl = time.Duration(req.TTLHours) * time.Hour
@@ -783,13 +786,13 @@ func (s *Server) handleAdminExportAudit(w http.ResponseWriter, r *http.Request) 
 
 func (s *Server) handleAdminPurgeAudit(w http.ResponseWriter, r *http.Request) {
 	_, actor, _ := s.currentSession(r)
-	deleted, err := s.store.PurgeAuditEvents(r.Context())
+	now := time.Now().UTC()
+	ip := ClientIP(r, s.cfg)
+	deleted, err := s.store.PurgeAuditEvents(r.Context(), actor.ID, ip, now)
 	if err != nil {
 		writeAPIError(w, http.StatusInternalServerError, "failed to purge audit events")
 		return
 	}
-	now := time.Now().UTC()
-	ip := ClientIP(r, s.cfg)
 	s.logger.Warn("admin purged audit log", "actor", actor.Username, "deleted", deleted, "ip", ip)
 	s.alerts.Notify(r.Context(), events.AlertPayload{
 		Severity:   "warning",
@@ -1412,8 +1415,20 @@ func (s *Server) handleAdminBackup(w http.ResponseWriter, r *http.Request) {
 	_ = http.NewResponseController(w).SetWriteDeadline(time.Now().Add(5 * time.Minute))
 
 	now := time.Now().UTC()
-	tmpPath := filepath.Join(os.TempDir(), "lockpin-backup-"+crypto.NewUUIDv7()+".ddb")
-	defer func() { _ = os.Remove(tmpPath) }()
+	tmpDir, err := os.MkdirTemp("", "lockpin-backup-*")
+	if err != nil {
+		s.logger.Error("create backup temp dir failed", "actor_id", actor.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to create backup")
+		return
+	}
+	if err := os.Chmod(tmpDir, 0o700); err != nil {
+		_ = os.RemoveAll(tmpDir)
+		s.logger.Error("chmod backup temp dir failed", "actor_id", actor.ID, "error", err)
+		writeAPIError(w, http.StatusInternalServerError, "failed to create backup")
+		return
+	}
+	defer func() { _ = os.RemoveAll(tmpDir) }()
+	tmpPath := filepath.Join(tmpDir, "lockpin-backup-"+crypto.NewUUIDv7()+".ddb")
 
 	if err := s.store.Backup(ctx, tmpPath); err != nil {
 		s.logger.Error("online decentdb backup failed", "actor_id", actor.ID, "error", err)

@@ -11,6 +11,67 @@ date or duration estimates.
 
 ### Security
 
+- **Emergency lockdown transactional fencing (`HIGH-01`)**: Added schema v5
+  monotonic `generation` and `evacuation_epoch` columns on `system_lockdown`.
+  PostgreSQL now acquires `pg_advisory_xact_lock_shared(hashtext('lockpin_lockdown'))`
+  (and DecentDB checks under `writeMu`) inside `CreateSession`, `RotateSession`,
+  `CreatePendingTx`, `CreateAuthCode`, `RedeemCode`, `RotateRefreshToken`, and
+  `ConsumeInvitation`, failing closed with `storage.ErrLockdownActive` (`503`)
+  when locked down. `RotateSession` also requires the old session row update
+  to affect 1 row so revoked sessions cannot be resurrected by racing rotations.
+- **Session-bound refresh tokens & credential-change grant revocation (`HIGH-02`)**:
+  Bound `oidc_auth_codes` and `oidc_grants` to `session_id` (schema v5).
+  `RotateSession` rebinds active grants/codes to the rotated session ID,
+  `RevokeSession` (used by `/api/v1/logout` and `/oidc/end_session`) atomically
+  revokes bound grants, and `RedeemCode` / `RotateRefreshToken` reject grants
+  whose originating browser session is missing, revoked, or expired. Added
+  `RevokeAllPrincipalGrants` and invoked it on TOTP confirmation, recovery-code
+  regeneration, passkey registration, and passkey deletion.
+- **Evacuation epoch & JWKS cache tightening (`HIGH-03`)**: Stamped tokens with
+  the `le` evacuation epoch claim and enforced `le >= evacuation_epoch` in
+  `KeyManager.VerifyJWT` plus pre-sign lockdown/epoch checks in OIDC token
+  issuance. Reduced normal-mode JWKS `Cache-Control` to
+  `public, max-age=30, must-revalidate` and documented the inherent external-RP
+  stateless JWT caching boundary in `design/SPEC.md`.
+- **DecentDB & backup file permissions (`MEDIUM-01`, `MEDIUM-02`)**: Set
+  process umask `0077` on Unix startup, tightened DecentDB parent directories to
+  `0700` and `.ddb`/`.wal`/`.coord`/`.lock`/backup files to `0600`, refused
+  symlink backup destinations, used a `0700` temp directory for online backups,
+  and added DecentDB permission checks to `lockpin doctor`.
+- **Encrypted pending TOTP enrollment secrets (`MEDIUM-03`)**: Encrypted
+  in-flight `pending_totp_secret` values in `pending_auth_transactions` with
+  HKDF-derived AES-256-GCM AAD bound to `(txID, principalID)` (`enc:v1:`) and
+  cleared them upon confirmation.
+- **Trusted-proxy & `ClientIP` hardening (`MEDIUM-04`)**: Rejected wildcard
+  `/0` CIDRs in `Config.Validate()`, narrowed `HasExplicitProxyAllowlist()` to
+  reject IPv4 prefixes wider than `/8` and IPv6 wider than `/16`, removed the
+  leftmost-trusted XFF fallback and unverified `X-Real-IP` fallback in
+  `ClientIP`.
+- **WebAuthn user verification enforcement (`MEDIUM-05`)**: Enforced
+  `VerificationRequired` (rejecting `UV=0` assertions) for `passkey_required`
+  applications, login step-up, and account/admin WebAuthn re-authentication, and
+  removed `|| containsAMR("pwd")` fallbacks from `EvaluateAssurance` and
+  `sessionMFATime`.
+- **Control socket hardening (`MEDIUM-06`)**: Tightened parent directory mode
+  to `0700`, refused to unlink non-socket files via `Lstat`, verified peer UID
+  with `SO_PEERCRED` (Linux), derived actor/source server-side
+  (`control_socket:uid=<uid>` / `control_socket`), and required server-side
+  `confirm: "EVACUATE"` for socket-driven Level 2 evacuations.
+- **Same-origin Forward Auth cookie isolation (`MEDIUM-07`)**: Always mint
+  single-use `__lockpin_fa` handoff tokens and app-scoped
+  `__Host-lockpin_fa_<slug>` sessions for same-origin Forward Auth apps; reject
+  full `__Host-lockpin_session` cookies on `/auth/forward`.
+- **Posture, session lifetime, audit purge, headers, body limits & timing (`LOW-01`..`LOW-07`)**:
+  Degraded `/api/about/posture` during active lockdown, persisted immutable
+  `browser_sessions.created_at` and capped rotated session `ExpiresAt` at
+  `created_at + session_max_lifetime`, validated `end_session` redirect params
+  before revoking the session, recorded a durable `admin.audit_purged` row
+  inside `PurgeAuditEvents`, expanded Forward-Auth header stripping to
+  `X-Forwarded-*`/`X-Auth-Request-*`/`X-Remote-*`/`Remote-*`, tightened
+  `exact_redirect_uri` and `signing_alg_family` posture evaluations, bounded
+  `POST /api/v1/account/webauthn/begin` to 8 KiB, checked JSON decode errors on
+  `POST /api/v1/admin/invitations`, and equalized Argon2id timing on
+  no-password accounts and unknown `/oidc/token` client IDs.
 - **PostgreSQL refresh replay race (`HIGH-01`)**: `RotateRefreshToken` now
   re-checks `oidc_refresh_token_history` and `previous_token_sha256` when the
   locked `current_token_sha256` query returns no rows under `READ COMMITTED`,

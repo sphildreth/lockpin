@@ -55,12 +55,14 @@ const (
 
 // LockdownState holds the persisted global auth_lockdown_mode state.
 type LockdownState struct {
-	Mode      string     `json:"mode"`
-	Reason    string     `json:"reason"`
-	Actor     string     `json:"actor"`
-	Source    string     `json:"source"`
-	EngagedAt *time.Time `json:"engaged_at,omitempty"`
-	UpdatedAt time.Time  `json:"updated_at"`
+	Mode            string     `json:"mode"`
+	Reason          string     `json:"reason"`
+	Actor           string     `json:"actor"`
+	Source          string     `json:"source"`
+	Generation      int64      `json:"generation"`
+	EvacuationEpoch int64      `json:"evacuation_epoch"`
+	EngagedAt       *time.Time `json:"engaged_at,omitempty"`
+	UpdatedAt       time.Time  `json:"updated_at"`
 }
 
 // LockdownStats holds live counts of active sessions and refresh token families.
@@ -225,6 +227,7 @@ type BrowserSession struct {
 	LastMFAAt          *time.Time
 	LastWebAuthnAt     *time.Time
 	LastSeenAt         time.Time
+	CreatedAt          time.Time
 	ExpiresAt          time.Time
 	IPAddr             string
 	UserAgent          string
@@ -250,6 +253,7 @@ type OIDCAuthCode struct {
 	ApplicationID       string
 	SubjectPrincipalID  string
 	ActorPrincipalID    string
+	SessionID           string
 	AuthSource          string
 	RedirectURI         string
 	Scopes              []string
@@ -271,6 +275,7 @@ type OIDCGrant struct {
 	ApplicationID       string
 	SubjectPrincipalID  string
 	ActorPrincipalID    string
+	SessionID           string
 	AuthSource          string
 	Scopes              []string
 	AMR                 []string

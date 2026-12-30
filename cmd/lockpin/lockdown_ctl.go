@@ -32,6 +32,7 @@ type lockdownCTLRequest struct {
 	Reason         string `json:"reason,omitempty"`
 	Actor          string `json:"actor,omitempty"`
 	Source         string `json:"source,omitempty"`
+	Confirm        string `json:"confirm,omitempty"`
 	RevokeSessions bool   `json:"revoke_sessions,omitempty"`
 }
 
@@ -59,10 +60,23 @@ func startLockdownControlSocket(ctx context.Context, sockPath string, store stor
 	if sockPath == "" {
 		return func() {}, nil
 	}
-	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+	dir := filepath.Dir(sockPath)
+	if err := os.MkdirAll(dir, 0o700); err != nil {
 		return nil, fmt.Errorf("create control socket directory: %w", err)
 	}
-	_ = os.Remove(sockPath)
+	if err := os.Chmod(dir, 0o700); err != nil {
+		return nil, fmt.Errorf("chmod control socket directory %q: %w", dir, err)
+	}
+	if fi, err := os.Lstat(sockPath); err == nil {
+		if fi.Mode()&os.ModeSocket == 0 {
+			return nil, fmt.Errorf("refusing to remove non-socket file at control socket path %q", sockPath)
+		}
+		if err := os.Remove(sockPath); err != nil {
+			return nil, fmt.Errorf("remove stale control socket %q: %w", sockPath, err)
+		}
+	} else if !errors.Is(err, os.ErrNotExist) {
+		return nil, fmt.Errorf("stat control socket path %q: %w", sockPath, err)
+	}
 	ln, err := net.Listen("unix", sockPath)
 	if err != nil {
 		return nil, fmt.Errorf("listen on control socket %q: %w", sockPath, err)
@@ -111,6 +125,12 @@ func handleLockdownCTLConn(parent context.Context, conn net.Conn, store storage.
 	defer conn.Close()
 	_ = conn.SetDeadline(time.Now().Add(30 * time.Second))
 
+	uid, err := peerUID(conn)
+	if err != nil || (uid != uint32(os.Geteuid()) && uid != 0) {
+		_ = json.NewEncoder(conn).Encode(lockdownCTLResponse{OK: false, Error: "unauthorized control socket peer"})
+		return
+	}
+
 	var req lockdownCTLRequest
 	dec := json.NewDecoder(io.LimitReader(conn, maxLockdownCTLBodyBytes))
 	dec.DisallowUnknownFields()
@@ -141,15 +161,20 @@ func handleLockdownCTLConn(parent context.Context, conn net.Conn, store storage.
 			resp = lockdownCTLResponse{OK: true, Status: &status}
 		}
 	case "freeze", "evacuate", "lift":
+		if req.Op == "evacuate" && req.Confirm != "EVACUATE" {
+			resp = lockdownCTLResponse{OK: false, Error: "evacuate requires server-side confirmation (confirm: \"EVACUATE\")"}
+			break
+		}
 		mode := req.Op
 		if mode == "lift" {
 			mode = storage.LockdownNormal
 		}
+		actor := fmt.Sprintf("control_socket:uid=%d", uid)
 		res, err := lm.Transition(ctx, web.LockdownTransitionRequest{
 			Mode:           mode,
 			Reason:         req.Reason,
-			Actor:          req.Actor,
-			Source:         req.Source,
+			Actor:          actor,
+			Source:         "control_socket",
 			RevokeSessions: req.RevokeSessions,
 		})
 		if err != nil {

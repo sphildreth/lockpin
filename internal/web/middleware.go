@@ -266,7 +266,7 @@ func sessionMFATime(sess storage.BrowserSession) *time.Time {
 		t := *sess.LastMFAAt
 		latest = &t
 	}
-	if sess.LastWebAuthnAt != nil && (sessionContainsAMR(sess.AMR, "user") || sessionContainsAMR(sess.AMR, "pwd")) {
+	if sess.LastWebAuthnAt != nil && sessionContainsAMR(sess.AMR, "user") {
 		if latest == nil || sess.LastWebAuthnAt.After(*latest) {
 			t := *sess.LastWebAuthnAt
 			latest = &t

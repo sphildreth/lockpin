@@ -35,6 +35,7 @@ type Server struct {
 	totp      *methods.TOTPService
 	webauthn  *methods.WebAuthnService
 	oidc      OIDCAdapter
+	envelope  *crypto.Envelope
 	alerts    *events.AlertEnqueuer
 	telegram  *events.TelegramDispatcher
 	logger    *slog.Logger
@@ -59,6 +60,7 @@ type OIDCAdapter interface {
 	ActiveSigningAlgorithms() []string
 	ReloadSigningKeys(ctx context.Context) error
 	InvalidateKeys()
+	SetEvacuationEpoch(epoch int64)
 }
 
 // ServerDeps holds explicit dependencies injected from cmd/lockpin.
@@ -104,6 +106,7 @@ func NewServer(deps ServerDeps) *Server {
 		totp:      deps.TOTP,
 		webauthn:  deps.WebAuthn,
 		oidc:      deps.OIDC,
+		envelope:  deps.Envelope,
 		alerts:    deps.Alerts,
 		telegram:  deps.Telegram,
 		logger:    logger,

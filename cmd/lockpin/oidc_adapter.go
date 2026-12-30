@@ -49,3 +49,6 @@ func (a *oidcWebAdapter) ReloadSigningKeys(ctx context.Context) error {
 func (a *oidcWebAdapter) InvalidateKeys() {
 	a.keys.InvalidateKeys()
 }
+func (a *oidcWebAdapter) SetEvacuationEpoch(epoch int64) {
+	a.keys.SetEvacuationEpoch(epoch)
+}

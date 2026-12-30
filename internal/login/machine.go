@@ -310,8 +310,9 @@ func (s *Service) completionRedirect(payload TxPayload, txID string) string {
 }
 
 // buildCompletionRedirect returns the redirect URL for a completed auth flow.
-// For cross-host Forward Auth apps, it creates a single-use, 60-second handoff token
-// bound to the application so host-only cookies remain isolated per origin.
+// For Forward Auth apps (both cross-host and same-origin), it creates a single-use,
+// 60-second handoff token bound to the application so host-only cookies remain
+// isolated and the full IdP session cookie is never used for upstream apps.
 func (s *Service) buildCompletionRedirect(ctx context.Context, tx storage.PendingAuthTransaction, payload TxPayload, p storage.Principal, amr []string, lastPwd, lastMFA, lastWebAuthn *time.Time, now time.Time) (string, error) {
 	if payload.Kind != TxKindForwardAuth || payload.ForwardURL == "" {
 		return s.completionRedirect(payload, tx.ID), nil
@@ -319,9 +320,6 @@ func (s *Service) buildCompletionRedirect(ctx context.Context, tx storage.Pendin
 	target, err := url.Parse(payload.ForwardURL)
 	if err != nil || target.Scheme == "" || target.Host == "" {
 		return s.completionRedirect(payload, tx.ID), nil
-	}
-	if strings.EqualFold(target.Scheme+"://"+target.Host, s.cfg.IssuerOrigin()) {
-		return payload.ForwardURL, nil
 	}
 	rawHandoff, handoffHash, err := crypto.GenerateToken(32)
 	if err != nil {
@@ -583,6 +581,12 @@ func (s *Service) BeginWebAuthnLogin(ctx context.Context, rawTxRef string, activ
 	if err != nil {
 		return nil, err
 	}
+	requireUV := activeSess != nil
+	if !requireUV && tx.ApplicationID != "" {
+		if app, aErr := s.access.GetApplicationByID(ctx, tx.ApplicationID); aErr == nil && app.AssurancePolicy == storage.AssurancePasskeyRequired {
+			requireUV = true
+		}
+	}
 	pid := tx.AuthenticatedPrincipalID
 	if pid == "" && activeSess != nil {
 		pid = activeSess.SubjectPrincipalID
@@ -592,7 +596,7 @@ func (s *Service) BeginWebAuthnLogin(ctx context.Context, rawTxRef string, activ
 		if err != nil {
 			return nil, err
 		}
-		assertion, sessJSON, err := s.webauthn.BeginLogin(ctx, p)
+		assertion, sessJSON, err := s.webauthn.BeginLoginWithOptions(ctx, p, requireUV)
 		if err != nil {
 			return nil, err
 		}
@@ -603,7 +607,7 @@ func (s *Service) BeginWebAuthnLogin(ctx context.Context, rawTxRef string, activ
 		}
 		return assertion, nil
 	}
-	assertion, sessJSON, err := s.webauthn.BeginDiscoverableLogin()
+	assertion, sessJSON, err := s.webauthn.BeginDiscoverableLoginWithOptions(requireUV)
 	if err != nil {
 		return nil, err
 	}
@@ -664,10 +668,14 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 	if userVerified {
 		amr = appendUnique(amr, "user")
 	}
-	satisfiedMFA := userVerified || contains(amr, "pwd")
+	if tx.ApplicationID != "" && !userVerified {
+		if app, aErr := s.access.GetApplicationByID(ctx, tx.ApplicationID); aErr == nil && app.AssurancePolicy == storage.AssurancePasskeyRequired {
+			return AuthResult{}, methods.ErrUserVerificationRequired
+		}
+	}
 	var lastPwd *time.Time
 	var lastMFA *time.Time
-	if satisfiedMFA {
+	if userVerified {
 		lastMFA = &now
 	}
 	if activeSess != nil && activeSess.SubjectPrincipalID == p.ID {
@@ -680,7 +688,7 @@ func (s *Service) FinishWebAuthnLogin(ctx context.Context, rawTxRef string, r *h
 			}
 		}
 		updatedSess.AMR = mergeAMR(cleaned, amr)
-		if satisfiedMFA || contains(updatedSess.AMR, "pwd") {
+		if userVerified {
 			updatedSess.LastMFAAt = &now
 		}
 		updatedSess.LastWebAuthnAt = &now
@@ -837,6 +845,7 @@ func (s *Service) CreateSession(ctx context.Context, principalID, authSource str
 		LastMFAAt:          lastMFA,
 		LastWebAuthnAt:     lastWebAuthn,
 		LastSeenAt:         now,
+		CreatedAt:          now,
 		ExpiresAt:          now.Add(s.cfg.Security.SessionMaxLifetime.Std()),
 		IPAddr:             clientIP,
 		UserAgent:          userAgent,
@@ -849,6 +858,19 @@ func (s *Service) CreateSession(ctx context.Context, principalID, authSource str
 
 func (s *Service) newRotatedSession(old storage.BrowserSession, clientIP, userAgent string, now time.Time) (string, storage.BrowserSession, error) {
 	now = now.UTC().Truncate(time.Microsecond)
+	createdAt := old.CreatedAt.UTC().Truncate(time.Microsecond)
+	if old.CreatedAt.IsZero() {
+		createdAt = now
+	}
+	maxLifetime := s.cfg.Security.SessionMaxLifetime.Std()
+	maxExp := createdAt.Add(maxLifetime)
+	if !maxExp.After(now) {
+		return "", storage.BrowserSession{}, storage.ErrNotFound
+	}
+	exp := now.Add(maxLifetime)
+	if exp.After(maxExp) {
+		exp = maxExp
+	}
 	raw, hash, err := crypto.GenerateToken(32)
 	if err != nil {
 		return "", storage.BrowserSession{}, err
@@ -868,7 +890,8 @@ func (s *Service) newRotatedSession(old storage.BrowserSession, clientIP, userAg
 		LastMFAAt:          old.LastMFAAt,
 		LastWebAuthnAt:     old.LastWebAuthnAt,
 		LastSeenAt:         now,
-		ExpiresAt:          now.Add(s.cfg.Security.SessionMaxLifetime.Std()),
+		CreatedAt:          createdAt,
+		ExpiresAt:          exp,
 		IPAddr:             clientIP,
 		UserAgent:          userAgent,
 	}
@@ -928,8 +951,9 @@ func (s *Service) ValidateSession(ctx context.Context, rawToken string, now time
 	return s.finishValidateSession(ctx, sess, now)
 }
 
-// ValidateForwardAuthSession validates either an IdP session or a Forward Auth session
-// scoped strictly to appID, returning the effective auth source ("local").
+// ValidateForwardAuthSession validates a Forward Auth session scoped strictly
+// to appID, returning the effective auth source ("local"). Full IdP sessions
+// are rejected so the IdP session cookie is never accepted for protected apps.
 func (s *Service) ValidateForwardAuthSession(ctx context.Context, rawToken, appID string, now time.Time) (storage.BrowserSession, storage.Principal, string, error) {
 	if rawToken == "" {
 		return storage.BrowserSession{}, storage.Principal{}, "", storage.ErrNotFound
@@ -938,18 +962,14 @@ func (s *Service) ValidateForwardAuthSession(ctx context.Context, rawToken, appI
 	if err != nil {
 		return storage.BrowserSession{}, storage.Principal{}, "", err
 	}
-	effectiveSource := sess.AuthSource
-	if strings.HasPrefix(sess.AuthSource, ForwardAuthSourcePrefix) {
-		if sess.AuthSource != ForwardAuthSourcePrefix+appID {
-			return storage.BrowserSession{}, storage.Principal{}, "", storage.ErrNotFound
-		}
-		effectiveSource = "local"
+	if sess.AuthSource != ForwardAuthSourcePrefix+appID {
+		return storage.BrowserSession{}, storage.Principal{}, "", storage.ErrNotFound
 	}
 	sess, p, err := s.finishValidateSession(ctx, sess, now)
 	if err != nil {
 		return storage.BrowserSession{}, storage.Principal{}, "", err
 	}
-	return sess, p, effectiveSource, nil
+	return sess, p, "local", nil
 }
 
 func (s *Service) finishValidateSession(ctx context.Context, sess storage.BrowserSession, now time.Time) (storage.BrowserSession, storage.Principal, error) {

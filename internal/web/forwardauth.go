@@ -39,6 +39,24 @@ func ForwardAuthHandler(
 	return forwardAuthHandler(cfg, store, accessSvc, loginSvc, nil, nil)
 }
 
+func stripInboundIdentityHeaders(h http.Header) {
+	for k := range h {
+		lk := strings.ToLower(k)
+		if strings.HasPrefix(lk, "x-lockpin-") ||
+			strings.HasPrefix(lk, "remote-") ||
+			strings.HasPrefix(lk, "x-remote-") ||
+			strings.HasPrefix(lk, "x-auth-request-") ||
+			lk == "x-forwarded-user" ||
+			lk == "x-forwarded-email" ||
+			lk == "x-forwarded-groups" ||
+			lk == "x-forwarded-name" ||
+			lk == "x-forwarded-preferred-username" ||
+			lk == "x-forwarded-preferences" {
+			h.Del(k)
+		}
+	}
+}
+
 func forwardAuthHandler(
 	cfg *config.Config,
 	store ForwardAuthStore,
@@ -48,14 +66,8 @@ func forwardAuthHandler(
 	initAppRL *simpleRateLimiter,
 ) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		// Always strip spoofed client X-LockPin-* and Remote-* headers before processing.
-		for k := range r.Header {
-			lk := strings.ToLower(k)
-			if strings.HasPrefix(lk, "x-lockpin-") ||
-				lk == "remote-user" || lk == "remote-email" || lk == "remote-name" || lk == "remote-groups" {
-				r.Header.Del(k)
-			}
-		}
+		// Always strip spoofed client identity headers before processing.
+		stripInboundIdentityHeaders(r.Header)
 
 		// When trusted_proxies is configured, reject direct calls from untrusted peers.
 		if len(cfg.TrustedProxyPrefixes) > 0 && !IsFromTrustedProxy(r, cfg) {
@@ -129,9 +141,6 @@ func forwardAuthHandler(
 		}
 
 		sessToken := ReadCookie(r, ForwardAuthCookieName(cfg.IsHTTPS(), app.Slug))
-		if sessToken == "" {
-			sessToken = ReadCookie(r, SessionCookieName(cfg.IsHTTPS()))
-		}
 		sess, principal, effectiveAuthSource, sessErr := loginSvc.ValidateForwardAuthSession(ctx, sessToken, app.ID, now)
 
 		needsAuth := sessErr != nil
